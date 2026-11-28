@@ -509,7 +509,7 @@ def test_a_source_that_is_not_the_traced_file_is_refused(project):
     assert not packet.exists()
 
 
-def test_a_passing_call_beside_a_failing_node_is_refused(project):
+def test_a_collected_node_from_another_file_is_refused(project):
     node = "test_mod.py::test_hits_the_line"
     result, packet = _run(project, node)
     announced = _announced(result)
@@ -532,6 +532,32 @@ def test_a_passing_call_beside_a_failing_node_is_refused(project):
     )
     assert check.returncode == 1
     assert check.stderr == "packet refused: collected nodes do not all belong to the traced test file\n"
+    assert "verified" not in check.stdout
+
+
+def test_a_failing_node_in_the_same_file_does_not_stand_in_for_the_target(project):
+    node = "test_mod.py::test_hits_the_line"
+    result, packet = _run(project, node)
+    announced = _announced(result)
+    body = json.loads(packet.read_text(encoding="utf-8"))
+    body["collected"].append("test_mod.py::test_misses_the_line")
+    body["phases"]["test_mod.py::test_misses_the_line"] = [["call", "failed"]]
+    body["pytest_exit"] = 1
+    _rehashed(body)
+    packet.write_text(json.dumps(body), encoding="utf-8")
+    check = _verify(
+        packet,
+        _expectations(
+            project,
+            node,
+            announced["run_id"],
+            body["packet_sha256"],
+            call="failed",
+            exit_code=1,
+        ),
+    )
+    assert check.returncode == 1
+    assert check.stderr == "packet refused: node call outcome does not match\n"
     assert "verified" not in check.stdout
 
 
