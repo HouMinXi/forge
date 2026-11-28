@@ -384,9 +384,9 @@ def test_a_malformed_execution_record_is_refused_without_a_traceback(project, ma
 def test_a_non_integer_execution_field_is_refused_without_a_traceback(project, path, value, refusal):
     # A JSON boolean or float is not an integer count, exit status or line number.
     # Python's equality would otherwise accept `true` for 1, `false` for 0 and
-    # `5.0` for a line of 5. A boolean is not a useful line witness: it cannot
-    # equal the traced line of 5, so the base verifier already refuses it. The
-    # float is the witness that distinguishes the new guard from the old comparison.
+    # `5.0` for a line of 5. `true` equals a line of 1, so that row asks for
+    # line 1; the traced line of 5 could never show it. The float is the
+    # witness that distinguishes the integer guard from the old comparison.
     node = "test_mod.py::test_hits_the_line"
     result, packet = _run(project, node)
     assert result.returncode == 0, result.stderr
