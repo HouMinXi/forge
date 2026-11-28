@@ -269,7 +269,7 @@ def test_a_record_written_inside_the_checkout_is_refused(project):
     assert not (project / "record.json").exists()
 
 
-def _tracer_child(which, root, line, output, result):
+def _tracer_child(which, root, line, output, send):
     import importlib.util
 
     spec = importlib.util.spec_from_file_location("r3_target_child", CLI)
@@ -293,7 +293,8 @@ def _tracer_child(which, root, line, output, result):
     finally:
         sys.settrace(None)
         threading.settrace(None)
-    result.update({"refused": refused, "kept": kept, "written": output.exists()})
+    send.send({"refused": refused, "kept": kept, "written": output.exists()})
+    send.close()
 
 
 @pytest.mark.parametrize("which", ["sys", "threading"])
@@ -301,14 +302,14 @@ def test_an_existing_tracer_is_kept_and_no_record_is_written(project, tmp_path, 
     import multiprocessing
 
     output = tmp_path / "record.json"
-    manager = multiprocessing.get_context("spawn")
-    with manager.Manager() as proxy:
-        result = proxy.dict()
-        proc = manager.Process(
-            target=_tracer_child,
-            args=(which, project, _target_line(MODULE, "return VALUE"), output, result),
-        )
-        proc.start()
-        proc.join(60)
-        assert proc.exitcode == 0, proc.exitcode
-        assert dict(result) == {"refused": True, "kept": True, "written": False}
+    context = multiprocessing.get_context("spawn")
+    recv, send = context.Pipe(duplex=False)
+    proc = context.Process(
+        target=_tracer_child,
+        args=(which, project, _target_line(MODULE, "return VALUE"), output, send),
+    )
+    proc.start()
+    send.close()
+    proc.join(60)
+    assert proc.exitcode == 0, proc.exitcode
+    assert recv.recv() == {"refused": True, "kept": True, "written": False}

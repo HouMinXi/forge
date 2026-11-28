@@ -981,7 +981,7 @@ def test_an_identity_record_without_a_digest_is_refused(project, key):
     assert check.stderr == f"packet refused: {key} digest does not match\n"
 
 
-def _packet_tracer_child(which, root, line, output, result):
+def _packet_tracer_child(which, root, line, output, send):
     import argparse
     import importlib.util
 
@@ -1016,7 +1016,8 @@ def _packet_tracer_child(which, root, line, output, result):
     finally:
         sys.settrace(None)
         threading.settrace(None)
-    result.update({"refused": refused, "kept": kept, "written": output.exists()})
+    send.send({"refused": refused, "kept": kept, "written": output.exists()})
+    send.close()
 
 
 @pytest.mark.parametrize("which", ["sys", "threading"])
@@ -1025,13 +1026,13 @@ def test_an_existing_tracer_is_kept_and_no_packet_is_written(project, tmp_path, 
 
     output = tmp_path / "packet.json"
     context = multiprocessing.get_context("spawn")
-    with context.Manager() as proxy:
-        result = proxy.dict()
-        proc = context.Process(
-            target=_packet_tracer_child,
-            args=(which, project, _line_of(MODULE, "return VALUE"), output, result),
-        )
-        proc.start()
-        proc.join(60)
-        assert proc.exitcode == 0, proc.exitcode
-        assert dict(result) == {"refused": True, "kept": True, "written": False}
+    recv, send = context.Pipe(duplex=False)
+    proc = context.Process(
+        target=_packet_tracer_child,
+        args=(which, project, _line_of(MODULE, "return VALUE"), output, send),
+    )
+    proc.start()
+    send.close()
+    proc.join(60)
+    assert proc.exitcode == 0, proc.exitcode
+    assert recv.recv() == {"refused": True, "kept": True, "written": False}
