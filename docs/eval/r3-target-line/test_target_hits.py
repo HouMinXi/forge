@@ -4,6 +4,7 @@ import json
 import os
 import subprocess
 import sys
+import threading
 from pathlib import Path
 
 import pytest
@@ -266,3 +267,48 @@ def test_a_record_written_inside_the_checkout_is_refused(project):
     assert result.returncode == 2
     assert "outside the checkout" in result.stderr
     assert not (project / "record.json").exists()
+
+
+def _tracer_child(which, root, line, output, result):
+    import importlib.util
+
+    spec = importlib.util.spec_from_file_location("r3_target_child", CLI)
+    observer = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(observer)
+
+    def prior(frame, event, arg):
+        return prior
+
+    if which == "sys":
+        sys.settrace(prior)
+    else:
+        threading.settrace(prior)
+    try:
+        try:
+            observer.run(root, root / "mod.py", line, output, ["test_mod.py::test_hits_the_line"])
+            refused = False
+        except observer.TargetError as exc:
+            refused = "another trace function is installed" in str(exc)
+        kept = (sys.gettrace() if which == "sys" else threading.gettrace()) is prior
+    finally:
+        sys.settrace(None)
+        threading.settrace(None)
+    result.update({"refused": refused, "kept": kept, "written": output.exists()})
+
+
+@pytest.mark.parametrize("which", ["sys", "threading"])
+def test_an_existing_tracer_is_kept_and_no_record_is_written(project, tmp_path, which):
+    import multiprocessing
+
+    output = tmp_path / "record.json"
+    manager = multiprocessing.get_context("spawn")
+    with manager.Manager() as proxy:
+        result = proxy.dict()
+        proc = manager.Process(
+            target=_tracer_child,
+            args=(which, project, _target_line(MODULE, "return VALUE"), output, result),
+        )
+        proc.start()
+        proc.join(60)
+        assert proc.exitcode == 0, proc.exitcode
+        assert dict(result) == {"refused": True, "kept": True, "written": False}

@@ -95,25 +95,35 @@ class LineHits:
         return trace
 
     def begin(self, nodeid: str) -> object:
+        if sys.gettrace() is not None or threading.gettrace() is not None:
+            # Replacing a tracer that is already installed would count under
+            # someone else's trace and then clear it on the way out.
+            raise TargetError("another trace function is installed")
         token = object()
         with self.lock:
             self.active = token
             self.counts.setdefault(nodeid, 0)
         scope = self._file_scope(nodeid, token)
+        self._installed = scope
         threading.settrace(scope)
         sys.settrace(scope)
         return token
 
+    def _release(self) -> None:
+        installed = getattr(self, "_installed", None)
+        if installed is not None and sys.gettrace() is installed:
+            sys.settrace(None)
+        if installed is not None and threading.gettrace() is installed:
+            threading.settrace(None)
+
     def end(self, token: object) -> None:
-        sys.settrace(None)
-        threading.settrace(None)
+        self._release()
         with self.lock:
             if self.active is token:
                 self.active = None
 
     def close(self) -> None:
-        sys.settrace(None)
-        threading.settrace(None)
+        self._release()
         with self.lock:
             self.active = None
 
@@ -125,13 +135,18 @@ class Collector:
         self.hits = hits
         self.collected: list[str] = []
         self.exit_status: int | None = None
+        self.refused: str | None = None
 
     def pytest_collection_finish(self, session) -> None:
         self.collected = [item.nodeid for item in session.items]
 
     @pytest.hookimpl(wrapper=True)
     def pytest_runtest_call(self, item):
-        token = self.hits.begin(item.nodeid)
+        try:
+            token = self.hits.begin(item.nodeid)
+        except TargetError as exc:
+            self.refused = str(exc)
+            raise
         try:
             return (yield)
         finally:
@@ -168,6 +183,8 @@ def run(root: Path, target: Path, line: int, output: Path, args: list[str]) -> i
     finally:
         os.chdir(cwd)
         hits.close()
+    if collector.refused is not None:
+        raise TargetError(collector.refused)
     data = json.dumps(_record(root, target, line, collector), indent=2, sort_keys=True) + "\n"
     if len(data.encode("utf-8")) > MAX_RECORD_BYTES:
         raise TargetError("record exceeds size limit")
