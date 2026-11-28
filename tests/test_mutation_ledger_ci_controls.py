@@ -43,8 +43,18 @@ import pytest
 
 from code_forge import cli, mutation
 from code_forge.autofix import StubAutoFixer
-from code_forge.baseline import ResolvedReview, GitRefBaseline, resolve_baseline
+from tests.test_index_mutation_admission import reviewed
+
+from code_forge.baseline import (
+    EmptyBaseline,
+    GitRefBaseline,
+    ResolvedReview,
+    resolve_baseline,
+)
+
+# ResolvedReview, GitRefBaseline, resolve_baseline
 from code_forge.disposition import Disposition
+from code_forge.errors import BaselineResolutionError
 from code_forge.factories import build_l1_provider, build_l2_runner
 from code_forge.falsify import StubFalsifier
 from code_forge.ledger import (
@@ -234,8 +244,10 @@ def ci_project(tmp_path, monkeypatch):
         record_trust(config / "gate.yaml", gate)
     artifacts = tmp_path / "raw-evidence"
     artifacts.mkdir()
+    base = _git(root, "rev-parse", "HEAD").strip()
     project = SimpleNamespace(
         root=root,
+        base=base,
         state=state,
         artifacts=artifacts,
         bin_dir=bin_dir,
@@ -363,7 +375,7 @@ def _discover_mutmut(project):
     marker.chmod(0o700)
 
 
-def _machine(project, *, runner=None, l0=None, review=None, active_l1=False, mode=Mode.CI):
+def _machine(project, *, runner=None, l0=None, review=None, active_l1=False, mode=Mode.CI, root=None):
     review = _review(project) if review is None else review
     provider = build_l1_provider("auto" if active_l1 else "stub", review, max_attempts=1)
 
@@ -381,7 +393,7 @@ def _machine(project, *, runner=None, l0=None, review=None, active_l1=False, mod
         source_hash=compute_source_hash(git_diff=review.git_diff or ""),
         baseline_spec_repr="HEAD..WORKING",
         cwd=project.state,
-        source_root=project.root,
+        source_root=root or project.root,
         registry={},
         l0_runner=l0 or observe_l0,
         l1_provider=provider,
@@ -4558,3 +4570,598 @@ def test_busy_host_is_an_explicit_skip_not_a_baseline(ci_project, monkeypatch, m
         assert len(reasons) == 1 and "host not idle after" in reasons[0]
     else:
         assert verdict is not Verdict.FAIL and reasons == []
+
+
+@pytest.mark.parametrize("mode", [Mode.CI, Mode.LOCAL])
+def test_staged_tests_only_diff_is_not_applicable(ci_project, mode):
+    """The path-only tests-only skip records no measurement, so an INDEX review
+    -- which cannot capture the WORKING-only source guard -- must still classify
+    it as not applicable instead of 'invalid bound mutation measurement'."""
+    p = ci_project
+    rel = "tests/test_sample.py"
+    (p.root / rel).parent.mkdir(parents=True)
+    (p.root / rel).write_text("def test_sample():\n    assert True\n", encoding="utf-8")
+    _git(p.root, "add", rel)
+
+    review = reviewed(p, kind="INDEX", paths=[Path(rel)])
+    assert review.target_kind == "INDEX"
+    machine = _machine(p, runner=mutation.run_mutation, review=review)
+    machine.mode = mode
+    machine._state.mode = mode
+    findings = machine._run_l2_phase()
+
+    assert [f.fingerprint for f in findings] == ["mutation-tests-only"]
+    assert machine._mutation_bound_failure is False
+    assert not any("invalid bound mutation measurement" in e for e in machine._state.infra_errors)
+    assert any("mutation not applicable (diff is tests-only)" in e for e in machine._state.infra_errors)
+    assert "baseline" not in p.stages
+
+
+def _stage_unmerged(p):
+    rel = "tests/test_sample.py"
+    path = p.root / rel
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("def test_sample():\n    assert True\n", encoding="utf-8")
+    _git(p.root, "add", rel)
+    blob = _git(p.root, "rev-parse", f":{rel}")
+    subprocess.run(
+        ["git", "update-index", "--index-info"],
+        cwd=p.root,
+        input=f"0 {'0' * 40}\t{rel}\n100644 {blob} 2\t{rel}\n",
+        text=True,
+        check=True,
+    )
+    return rel
+
+
+def test_unmerged_stage_is_refused(ci_project):
+    p = ci_project
+    rel = _stage_unmerged(p)
+
+    review = reviewed(p, kind="INDEX", paths=[Path(rel)])
+    machine = _machine(p, runner=mutation.run_mutation, review=review)
+    machine.mode = Mode.CI
+    machine._state.mode = Mode.CI
+    machine._run_l2_phase()
+
+    assert machine._mutation_bound_failure is True
+
+
+def test_unparseable_diff_does_not_pass_unmeasured(ci_project):
+    from code_forge.diff import get_changed_files
+
+    p = ci_project
+    (p.root / "weird.py").write_bytes(b"x = 1\ry = 2\r")
+    _git(p.root, "add", "weird.py")
+    review = resolve_baseline(GitRefBaseline(p.base), GitRefBaseline("INDEX"), [], p.root)
+    assert (review.git_diff or "").strip()
+    assert get_changed_files(review.git_diff) == []
+
+    machine = _machine(p, runner=mutation.run_mutation, review=review)
+    machine.mode = Mode.CI
+    machine._state.mode = Mode.CI
+    machine._run_l2_phase()
+
+    assert machine._mutation_bound_failure is True
+    assert machine._l2_infra_error is not None
+    assert any("could not be parsed" in line for line in machine._state.infra_errors)
+
+    # The same file uncommitted (WORKING) must refuse as well.
+    (p.root / "weird.py").write_bytes(b"x = 1\ry = 2\r")
+    _git(p.root, "reset", "-q", "weird.py")
+    working = resolve_baseline(GitRefBaseline(p.base), GitRefBaseline("WORKING"), [], p.root)
+    machine = _machine(p, runner=mutation.run_mutation, review=working)
+    machine.mode = Mode.CI
+    machine._state.mode = Mode.CI
+    machine._run_l2_phase()
+    assert machine._mutation_bound_failure is True
+
+
+def test_scope_free_parseable_diff_is_not_a_parse_failure(ci_project):
+    from code_forge.baseline import ResolvedReview
+    from code_forge.diff import get_changed_files
+    from code_forge.git import cached_diff
+
+    p = ci_project
+    (p.root / "blob.bin").write_bytes(b"\x00\x01\x02")
+    _git(p.root, "add", "blob.bin")
+    diff = cached_diff(p.base, [], p.root)
+    assert get_changed_files(diff) == ["blob.bin"]
+
+    # A caller may resolve without paths; the guard must ask whether the diff
+    # parsed, not whether the scope is empty.
+    review = ResolvedReview(source_files=[], baseline_content=None, git_diff=diff, mode_hint="git")
+    machine = _machine(p, runner=mutation.run_mutation, review=review)
+    machine.mode = Mode.CI
+    machine._state.mode = Mode.CI
+    machine._run_l2_phase()
+
+    assert machine._mutation_bound_failure is False
+    assert machine._l2_infra_error is None
+
+
+def test_whitespace_only_diff_is_not_a_parse_failure(ci_project):
+    from code_forge.baseline import ResolvedReview
+
+    p = ci_project
+    review = ResolvedReview(source_files=[], baseline_content=None, git_diff="  \n\n", mode_hint="git")
+    machine = _machine(p, runner=mutation.run_mutation, review=review)
+    machine.mode = Mode.CI
+    machine._state.mode = Mode.CI
+    machine._run_l2_phase()
+
+    assert machine._mutation_bound_failure is False
+    assert machine._l2_infra_error is None
+
+
+def test_deletion_only_diff_is_not_a_parse_failure(ci_project):
+    from code_forge.diff import get_changed_files
+
+    p = ci_project
+    (p.root / "calc.py").unlink()
+
+    review = resolve_baseline(GitRefBaseline(p.base), GitRefBaseline("WORKING"), [], p.root)
+    assert "calc.py" in get_changed_files(review.git_diff)
+
+    machine = _machine(p, runner=mutation.run_mutation, review=review)
+    machine.mode = Mode.CI
+    machine._state.mode = Mode.CI
+    machine._run_l2_phase()
+
+    assert machine._mutation_bound_failure is False
+    assert machine._l2_infra_error is None
+
+
+def test_empty_untracked_file_does_not_break_the_working_diff(ci_project):
+    from code_forge.diff import get_changed_files
+
+    p = ci_project
+    (p.root / "tests").mkdir(parents=True, exist_ok=True)
+    (p.root / "tests/aa_empty_new.py").write_text("", encoding="utf-8")
+    (p.root / "tests/zz_new.py").write_text("def test_zz():\n    assert True\n", encoding="utf-8")
+
+    review = resolve_baseline(GitRefBaseline(p.base), GitRefBaseline("WORKING"), [], p.root)
+    changed = get_changed_files(review.git_diff)
+    # An empty untracked file used to swallow the whole working-tree diff.
+    assert "tests/aa_empty_new.py" in changed
+    assert "tests/zz_new.py" in changed
+
+
+def test_parse_failure_is_recorded_once(ci_project):
+    p = ci_project
+    (p.root / "weird.py").write_bytes(b"x = 1\ry = 2\r")
+    _git(p.root, "add", "weird.py")
+    review = resolve_baseline(GitRefBaseline(p.base), GitRefBaseline("INDEX"), [], p.root)
+
+    machine = _machine(p, runner=mutation.run_mutation, review=review)
+    machine.mode = Mode.CI
+    machine._state.mode = Mode.CI
+    machine._run_l2_phase()
+    machine._run_l2_phase()
+
+    lines = [line for line in machine._state.infra_errors if "could not be parsed" in line]
+    assert len(lines) == 1
+
+
+def test_untracked_directory_does_not_block_the_working_diff(ci_project):
+    p = ci_project
+    nested = p.root / "nested"
+    nested.mkdir()
+    _git(nested, "init", "-q")
+    (nested / "inner.py").write_text("x = 1\n", encoding="utf-8")
+    (p.root / "tests").mkdir(parents=True, exist_ok=True)
+    (p.root / "dirlink").symlink_to(p.root / "tests", target_is_directory=True)
+
+    with pytest.warns(UserWarning, match="untracked director"):
+        review = resolve_baseline(GitRefBaseline(p.base), GitRefBaseline("WORKING"), [], p.root)
+    assert review.git_diff
+    from code_forge.diff import get_changed_files
+
+    assert "calc.py" in get_changed_files(review.git_diff)
+
+
+def test_cr_named_untracked_file_stays_in_scope(ci_project):
+    from code_forge.diff import get_changed_files
+
+    p = ci_project
+    (p.root / "a\rb.py").write_text("x = 1\n", encoding="utf-8")
+    # A twin whose name is the old mangled spelling must not take its place.
+    (p.root / "a\nb.py").write_text("twin = 1\n", encoding="utf-8")
+
+    review = resolve_baseline(GitRefBaseline(p.base), GitRefBaseline("WORKING"), [], p.root)
+
+    changed = get_changed_files(review.git_diff)
+    assert "a\rb.py" in changed
+    assert "a\nb.py" in changed
+
+
+def test_content_forged_phantom_path_refuses(ci_project):
+    p = ci_project
+    poison = (
+        b"x = 1\rdiff --git a/x b/y\rnew file mode 100644\r--- /dev/null\r+++ b/y\r"
+        b"@@ -0,0 +1 @@\r+z = 1\r"
+    )
+    (p.root / "aa_poison.py").write_bytes(poison)
+
+    # A bare CR moves a forged header onto its own line; the parsed path does
+    # not exist anywhere, so the review must not measure it.
+    with pytest.raises(BaselineResolutionError, match="exist in neither"):
+        resolve_baseline(GitRefBaseline(p.base), GitRefBaseline("WORKING"), [], p.root)
+
+
+def test_untracked_symlink_to_a_fifo_refuses(ci_project):
+    p = ci_project
+    fifo = p.root / "pipe1"
+    os.mkfifo(fifo)
+    (p.root / "link2fifo").symlink_to(fifo)
+
+    # Reading the link would block until a writer appears.
+    with pytest.raises(BaselineResolutionError, match="not a regular file"):
+        resolve_baseline(GitRefBaseline(p.base), GitRefBaseline("WORKING"), [], p.root)
+
+
+def test_binary_source_file_refuses(ci_project):
+    p = ci_project
+    (p.root / "nul.py").write_bytes(b"x\0y")
+
+    # Skipping it would leave an empty diff that reads as "no changes".
+    with pytest.raises(BaselineResolutionError, match="is binary"):
+        resolve_baseline(GitRefBaseline(p.base), GitRefBaseline("WORKING"), [], p.root)
+
+
+def test_working_review_from_a_subdirectory_accepts_its_untracked_file(ci_project):
+    from code_forge.diff import get_changed_files
+
+    p = ci_project
+    sub = p.root / "sub"
+    sub.mkdir()
+    (sub / "new.py").write_text("def add(a, b):\n    return a + b\n", encoding="utf-8")
+
+    review = resolve_baseline(GitRefBaseline(p.base), GitRefBaseline("WORKING"), [], sub)
+
+    # Untracked sections are spelled from the checkout root, like the tracked
+    # one, so a subdirectory review sees the same paths as a root review.
+    assert "sub/new.py" in get_changed_files(review.git_diff)
+
+
+def test_subdirectory_review_sees_untracked_files_above_it(ci_project):
+    from code_forge.diff import get_changed_files
+
+    p = ci_project
+    (p.root / "top_new.py").write_text("def top():\n    return 4\n", encoding="utf-8")
+    sub = p.root / "sub"
+    sub.mkdir()
+    (sub / "inner.py").write_text("def inner():\n    return 5\n", encoding="utf-8")
+
+    review = resolve_baseline(GitRefBaseline(p.base), GitRefBaseline("WORKING"), [], sub)
+
+    # The tracked diff is repo-wide, so the untracked side must be too.
+    changed = get_changed_files(review.git_diff)
+    assert "top_new.py" in changed
+    assert "sub/inner.py" in changed
+
+
+def test_subdirectory_review_measures_from_the_checkout_root(ci_project):
+    p = ci_project
+    sub = p.root / "sub"
+    sub.mkdir()
+    (sub / "mod.py").write_text("def f():\n    return 1\n", encoding="utf-8")
+
+    review = resolve_baseline(GitRefBaseline(p.base), GitRefBaseline("WORKING"), [], sub)
+    machine = _machine(p, runner=mutation.run_mutation, review=review, root=sub)
+
+    # The paths are spelled from the checkout root, so the measurement root is
+    # the checkout, not the caller's directory.
+    assert machine._source_root() == p.root
+    from code_forge.mutation import _relative_sources
+
+    # Joining at the checkout root is what keeps "sub/mod.py" measurable.
+    assert _relative_sources(["sub/mod.py"], machine._source_root()) == ["sub/mod.py"]
+
+
+def test_relative_path_from_a_symlinked_cwd_stays_inside_the_checkout(ci_project, tmp_path):
+    p = ci_project
+    sub = p.root / "sub"
+    sub.mkdir()
+    (sub / "mod.py").write_text("def f():\n    return 1\n", encoding="utf-8")
+    link = tmp_path / "alias"
+    link.symlink_to(sub, target_is_directory=True)
+
+    review = resolve_baseline(GitRefBaseline(p.base), GitRefBaseline("WORKING"), [Path("mod.py")], link)
+
+    assert [str(name) for name in review.source_files] == ["sub/mod.py"]
+
+
+def test_binary_javascript_source_refuses(ci_project):
+    p = ci_project
+    (p.root / "app.js").write_bytes(b"\x00\x01binary")
+
+    with pytest.raises(BaselineResolutionError, match="binary"):
+        resolve_baseline(GitRefBaseline(p.base), GitRefBaseline("WORKING"), [], p.root)
+
+
+def test_utf8_name_is_not_refused_with_the_default_quotepath(ci_project):
+    from code_forge.diff import get_changed_files
+
+    p = ci_project
+    (p.root / "caf\u00e9.py").write_text("x = 1\n", encoding="utf-8")
+
+    review = resolve_baseline(GitRefBaseline(p.base), GitRefBaseline("WORKING"), [], p.root)
+
+    assert "caf\u00e9.py" in get_changed_files(review.git_diff)
+
+
+def test_binary_powershell_source_refuses(ci_project):
+    # UTF-16LE with a BOM, PowerShell's default on Windows: NUL every other byte.
+    p = ci_project
+    (p.root / "deploy.ps1").write_bytes("Write-Host hi\n".encode("utf-16"))
+
+    with pytest.raises(BaselineResolutionError, match="binary"):
+        resolve_baseline(GitRefBaseline(p.base), GitRefBaseline("WORKING"), [], p.root)
+
+
+def test_tree_listing_failure_is_reported(ci_project, monkeypatch):
+    from code_forge import baseline as baseline_module
+
+    repo = ci_project.root
+
+    def boom(*args, **kwargs):
+        raise OSError("listing unavailable")
+
+    real_run = baseline_module.subprocess.run
+    monkeypatch.setattr(
+        baseline_module.subprocess,
+        "run",
+        lambda cmd, *a, **kw: boom() if "ls-tree" in cmd else real_run(cmd, *a, **kw),
+    )
+
+    with pytest.raises(BaselineResolutionError, match="could not list"):
+        baseline_module._list_tree_paths(
+            repo, ["ls-tree", "-r", "--name-only", "--full-name", "-z", "HEAD"]
+        )
+
+
+def test_cli_binds_every_runner_through_the_review_root():
+    tree = ast.parse((Path(__file__).resolve().parents[1] / "src" / "code_forge" / "cli.py").read_text())
+
+    calls = [
+        node for node in ast.walk(tree) if isinstance(node, ast.Call) and isinstance(node.func, ast.Name)
+    ]
+    names = [node.func.id for node in calls]
+    assert names.count("_l2_runner_for") == 2
+    # Only the helper may build the runner; a call site doing it itself is the
+    # rebinding this pins.
+    assert names.count("build_l2_runner") == 1
+
+
+def test_relative_diff_config_does_not_change_the_reviewed_paths(ci_project):
+    from code_forge.diff import get_changed_files
+
+    p = ci_project
+    sub = p.root / "pkg"
+    sub.mkdir()
+    (sub / "tracked.py").write_text("x = 1\n", encoding="utf-8")
+    _git(p.root, "add", "pkg/tracked.py")
+    _git(
+        p.root,
+        "-c",
+        "user.name=P",
+        "-c",
+        "user.email=p@e.invalid",
+        "commit",
+        "-qm",
+        "tracked",
+    )
+    _git(p.root, "config", "diff.relative", "true")
+    (sub / "tracked.py").write_text("x = 2\n", encoding="utf-8")
+
+    review = resolve_baseline(GitRefBaseline("HEAD"), GitRefBaseline("WORKING"), [], sub)
+
+    # A repository that asks git for relative paths must not hand the review
+    # names that exist nowhere.
+    assert "pkg/tracked.py" in get_changed_files(review.git_diff)
+
+
+def test_absolute_path_helper_resolves_only_its_directory(ci_project, tmp_path):
+    from code_forge.baseline import _review_paths_from_root
+
+    p = ci_project
+    sub = p.root / "sub"
+    sub.mkdir()
+    (sub / "mod.py").write_text("def f():\n    return 1\n", encoding="utf-8")
+    alias = tmp_path / "alias"
+    alias.symlink_to(sub, target_is_directory=True)
+
+    # git refuses an absolute path spelled through a symlink before this runs;
+    # should such a spelling arrive, it must still land inside the checkout and
+    # keep the reviewed entry lexical rather than its target.
+    spelled = _review_paths_from_root([alias / "mod.py", p.root / "sub" / "link.py"], p.root, p.root)
+
+    assert [str(name) for name in spelled] == ["sub/mod.py", "sub/link.py"]
+
+
+def test_explicit_path_keeps_the_same_spelling_for_the_source_guard(ci_project):
+    from code_forge.git import working_tree_diff
+
+    p = ci_project
+    sub = p.root / "sub"
+    sub.mkdir()
+    (sub / "mod.py").write_text("def f():\n    return 1\n", encoding="utf-8")
+
+    review = resolve_baseline(GitRefBaseline(p.base), GitRefBaseline("WORKING"), [Path("mod.py")], sub)
+
+    # The guard diffs diff_paths at the checkout root; caller spelling there
+    # would name a file the diff never mentions.
+    assert review.diff_paths == ("sub/mod.py",)
+    assert "sub/mod.py" in working_tree_diff("HEAD", [Path(x) for x in review.diff_paths], p.root)
+
+
+def test_l2_runner_helper_binds_to_the_checkout_root(ci_project, monkeypatch):
+    from code_forge import cli
+
+    captured = {}
+
+    def fake_build(*, cwd=None):
+        captured["cwd"] = cwd
+        return object()
+
+    monkeypatch.setattr(cli, "build_l2_runner", fake_build)
+    p = ci_project
+    sub = p.root / "sub"
+    sub.mkdir()
+    review = resolve_baseline(GitRefBaseline(p.base), GitRefBaseline("WORKING"), [], sub)
+
+    cli._l2_runner_for(review, sub)
+
+    assert captured["cwd"] == p.root
+
+
+def test_explicit_relative_path_from_a_subdirectory_is_respelled(ci_project):
+    p = ci_project
+    sub = p.root / "sub"
+    sub.mkdir()
+    (sub / "mod.py").write_text("def f():\n    return 1\n", encoding="utf-8")
+
+    review = resolve_baseline(GitRefBaseline(p.base), GitRefBaseline("WORKING"), [Path("mod.py")], sub)
+
+    # The token selects sub/mod.py; the review has to measure that same file.
+    assert [str(name) for name in review.source_files] == ["sub/mod.py"]
+    assert (p.root / review.source_files[0]).exists()
+
+
+def test_subdirectory_review_binds_the_runner_to_the_checkout_root(ci_project, monkeypatch):
+    from code_forge.factories import build_l2_runner
+    from code_forge.mutation import is_native_mutation_runner
+
+    p = ci_project
+    sub = p.root / "sub"
+    sub.mkdir()
+    (sub / "mod.py").write_text("def f():\n    return 1\n", encoding="utf-8")
+    monkeypatch.setattr("code_forge.factories.shutil.which", lambda name: "/usr/bin/mutmut")
+
+    review = resolve_baseline(GitRefBaseline(p.base), GitRefBaseline("WORKING"), [], sub)
+    machine = _machine(p, runner=mutation.run_mutation, review=review, root=sub)
+    root = machine._source_root()
+
+    # Bound to the checkout root the runner is the native one, which is what
+    # the evidence carrier requires; bound to the caller's directory it is not.
+    assert is_native_mutation_runner(build_l2_runner(cwd=root), source_root=root)
+    assert not is_native_mutation_runner(build_l2_runner(cwd=sub), source_root=root)
+
+
+def test_empty_baseline_subdirectory_review_uses_the_checkout_root(ci_project):
+    p = ci_project
+    sub = p.root / "sub"
+    sub.mkdir()
+    (sub / "mod.py").write_text("def f():\n    return 1\n", encoding="utf-8")
+
+    review = resolve_baseline(EmptyBaseline(), GitRefBaseline("WORKING"), [], sub)
+
+    assert review.repo_root == str(p.root)
+
+
+def test_non_utf8_name_is_reviewed_with_core_quotepath_off(ci_project):
+    p = ci_project
+    _git(p.root, "config", "core.quotePath", "false")
+    raw = p.root / b"t\xff.py".decode("utf-8", "surrogateescape")
+    raw.write_bytes(b"x = 1\n")
+
+    review = resolve_baseline(GitRefBaseline(p.base), GitRefBaseline("WORKING"), [], p.root)
+
+    # Nothing may be refused just because the name cannot be decoded cleanly.
+    assert review.git_diff
+
+
+def test_non_utf8_checkout_path_does_not_crash(tmp_path_factory):
+    parent = tmp_path_factory.mktemp("hostile")
+    hostile = os.path.join(str(parent), b"bad-\xff".decode("utf-8", "surrogateescape"))
+    os.mkdir(hostile)
+    _git(Path(hostile), "init", "-q")
+    (Path(hostile) / "keep.py").write_text("x = 1\n", encoding="utf-8")
+    _git(Path(hostile), "add", "keep.py")
+    _git(
+        Path(hostile),
+        "-c",
+        "user.name=P",
+        "-c",
+        "user.email=p@e.invalid",
+        "commit",
+        "-qm",
+        "base",
+    )
+
+    review = resolve_baseline(GitRefBaseline("HEAD"), GitRefBaseline("WORKING"), [], Path(hostile))
+
+    assert review.mode_hint == "git"
+
+
+def test_content_forged_phantom_path_refuses_with_an_empty_baseline(ci_project):
+    p = ci_project
+    poison = (
+        b"x = 1\rdiff --git a/x b/y\rnew file mode 100644\r--- /dev/null\r+++ b/y\r"
+        b"@@ -0,0 +1 @@\r+z = 1\r"
+    )
+    (p.root / "aa_poison.py").write_bytes(poison)
+
+    with pytest.raises(BaselineResolutionError, match="exist in neither"):
+        resolve_baseline(EmptyBaseline(), GitRefBaseline("WORKING"), [], p.root)
+
+
+def test_subdirectory_review_accepts_an_untracked_symlink_outside(ci_project):
+    from code_forge.diff import get_changed_files
+
+    p = ci_project
+    outside = p.root.parent / (p.root.name + "-outside.py")
+    outside.write_text("def g():\n    return 2\n", encoding="utf-8")
+    sub = p.root / "sub"
+    sub.mkdir()
+    (sub / "s.py").symlink_to(outside)
+
+    review = resolve_baseline(GitRefBaseline(p.base), GitRefBaseline("WORKING"), [], sub)
+
+    # The link is inside the tree even though its target is not.
+    assert "sub/s.py" in get_changed_files(review.git_diff)
+
+
+def test_dangling_untracked_symlink_is_reviewed(ci_project):
+    from code_forge.diff import get_changed_files
+
+    p = ci_project
+    (p.root / "gone").symlink_to("missing-target")
+
+    review = resolve_baseline(GitRefBaseline(p.base), GitRefBaseline("WORKING"), [], p.root)
+
+    assert "gone" in get_changed_files(review.git_diff)
+
+
+@pytest.mark.parametrize("dirty", ["inventory", "disposition"])
+def test_dirty_tests_only_carrier_is_rejected(ci_project, monkeypatch, dirty):
+    """A caller shortcut on the fingerprint must not skip the classifier's
+    disposition and evidence checks; the native wrapper is kept."""
+    p = ci_project
+    rel = "tests/test_sample.py"
+    (p.root / rel).parent.mkdir(parents=True)
+    (p.root / rel).write_text("def test_sample():\n    assert True\n", encoding="utf-8")
+    _git(p.root, "add", rel)
+
+    def fake_run_mutation(diff_files, baseline_cmd, *, _evidence=None, **_kwargs):
+        finding = _skip(
+            fingerprint="mutation-tests-only",
+            description="claimed tests-only",
+            disposition=(Disposition.CONFIRMED if dirty == "disposition" else Disposition.DISMISSED),
+        )
+        if _evidence is not None and dirty == "inventory":
+            _evidence["inventory"] = {"tests.x__mutmut_1": "killed"}
+        return [finding], []
+
+    monkeypatch.setattr(mutation, "run_mutation", fake_run_mutation)
+    review = reviewed(p, kind="INDEX", paths=[Path(rel)])
+    machine = _machine(p, runner=mutation.run_mutation, review=review)
+    machine.mode = Mode.CI
+    machine._state.mode = Mode.CI
+    findings = machine._run_l2_phase()
+
+    assert [f.fingerprint for f in findings] == ["mutation-tests-only"]
+    assert machine._mutation_not_applicable is False
+    assert machine._mutation_bound_failure is True
+    assert any("invalid bound mutation measurement" in e for e in machine._state.infra_errors)

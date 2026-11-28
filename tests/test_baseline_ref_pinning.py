@@ -701,7 +701,7 @@ def test_pseudo_diff_failure_propagates_without_ref_retry(
         diff_calls.append((base, tuple(paths), cwd))
         raise failure
 
-    def observe_sibling(base, paths, cwd):
+    def observe_sibling(base, paths, cwd, env=None):
         sibling_calls.append((base, tuple(paths), cwd))
         return real_sibling(base, paths, cwd)
 
