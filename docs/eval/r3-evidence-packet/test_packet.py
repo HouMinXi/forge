@@ -376,6 +376,9 @@ def test_a_malformed_execution_record_is_refused_without_a_traceback(project, ma
         pytest.param(
             ("identity", "target", "line"), 5.0, "target does not match", id="target-line-float"
         ),
+        pytest.param(
+            ("identity", "target", "line"), True, "target does not match", id="target-line-bool"
+        ),
     ],
 )
 def test_a_non_integer_execution_field_is_refused_without_a_traceback(project, path, value, refusal):
@@ -392,7 +395,10 @@ def test_a_non_integer_execution_field_is_refused_without_a_traceback(project, p
     _assign(body, path, value)
     _rehashed(body)
     packet.write_text(json.dumps(body), encoding="utf-8")
-    check = _verify(packet, _expectations(project, node, announced["run_id"], body["packet_sha256"]))
+    args = _expectations(project, node, announced["run_id"], body["packet_sha256"])
+    if value is True and path == ("identity", "target", "line"):
+        args[args.index("--expect-line") + 1] = "1"
+    check = _verify(packet, args)
     assert check.returncode == 1
     assert check.stderr == f"packet refused: {refusal}\n"
     assert "Traceback" not in check.stderr
@@ -902,20 +908,35 @@ def test_a_different_identity_digest_is_refused(project, flag, sentence):
     check = _verify(packet, args)
     assert check.returncode == 1
     assert check.stderr == f"packet refused: {sentence}\n"
-    assert "0" * 12 not in check.stderr
+    assert check.stdout == ""
 
 
-def test_a_different_target_line_is_refused(project):
+def test_a_different_target_file_is_refused(project):
+    node = "test_mod.py::test_hits_the_line"
+    result, packet = _run(project, node)
+    assert result.returncode == 0, result.stderr
+    announced = _announced(result)
+    args = _expectations(project, node, announced["run_id"], announced["sha256"])
+    args[args.index("--expect-target-file") + 1] = "other.py"
+    check = _verify(packet, args)
+    assert check.returncode == 1
+    assert check.stderr == "packet refused: target does not match\n"
+    assert check.stdout == ""
+
+
+@pytest.mark.parametrize("shift", [1, -1])
+def test_a_different_target_line_is_refused(project, shift):
     node = "test_mod.py::test_hits_the_line"
     result, packet = _run(project, node)
     assert result.returncode == 0, result.stderr
     announced = _announced(result)
     args = _expectations(project, node, announced["run_id"], announced["sha256"])
     line_at = args.index("--expect-line") + 1
-    args[line_at] = str(int(args[line_at]) + 1)
+    args[line_at] = str(int(args[line_at]) + shift)
     check = _verify(packet, args)
     assert check.returncode == 1
     assert check.stderr == "packet refused: target does not match\n"
+    assert check.stdout == ""
 
 
 @pytest.mark.parametrize("key", ["source", "test", "observer"])
