@@ -35,7 +35,7 @@ dev = [
     "pytest==9.2.0",
     "ruamel.yaml==0.19.1",
     "pytest-asyncio>=1.0",
-    "ruff==0.17.5",
+    "ruff==0.17.6",
     "mutmut>=3.4,<4.0",
     "jsonschema>=4.18",
 ]
