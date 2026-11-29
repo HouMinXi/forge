@@ -15,6 +15,19 @@ and the record can then under-count the line, down to zero. A count of
 zero does not mean the line did not run. The check catches a swap
 that is still in place when the call ends, not one that was undone before
 then.
+
+A swap made on another thread is caught only when it goes through
+sys.settrace. That function is process-wide, so the counter wraps it for
+the duration of the call and any thread's call is visible. A swap that
+calls the C API directly, PyEval_SetTrace, changes only that thread's own
+trace pointer and never passes through sys.settrace, so the wrapper does
+not see it. The pointer lives on the thread state, and no public API reads
+another thread's. PyEval_SetTraceAllThreads, added in 3.12, writes the
+same trace into every thread; it does not report what was there, so it can
+only overwrite the swap, not reveal it. Reading the pointer means depending
+on CPython's internal thread-state layout, which moves between versions,
+and this tool does not do that. A line run under such a swap can still be
+counted as zero.
 """
 
 from __future__ import annotations
