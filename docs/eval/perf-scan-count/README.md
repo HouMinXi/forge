@@ -50,3 +50,18 @@ sees iterations through the tracked list, not every possible operation on
 the input. If a legitimate refactor changes how the parser consumes input,
 revisit the measurement instead of treating a changed count as proof it
 got slower. This does not satisfy the full #33 performance criterion.
+
+## Exercise the exit statuses
+
+With pytest and the project runtime dependencies installed, run:
+
+```bash
+python -m pytest -q docs/eval/perf-scan-count/test_probe_cli.py
+```
+
+This exercises the same `--check` command used for a supplied source tree.
+It uses temporary copies to verify normal, repeated, and restored traversal
+(`0` / `1` / `0`), and separately checks that missing inputs or a malformed
+child report return `2` without printing a measurement. If the stock parser
+stops using the observed traversal, review the check and its control before
+changing what the test expects. This test is opt-in, not a default CI gate.
