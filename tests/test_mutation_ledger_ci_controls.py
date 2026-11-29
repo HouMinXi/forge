@@ -5123,6 +5123,60 @@ def test_subdirectory_review_accepts_an_untracked_symlink_outside(ci_project):
     assert "sub/s.py" in get_changed_files(review.git_diff)
 
 
+def test_untracked_symlink_to_a_binary_target_is_reviewed_as_the_link(ci_project):
+    from code_forge.diff import get_changed_files
+
+    p = ci_project
+    outside = p.root.parent / (p.root.name + "-blob.py")
+    outside.write_bytes(b"x\0y")
+    (p.root / "link.py").symlink_to(outside)
+
+    # Git writes a 120000 entry holding the target text; the target is not part
+    # of the review, so the binary sniff must not run on it.
+    review = resolve_baseline(GitRefBaseline(p.base), GitRefBaseline("WORKING"), [], p.root)
+
+    assert "link.py" in get_changed_files(review.git_diff)
+
+
+def test_index_resolution_validates_against_the_frozen_subject(ci_project, monkeypatch):
+    import code_forge.baseline as baseline_module
+
+    p = ci_project
+    (p.root / "staged.py").write_text("x = 1\n", encoding="utf-8")
+    _git(p.root, "add", "staged.py")
+    seen = {}
+    real = baseline_module._refuse_phantom_paths
+
+    def spy(diff, root, trees, **kwargs):
+        seen["trees"] = trees
+        seen["kwargs"] = kwargs
+        return real(diff, root, trees, **kwargs)
+
+    monkeypatch.setattr(baseline_module, "_refuse_phantom_paths", spy)
+    review = resolve_baseline(GitRefBaseline(p.base), GitRefBaseline("INDEX"), [], p.root)
+
+    assert review.subject_tree is not None
+    assert seen["trees"][1] == review.subject_tree
+    assert seen["kwargs"] == {"include_live": False}
+
+
+def test_index_phantom_check_uses_the_frozen_tree(ci_project):
+    from code_forge.baseline import _refuse_phantom_paths
+    from code_forge.git import write_tree
+
+    p = ci_project
+    frozen = write_tree(p.root)
+    (p.root / "late.py").write_text("x = 1\n", encoding="utf-8")
+    _git(p.root, "add", "late.py")
+    forged = "diff --git a/late.py b/late.py\n--- a/late.py\n+++ b/late.py\n"
+
+    # The live index holds late.py; the frozen subject does not, and the diff
+    # describes the frozen subject.
+    with pytest.raises(BaselineResolutionError, match="exist in neither"):
+        _refuse_phantom_paths(forged, p.root, (p.base, frozen), include_live=False)
+    _refuse_phantom_paths(forged, p.root, (p.base, frozen))
+
+
 def test_dangling_untracked_symlink_is_reviewed(ci_project):
     from code_forge.diff import get_changed_files
 

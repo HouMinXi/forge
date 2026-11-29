@@ -289,12 +289,17 @@ def tree_of(ref: str, cwd: Path) -> str | None:
 _MUTABLE_SOURCE_SUFFIXES = tuple(sorted(f".{name}" for name in _DISPATCH_BY_SUFFIX))
 
 
-def _refuse_non_regular_untracked(path: Path, rel_path: str) -> None:
-    """Refuse an untracked entry that is not a regular file.
+def _refuse_non_regular_untracked(path: Path, rel_path: str) -> bool:
+    """Refuse an entry that cannot be rendered; say whether its bytes are readable.
 
     Opening a FIFO to sniff its first bytes blocks until a writer appears, and
     a device node can never be rendered as a diff. Both are unmeasurable, so
     the review stops instead of hanging or reviewing a smaller scope.
+
+    A symlink is written by git as a 120000 entry that carries its target text,
+    so its target is never opened: reading it would measure a file outside the
+    checkout and could refuse a link git renders fine. Only a plain regular
+    file returns True, which is what allows the binary sniff.
     """
     from .errors import BaselineResolutionError
 
@@ -304,15 +309,21 @@ def _refuse_non_regular_untracked(path: Path, rel_path: str) -> None:
         raise BaselineResolutionError(f"could not stat untracked entry {rel_path!r}: {exc}") from exc
     if stat.S_ISLNK(mode):
         try:
-            mode = os.stat(path).st_mode
+            target = os.stat(path).st_mode
         except OSError:
             # A dangling link is written by git as a 120000 entry; there is
             # nothing to read, so let the diff carry it.
-            return
+            return False
+        if stat.S_ISREG(target):
+            return False
+        raise BaselineResolutionError(
+            f"untracked entry {rel_path!r} is not a regular file (mode {stat.S_IFMT(target):#o})"
+        )
     if not stat.S_ISREG(mode):
         raise BaselineResolutionError(
             f"untracked entry {rel_path!r} is not a regular file (mode {stat.S_IFMT(mode):#o})"
         )
+    return True
 
 
 def repository_root(repo_root: Path) -> Path:
@@ -535,8 +546,8 @@ def working_tree_diff(
             # directory, and --no-index cannot diff one against /dev/null.
             skipped_directories.append(rel_path)
             continue
-        _refuse_non_regular_untracked(full, rel_path)
-        if _is_likely_binary(full):
+        readable = _refuse_non_regular_untracked(full, rel_path)
+        if readable and _is_likely_binary(full):
             if full.suffix.lower() in _MUTABLE_SOURCE_SUFFIXES:
                 # A source file carrying NUL bytes cannot be mutated and was
                 # previously dropped, leaving an empty diff that reads as

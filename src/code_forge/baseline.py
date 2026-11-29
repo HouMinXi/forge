@@ -130,12 +130,18 @@ def _list_tree_paths(root: Path, args: list[str]) -> set[str]:
     return {name for name in result.stdout.decode("utf-8", "surrogateescape").split("\0") if name}
 
 
-def _refuse_phantom_paths(diff: str, root: Path, trees: tuple[str, ...]) -> None:
+def _refuse_phantom_paths(
+    diff: str, root: Path, trees: tuple[str, ...], *, include_live: bool = True
+) -> None:
     """Every path the diff names must exist in one of the trees or the worktree.
 
     A parsed path that exists nowhere is an artefact of decoding, not an edit:
     content carrying a bare CR can move a diff header onto its own line and
     add a file the tree never held. Measuring it would inflate the scope.
+
+    ``include_live`` is off when the subject was frozen: the diff describes
+    that tree, so the index as it stands now is a different version and must
+    not vouch for a path the diff invented.
     """
     changed = get_changed_files(diff)
     if not changed:
@@ -149,10 +155,11 @@ def _refuse_phantom_paths(diff: str, root: Path, trees: tuple[str, ...]) -> None
     known: set[str] = set()
     for tree in trees:
         known |= _list_tree_paths(anchor, ["ls-tree", "-r", "--name-only", "--full-name", "-z", tree])
-    known |= _list_tree_paths(anchor, ["ls-files", "--full-name", "-z"])
-    known |= _list_tree_paths(
-        anchor, ["ls-files", "--others", "--exclude-standard", "--full-name", "-z"]
-    )
+    if include_live:
+        known |= _list_tree_paths(anchor, ["ls-files", "--full-name", "-z"])
+        known |= _list_tree_paths(
+            anchor, ["ls-files", "--others", "--exclude-standard", "--full-name", "-z"]
+        )
 
     # Names git escapes or that are not UTF-8 cannot be matched against the
     # listing reliably; they are left alone rather than refused.
@@ -241,7 +248,10 @@ def _resolve_git(
         head_sha = resolve_git_ref(head.ref, cwd)
         diff = git_diff(base_sha, head_sha, paths, cwd)
     anchor = toplevel(cwd)
-    _refuse_phantom_paths(diff, cwd, (base_sha, head_sha))
+    if subject_tree is not None:
+        _refuse_phantom_paths(diff, cwd, (base_sha, subject_tree), include_live=False)
+    else:
+        _refuse_phantom_paths(diff, cwd, (base_sha, head_sha))
     repo_root = str(anchor)
     source_files = _review_paths_from_root(paths, anchor, cwd)
 
@@ -318,7 +328,10 @@ def _resolve_empty(
         if target_kind == "COMMIT":
             subject_tree = tree_of(head_sha, cwd)
         anchor = toplevel(cwd)
-        _refuse_phantom_paths(diff, cwd, (empty_tree_sha, head_sha))
+        if subject_tree is not None:
+            _refuse_phantom_paths(diff, cwd, (empty_tree_sha, subject_tree), include_live=False)
+        else:
+            _refuse_phantom_paths(diff, cwd, (empty_tree_sha, head_sha))
         repo_root = str(anchor)
         source_files = _review_paths_from_root(paths, anchor, cwd)
         return ResolvedReview(
