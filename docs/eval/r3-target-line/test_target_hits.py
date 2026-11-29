@@ -479,3 +479,82 @@ def test_a_tracer_cleared_in_another_thread_writes_no_record(project, tmp_path):
     proc.join(60)
     assert proc.exitcode == 0, proc.exitcode
     assert recv.recv() == {"refused": True, "written": False}
+
+
+def _stale_wrapper_child(root, line, output, send):
+    import importlib.util
+
+    (root / "test_mod.py").write_text(
+        "import sys\nimport mod\nSAVED = None\n"
+        "def test_one():\n    global SAVED\n    SAVED = sys.settrace\n    assert mod.hit() == 1\n"
+        "def test_two():\n    assert mod.hit() == 1\n"
+        "def teardown_function(function):\n"
+        "    if function.__name__ == 'test_one' and SAVED is not None:\n        SAVED(None)\n",
+        encoding="utf-8",
+    )
+    spec = importlib.util.spec_from_file_location("r3_target_stale", CLI)
+    observer = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(observer)
+    try:
+        observer.run(root, root / "mod.py", line, output, ["test_mod.py"])
+        refused = False
+    except observer.TargetError as exc:
+        refused = "changed during the call" in str(exc)
+    send.send({"refused": refused, "written": output.exists()})
+    send.close()
+
+
+def test_a_stale_wrapper_does_not_refuse_the_next_call(project, tmp_path):
+    import multiprocessing
+
+    output = tmp_path / "record.json"
+    context = multiprocessing.get_context("spawn")
+    recv, send = context.Pipe(duplex=False)
+    proc = context.Process(
+        target=_stale_wrapper_child,
+        args=(project, _target_line(MODULE, "return VALUE"), output, send),
+    )
+    proc.start()
+    send.close()
+    proc.join(60)
+    assert proc.exitcode == 0, proc.exitcode
+    assert recv.recv() == {"refused": False, "written": True}
+
+
+def _setter_child(root, line, output, send):
+    import importlib.util
+    import sys
+
+    (root / "test_mod.py").write_text(
+        "import sys\nimport mod\nORIGINAL = sys.settrace\n"
+        "def mine(trace):\n    return ORIGINAL(trace)\n"
+        "def test_replaces_the_setter():\n    sys.settrace = mine\n    assert mod.hit() == 1\n",
+        encoding="utf-8",
+    )
+    spec = importlib.util.spec_from_file_location("r3_target_setter", CLI)
+    observer = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(observer)
+    try:
+        observer.run(root, root / "mod.py", line, output, ["test_mod.py::test_replaces_the_setter"])
+        refused = False
+    except observer.TargetError as exc:
+        refused = "changed during the call" in str(exc)
+    send.send({"refused": refused, "written": output.exists(), "setter": sys.settrace.__name__})
+    send.close()
+
+
+def test_a_replaced_setter_is_kept_and_no_record_is_written(project, tmp_path):
+    import multiprocessing
+
+    output = tmp_path / "record.json"
+    context = multiprocessing.get_context("spawn")
+    recv, send = context.Pipe(duplex=False)
+    proc = context.Process(
+        target=_setter_child,
+        args=(project, _target_line(MODULE, "return VALUE"), output, send),
+    )
+    proc.start()
+    send.close()
+    proc.join(60)
+    assert proc.exitcode == 0, proc.exitcode
+    assert recv.recv() == {"refused": True, "written": False, "setter": "mine"}

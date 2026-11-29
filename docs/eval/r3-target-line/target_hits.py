@@ -9,12 +9,12 @@ not: another process, another selection, a skipped or interrupted run, or a
 line reached only off the traced path all produce the same empty record.
 
 The counter refuses when a trace was already installed, and it checks again
-when the call returns. That second check only sees the trace that is current
-at the end. A test can swap the trace out, run the line, and swap it back,
-and the record can then under-count the line, down to zero. A count of
-zero does not mean the line did not run. The check catches a swap
-that is still in place when the call ends, not one that was undone before
-then.
+when the call returns. The end check only sees the trace that is current
+then, so a swap that was undone before the call returns still slips past it.
+A swap that goes through sys.settrace does not: the counter wraps that
+function for the whole call, and the wrapper records the swap even when the
+original trace is put back afterwards. A count of zero does not mean the
+line did not run.
 
 A swap made on another thread is caught only when it goes through
 sys.settrace. That function is process-wide, so the counter wraps it for
@@ -141,23 +141,28 @@ class LineHits:
         _SETTRACE_LOCK.acquire()
         real = sys.settrace
         self._real_settrace = real
+        self._watching_live = True
 
         def watching(trace, real=real):
-            # Any call other than our own installing the scope is someone
-            # replacing or clearing the trace, on this thread or another.
+            # Only while the call is running. A wrapper kept past the call and
+            # invoked later must not mark a call that has already finished.
             # None counts: our own cleanup runs after the wrapper is gone, so
             # a None seen here came from the code under observation.
-            if trace is not self._installed:
+            if self._watching_live and trace is not self._installed:
                 self.displaced = True
             return real(trace)
 
+        self._watching = watching
         sys.settrace = watching
 
     def _disarm_settrace(self) -> None:
         real = getattr(self, "_real_settrace", None)
         if real is None:
             return
-        sys.settrace = real
+        # Only take the setter back if it is still ours. Something that
+        # replaced the setter itself keeps its replacement.
+        if sys.settrace is getattr(self, "_watching", None):
+            sys.settrace = real
         self._real_settrace = None
         _SETTRACE_LOCK.release()
 
@@ -170,12 +175,19 @@ class LineHits:
             threading.settrace(None)
 
     def end(self, token: object) -> None:
+        # Stop the wrapper before reading the trace, so its own bookkeeping
+        # cannot mark the call it is finishing.
+        self._watching_live = False
         installed = getattr(self, "_installed", None)
         if installed is not None and (
             sys.gettrace() is not installed or threading.gettrace() is not installed
         ):
             # The trace was swapped out while the call ran, so the count covers
             # only the stretch before the swap. Drop it rather than report it.
+            self.displaced = True
+        if sys.settrace is not getattr(self, "_watching", None):
+            # The setter itself was replaced. Swaps made through the new setter
+            # never reached the wrapper, so the observation is incomplete.
             self.displaced = True
         self._release()
         with self.lock:
