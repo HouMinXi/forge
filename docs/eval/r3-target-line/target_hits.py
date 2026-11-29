@@ -139,14 +139,17 @@ class LineHits:
     def _arm_settrace(self) -> None:
         """Wrap the process-wide settrace so a swap on any thread is visible."""
         _SETTRACE_LOCK.acquire()
-        self._real_settrace = sys.settrace
+        real = sys.settrace
+        self._real_settrace = real
 
-        def watching(trace):
-            # Any call other than our own installing or clearing the scope is
-            # someone replacing the trace, on this thread or another.
-            if trace is not self._installed and trace is not None:
+        def watching(trace, real=real):
+            # Any call other than our own installing the scope is someone
+            # replacing or clearing the trace, on this thread or another.
+            # None counts: our own cleanup runs after the wrapper is gone, so
+            # a None seen here came from the code under observation.
+            if trace is not self._installed:
                 self.displaced = True
-            return self._real_settrace(trace)
+            return real(trace)
 
         sys.settrace = watching
 

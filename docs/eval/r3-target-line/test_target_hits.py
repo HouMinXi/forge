@@ -439,3 +439,43 @@ def test_a_tracer_swapped_in_another_thread_writes_no_record(project, tmp_path):
     proc.join(60)
     assert proc.exitcode == 0, proc.exitcode
     assert recv.recv() == {"refused": True, "written": False}
+
+
+def _thread_clear_child(root, line, output, send):
+    import importlib.util
+
+    (root / "test_mod.py").write_text(
+        "import sys\nimport threading\nimport mod\n"
+        "def worker():\n    sys.settrace(None)\n    assert mod.hit() == 1\n"
+        "def test_hits_the_line():\n"
+        "    thread = threading.Thread(target=worker)\n"
+        "    thread.start()\n    thread.join()\n",
+        encoding="utf-8",
+    )
+    spec = importlib.util.spec_from_file_location("r3_target_threadclear", CLI)
+    observer = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(observer)
+    try:
+        observer.run(root, root / "mod.py", line, output, ["test_mod.py::test_hits_the_line"])
+        refused = False
+    except observer.TargetError as exc:
+        refused = "changed during the call" in str(exc)
+    send.send({"refused": refused, "written": output.exists()})
+    send.close()
+
+
+def test_a_tracer_cleared_in_another_thread_writes_no_record(project, tmp_path):
+    import multiprocessing
+
+    output = tmp_path / "record.json"
+    context = multiprocessing.get_context("spawn")
+    recv, send = context.Pipe(duplex=False)
+    proc = context.Process(
+        target=_thread_clear_child,
+        args=(project, _target_line(MODULE, "return VALUE"), output, send),
+    )
+    proc.start()
+    send.close()
+    proc.join(60)
+    assert proc.exitcode == 0, proc.exitcode
+    assert recv.recv() == {"refused": True, "written": False}
