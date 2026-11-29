@@ -104,3 +104,37 @@ def test_failing_git_diff_blocks_instead_of_skipping(tmp_path, monkeypatch):
     result, stderr = _run(tmp_path)
     assert result == EXIT_FAIL
     assert "git diff --cached failed" in stderr
+
+
+def test_staged_file_outside_the_cwd_is_still_seen_with_relative_diff_config(tmp_path, monkeypatch):
+    """A commit made from a subdirectory must not hide staged sources.
+
+    With ``diff.relative=true`` git hides every path outside the current
+    directory and shortens the rest, so gate-check would report "no source
+    files staged" and skip the tests. ``--no-relative`` keeps the listing
+    repository-wide.
+    """
+    monkeypatch.setenv("GIT_CEILING_DIRECTORIES", str(tmp_path.parent.resolve()))
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", "/dev/null")
+    monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
+    _git(tmp_path, "init", "-q")
+    _git(tmp_path, "config", "diff.relative", "true")
+    (tmp_path / "other").mkdir()
+    (tmp_path / "other" / "x.py").write_text("x = 1\n")
+    _git(tmp_path, "add", "--", "other/x.py")
+    sub = tmp_path / "pkg"
+    sub.mkdir()
+    forge_dir = sub / ".code-forge"
+    forge_dir.mkdir()
+    config = {
+        "test": {
+            "command": ["python3", "-c", "raise SystemExit(1)"],
+            "source_patterns": ["*.py"],
+        }
+    }
+    (forge_dir / "gate.yaml").write_text(yaml.dump(config))
+
+    stderr = StringIO()
+    result = run_gate_check(args=None, env={}, cwd=sub, stdout=StringIO(), stderr=stderr)
+
+    assert result == EXIT_FAIL, stderr.getvalue()

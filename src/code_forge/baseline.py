@@ -9,9 +9,12 @@ this module dispatches to the right resolution path.
 from __future__ import annotations
 
 from dataclasses import asdict, dataclass
+import os
+import subprocess
 from pathlib import Path
 from typing import Optional, Union
 
+from .diff import get_changed_files
 from .errors import BaselineResolutionError
 from .git import (
     INDEX,
@@ -22,6 +25,7 @@ from .git import (
     git_diff,
     is_git_repo,
     is_pseudo_ref,
+    repository_root,
     resolve_git_ref,
     working_tree_diff,
 )
@@ -73,6 +77,9 @@ class ResolvedReview:
     target_kind: Optional[str] = None
     diff_paths: tuple[str, ...] | None = None
     subject_tree: Optional[str] = None
+    # Checkout root the diff paths are spelled from; lets a review started in
+    # a subdirectory measure them without re-rooting each path.
+    repo_root: str | None = None
 
 
 def resolve_baseline(
@@ -102,6 +109,100 @@ def resolve_baseline(
             )
         return _resolve_empty(head_spec, paths, cwd)
     raise BaselineResolutionError("unknown baseline spec type: %s" % type(baseline_spec))
+
+
+def _list_tree_paths(root: Path, args: list[str]) -> set[str]:
+    try:
+        result = subprocess.run(["git", "-C", str(root), *args], capture_output=True, timeout=120)
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise BaselineResolutionError(
+            "could not list %s (cwd=%s): %s" % (" ".join(args), root, exc)
+        ) from exc
+    if result.returncode != 0:
+        raise BaselineResolutionError(
+            "could not list %s (cwd=%s): %s"
+            % (
+                " ".join(args),
+                root,
+                result.stderr.decode("utf-8", "replace").strip(),
+            )
+        )
+    return {name for name in result.stdout.decode("utf-8", "surrogateescape").split("\0") if name}
+
+
+def _refuse_phantom_paths(
+    diff: str, root: Path, trees: tuple[str, ...], *, include_live: bool = True
+) -> None:
+    """Every path the diff names must exist in one of the trees or the worktree.
+
+    A parsed path that exists nowhere is an artefact of decoding, not an edit:
+    content carrying a bare CR can move a diff header onto its own line and
+    add a file the tree never held. Measuring it would inflate the scope.
+
+    ``include_live`` is off when the subject was frozen: the diff describes
+    that tree, so the index as it stands now is a different version and must
+    not vouch for a path the diff invented.
+    """
+    changed = get_changed_files(diff)
+    if not changed:
+        # A diff that parses to nothing is judged by the review itself, which
+        # refuses an unparseable diff before any measurement runs; raising here
+        # as well would report the same failure twice with a less precise
+        # reason (an unmerged index, for instance, has no file frames).
+        return
+    # Listings are scoped to their working directory, so query the root.
+    anchor = toplevel(root)
+    known: set[str] = set()
+    for tree in trees:
+        known |= _list_tree_paths(anchor, ["ls-tree", "-r", "--name-only", "--full-name", "-z", tree])
+    if include_live:
+        known |= _list_tree_paths(anchor, ["ls-files", "--full-name", "-z"])
+        known |= _list_tree_paths(
+            anchor, ["ls-files", "--others", "--exclude-standard", "--full-name", "-z"]
+        )
+
+    # Names git escapes or that are not UTF-8 cannot be matched against the
+    # listing reliably; they are left alone rather than refused.
+    unknown = sorted(
+        {
+            path
+            for path in changed
+            if path not in known and path.isprintable() and path.isascii() and "\\" not in path
+        }
+    )
+    if unknown:
+        raise BaselineResolutionError(
+            "the diff names paths that exist in neither the baseline nor the "
+            "working tree: %s" % (unknown[:3],)
+        )
+
+
+def _review_paths_from_root(paths: list[Path], anchor: Path, cwd: Path) -> list[Path]:
+    """Spell the requested paths from the checkout root.
+
+    The diff, the mutation runner and the machine all join from the root, so a
+    path typed relative to the caller's directory has to be re-spelled here;
+    otherwise a review selects one file and measures another. Only the caller's
+    directory is resolved: the reviewed entry itself is joined lexically, so a
+    symlinked file stays the entry under review.
+    """
+    base = os.path.realpath(cwd)
+    root = os.path.realpath(anchor)
+    spelled: list[Path] = []
+    for entry in paths:
+        raw = str(entry)
+        if os.path.isabs(raw):
+            # The directory part is resolved so a path typed through a symlink
+            # comes back inside the checkout; the leaf stays lexical.
+            parent, leaf = os.path.split(os.path.normpath(raw))
+            absolute = os.path.join(os.path.realpath(parent), leaf)
+        else:
+            absolute = os.path.join(base, raw)
+        try:
+            spelled.append(Path(os.path.relpath(os.path.normpath(absolute), root)))
+        except (OSError, ValueError):
+            spelled.append(entry)
+    return spelled
 
 
 def _resolve_git(
@@ -146,20 +247,28 @@ def _resolve_git(
     else:
         head_sha = resolve_git_ref(head.ref, cwd)
         diff = git_diff(base_sha, head_sha, paths, cwd)
+    anchor = toplevel(cwd)
+    if subject_tree is not None:
+        _refuse_phantom_paths(diff, cwd, (base_sha, subject_tree), include_live=False)
+    else:
+        _refuse_phantom_paths(diff, cwd, (base_sha, head_sha))
+    repo_root = str(anchor)
+    source_files = _review_paths_from_root(paths, anchor, cwd)
 
     target_kind = head.ref if head.ref in (WORKING, INDEX) else "COMMIT"
     if target_kind == "COMMIT":
         subject_tree = tree_of(head_sha, cwd)
     return ResolvedReview(
-        source_files=paths,
+        source_files=source_files,
         baseline_content=None,
         git_diff=diff,
         mode_hint="git",
         base_sha=base_sha,
         head_sha=head_sha,
         target_kind=target_kind,
-        diff_paths=tuple(str(path) for path in paths),
+        diff_paths=tuple(str(path) for path in source_files),
         subject_tree=subject_tree,
+        repo_root=repo_root,
     )
 
 
@@ -218,16 +327,24 @@ def _resolve_empty(
         target_kind = head_spec.ref if head_spec.ref in (WORKING, INDEX) else "COMMIT"
         if target_kind == "COMMIT":
             subject_tree = tree_of(head_sha, cwd)
+        anchor = toplevel(cwd)
+        if subject_tree is not None:
+            _refuse_phantom_paths(diff, cwd, (empty_tree_sha, subject_tree), include_live=False)
+        else:
+            _refuse_phantom_paths(diff, cwd, (empty_tree_sha, head_sha))
+        repo_root = str(anchor)
+        source_files = _review_paths_from_root(paths, anchor, cwd)
         return ResolvedReview(
-            source_files=paths,
+            source_files=source_files,
             baseline_content=None,
             git_diff=diff,
             mode_hint="git",
             base_sha=empty_tree_sha,
             head_sha=head_sha,
             target_kind=target_kind,
-            diff_paths=tuple(str(path) for path in paths),
+            diff_paths=tuple(str(path) for path in source_files),
             subject_tree=subject_tree,
+            repo_root=repo_root,
         )
     mode = "git" if is_git_repo(cwd) else "non-git"
     return ResolvedReview(
@@ -253,3 +370,8 @@ def serialize_baseline_spec(spec: BaselineSpec) -> str:
     if isinstance(spec, EmptyBaseline):
         return "empty"
     raise BaselineResolutionError("cannot serialize unknown spec type: %s" % type(spec))
+
+
+def toplevel(root: Path) -> Path:
+    """Repository root for a working directory inside it."""
+    return repository_root(root)

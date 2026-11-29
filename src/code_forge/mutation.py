@@ -1123,7 +1123,7 @@ def _without_deleted_sources(py_files: list[str], cwd: Path) -> list[str]:
                 "git",
                 "--no-optional-locks",
                 "diff",
-                "--relative",
+                "--no-relative",
                 "--no-renames",
                 "--no-ext-diff",
                 "--no-textconv",

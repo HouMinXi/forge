@@ -4385,6 +4385,16 @@ def _startup_banner_line(
     return line
 
 
+def _review_root(resolved, cwd: Path) -> Path:
+    """Checkout root the reviewed paths are spelled from."""
+    return Path(resolved.repo_root) if resolved.repo_root else cwd
+
+
+def _l2_runner_for(resolved, cwd: Path):
+    """Mutation runner bound to the root the reviewed paths use."""
+    return build_l2_runner(cwd=_review_root(resolved, cwd))
+
+
 def _test_config_root(args, env, cwd: Path) -> Path | None:
     """--test-config-root / FORGE_TEST_CONFIG_ROOT (#140): an explicit gate
     config outside the reviewed checkout, so CI need not track gate.yaml."""
@@ -4777,6 +4787,9 @@ def _run(args, env, cwd: Path, *, audit_diagnostics=None) -> Verdict:
         if effective_paths:
             resolved = replace(resolved, source_files=effective_paths)
 
+    # The reviewed paths are spelled from the checkout root, so the mutation
+    # runner must be bound there too: bound to a subdirectory it would mutate
+    # nothing (and the evidence carrier would report an error).
     # Empty-diff guard: nothing to review, tell the user explicitly.
     if not resolved.git_diff and not resolved.source_files:
         print("code-forge: no changes to review", file=sys.stderr)
@@ -4794,9 +4807,9 @@ def _run(args, env, cwd: Path, *, audit_diagnostics=None) -> Verdict:
             target_kind=resolved.target_kind,
             git_diff=resolved.git_diff,
             source_files=resolved.source_files,
-            source_root=cwd,
+            source_root=_review_root(resolved, cwd),
             config_root=test_config_root or cwd,
-            runner=build_l2_runner(cwd=cwd),
+            runner=_l2_runner_for(resolved, cwd),
             ci_detached=mode == Mode.CI,
             base_sha=resolved.base_sha,
             allow_untracked=mode != Mode.CI,
@@ -5491,7 +5504,7 @@ def _run_hold_loop(
             # that found no survivors -- the CLI reported a gate it never
             # ran. build_l2_runner degrades to MUTATION_SKIPPED when mutmut
             # is absent, so this costs nothing where it cannot measure.
-            l2_runner=build_l2_runner(cwd=cwd),
+            l2_runner=_l2_runner_for(resolved, cwd),
             e2e_runner=build_e2e_checker(),
             advisory_runners=[
                 _taint_runner,

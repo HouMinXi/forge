@@ -16,13 +16,17 @@ Existing Phase 1 API unchanged. New surface (B1 + H2 fixes):
   - git_diff(baseline, head, ...) -> str
 """
 
+import os
 import re
 import shutil
+import stat
 import subprocess
 import warnings
 from datetime import UTC, datetime
 from pathlib import Path
 from types import MappingProxyType
+
+from .mutation_dispatch import _BY_SUFFIX as _DISPATCH_BY_SUFFIX
 
 # Safe known flags that are allowed despite starting with --
 _SAFE_FLAGS = frozenset({"--staged", "--cached"})
@@ -34,6 +38,7 @@ _MACHINE_DIFF_OPTIONS = (
     "--no-color",
     "--src-prefix=a/",
     "--dst-prefix=b/",
+    "--no-relative",
     "--binary",
 )
 
@@ -279,6 +284,64 @@ def tree_of(ref: str, cwd: Path) -> str | None:
     return result.stdout.strip() or None
 
 
+# The gate's own dispatch table decides which files a mutation engine will
+# run on; content it cannot measure is refused rather than dropped.
+_MUTABLE_SOURCE_SUFFIXES = tuple(sorted(f".{name}" for name in _DISPATCH_BY_SUFFIX))
+
+
+def _refuse_non_regular_untracked(path: Path, rel_path: str) -> bool:
+    """Refuse an entry that cannot be rendered; say whether its bytes are readable.
+
+    Opening a FIFO to sniff its first bytes blocks until a writer appears, and
+    a device node can never be rendered as a diff. Both are unmeasurable, so
+    the review stops instead of hanging or reviewing a smaller scope.
+
+    A symlink is written by git as a 120000 entry that carries its target text,
+    so its target is never opened: reading it would measure a file outside the
+    checkout and could refuse a link git renders fine. Only a plain regular
+    file returns True, which is what allows the binary sniff.
+    """
+    from .errors import BaselineResolutionError
+
+    try:
+        mode = os.lstat(path).st_mode
+    except OSError as exc:
+        raise BaselineResolutionError(f"could not stat untracked entry {rel_path!r}: {exc}") from exc
+    if stat.S_ISLNK(mode):
+        try:
+            target = os.stat(path).st_mode
+        except OSError:
+            # A dangling link is written by git as a 120000 entry; there is
+            # nothing to read, so let the diff carry it.
+            return False
+        if stat.S_ISREG(target):
+            return False
+        raise BaselineResolutionError(
+            f"untracked entry {rel_path!r} is not a regular file (mode {stat.S_IFMT(target):#o})"
+        )
+    if not stat.S_ISREG(mode):
+        raise BaselineResolutionError(
+            f"untracked entry {rel_path!r} is not a regular file (mode {stat.S_IFMT(mode):#o})"
+        )
+    return True
+
+
+def repository_root(repo_root: Path) -> Path:
+    """Toplevel of the checkout holding ``repo_root``; falls back to it."""
+    try:
+        result = subprocess.run(
+            ["git", "-C", str(repo_root), "rev-parse", "--show-toplevel"],
+            capture_output=True,
+            timeout=60,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return repo_root
+    if result.returncode != 0:
+        return repo_root
+    name = result.stdout.decode("utf-8", "surrogateescape").removesuffix("\n")
+    return Path(name) if name else repo_root
+
+
 def _is_likely_binary(path: Path) -> bool:
     """H2 fix: heuristic binary detection via null-byte in first 8KB.
 
@@ -411,7 +474,12 @@ def working_tree_diff(
     Tracked diff: `git diff <baseline_ref> -- <paths>`.
     Untracked: enumerate via `git ls-files --others --exclude-standard`,
     synthesize as full-add via `git diff --no-index /dev/null <file>`.
-    H2 fix: binary untracked files are SKIPPED with warnings.warn.
+    H2 fix: binary untracked files are SKIPPED with warnings.warn. Untracked
+    entries that are directories on disk (nested repositories, directory
+    symlinks) are skipped the same way: `--no-index` cannot diff them against
+    /dev/null. A regular untracked entry whose diff comes back empty is refused
+    rather than dropped from scope, and so is a `.py` carrying NUL bytes: it
+    cannot be mutated, and skipping it would leave an empty diff.
 
     Exit code handling (R2-1 + R3-1): all git diff calls accept exit 0/1,
     raise BaselineResolutionError on exit 2+. Follows Phase 1 run_git_diff
@@ -442,27 +510,51 @@ def working_tree_diff(
         )
     tracked = tracked_result.stdout
 
-    # Untracked files (ls-files has no exit-1-normal semantics)
-    ls_cmd = ["git", "ls-files", "-z", "--others", "--exclude-standard", "--"] + [str(p) for p in paths]
-    untracked_paths = [
-        line
-        for line in subprocess.run(
-            ls_cmd,
-            cwd=repo_root,
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            check=True,
-        ).stdout.split("\0")
-        if line
+    # Untracked files (ls-files has no exit-1-normal semantics). The listing is
+    # widened to the whole checkout when no paths were given, because the
+    # tracked diff is repo-wide too: a review started in a subdirectory must
+    # not lose the untracked files above it.
+    anchor = repository_root(repo_root)
+    scope = [str(p) for p in paths] or [":/"]
+    ls_cmd = [
+        "git",
+        "ls-files",
+        "-z",
+        "--others",
+        "--exclude-standard",
+        "--full-name",
+        "--",
+        *scope,
     ]
+    # Decode as bytes: universal-newline decoding would turn a CR inside a
+    # file name into a newline and hand git a path that does not exist.
+    listing = subprocess.run(
+        ls_cmd,
+        cwd=repo_root,
+        capture_output=True,
+        check=True,
+    ).stdout
+    untracked_paths = [name for name in listing.decode("utf-8", "surrogateescape").split("\0") if name]
 
     untracked_diffs: list[str] = []
     skipped_binary: list[str] = []
+    skipped_directories: list[str] = []
     for rel_path in sorted(untracked_paths):
-        full = repo_root / rel_path
-        if _is_likely_binary(full):
+        full = anchor / rel_path
+        if full.is_dir():
+            # A nested repository or a directory symlink: git reports the
+            # directory, and --no-index cannot diff one against /dev/null.
+            skipped_directories.append(rel_path)
+            continue
+        readable = _refuse_non_regular_untracked(full, rel_path)
+        if readable and _is_likely_binary(full):
+            if full.suffix.lower() in _MUTABLE_SOURCE_SUFFIXES:
+                # A source file carrying NUL bytes cannot be mutated and was
+                # previously dropped, leaving an empty diff that reads as
+                # "no changes to review".
+                raise BaselineResolutionError(
+                    f"untracked source file {rel_path!r} is binary; a review cannot measure it"
+                )
             skipped_binary.append(rel_path)
             continue
         # R2-1: git diff --no-index exit codes:
@@ -480,7 +572,7 @@ def working_tree_diff(
         ]
         result = subprocess.run(
             cmd,
-            cwd=repo_root,
+            cwd=anchor,
             capture_output=True,
             text=True,
             encoding="utf-8",
@@ -491,7 +583,21 @@ def working_tree_diff(
             raise BaselineResolutionError(
                 f"git diff --no-index failed for untracked file {rel_path} (exit {int(result.returncode)}): {result.stderr.strip()}"
             )
+        if not result.stdout:
+            # Silence here means the file cannot be represented in the diff;
+            # dropping it would review a smaller scope than the tree holds.
+            raise BaselineResolutionError(
+                f"git diff --no-index produced no output for untracked file {rel_path!r}"
+            )
         untracked_diffs.append(result.stdout)
+
+    if skipped_directories:
+        warnings.warn(
+            f"forge: skipped {len(skipped_directories)} untracked director"
+            f"{'y' if len(skipped_directories) == 1 else 'ies'} from working-tree diff: "
+            f"{skipped_directories[:3]}{'...' if len(skipped_directories) > 3 else ''}",
+            stacklevel=2,
+        )
 
     if skipped_binary:
         warnings.warn(
@@ -499,7 +605,13 @@ def working_tree_diff(
             stacklevel=2,
         )
 
-    return tracked + "\n".join(untracked_diffs)
+    sections = [section for section in [tracked, *untracked_diffs] if section]
+    joined = ""
+    for section in sections:
+        if joined and not joined.endswith("\n"):
+            joined += "\n"
+        joined += section
+    return joined
 
 
 # Hex characters for SHA validation (not isalnum -- rejects G-Z)

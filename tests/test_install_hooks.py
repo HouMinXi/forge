@@ -1196,12 +1196,23 @@ class TestPlanningLeakGuard:
     def test_planning_leak_guard_block_content(self):
         """Guard block contains git diff, grep pattern, BLOCKED message, and exit 1."""
         block = _build_planning_leak_guard()
-        assert "git diff --cached --name-only" in block
+        assert "git diff --cached --no-relative --name-only" in block
         assert "grep -E" in block
         assert ".planning/" in block
         assert "CLAUDE" in block
         assert "code-forge: BLOCKED" in block
         assert "exit 1" in block
+
+    def test_non_code_carveout_lists_staged_paths_from_the_root(self):
+        """The carve-out asks git for repository-wide paths.
+
+        Git runs a pre-commit hook at the worktree root, so a subdirectory
+        commit already sees every path; the flag keeps the command correct when
+        the hook body is run by hand from elsewhere, and matches the gate and
+        mutation scans that share the same exposure.
+        """
+        content = generate_hook_content("code-forge gate-check", None)
+        assert "git diff --cached --no-relative --name-only" in content
 
     def test_planning_leak_guard_disabled_by_default(self):
         """Default generate_hook_content does NOT include the planning-leak guard."""

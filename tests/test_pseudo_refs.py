@@ -165,6 +165,12 @@ class TestIsLikelyBinary:
 class TestWorkingTreeDiff:
     """SC-3: WORKING pseudo-ref includes tracked + untracked."""
 
+    @pytest.fixture(autouse=True)
+    def _root_is_the_workdir(self, monkeypatch):
+        # The temp checkout is its own toplevel; skip the extra git call so the
+        # subprocess mocks stay one-to-one with the diff calls.
+        monkeypatch.setattr("code_forge.git.repository_root", lambda path: path)
+
     def test_tracked_changes_included(self, git_repo):
         tracked = git_repo / "tracked.py"
         tracked.write_text("print('modified')\n")
@@ -283,7 +289,7 @@ class TestWorkingTreeDiff:
     def test_tracked_diff_uses_tolerant_decode(self, mock_run, tmp_path):
         mock_run.side_effect = [
             MagicMock(returncode=1, stdout="diff --git a/f b/f\n", stderr=""),
-            MagicMock(returncode=0, stdout="", stderr=""),
+            MagicMock(returncode=0, stdout=b"", stderr=""),
         ]
         out = working_tree_diff("HEAD", [Path(".")], tmp_path)
         assert out == "diff --git a/f b/f\n"
@@ -296,6 +302,7 @@ class TestWorkingTreeDiff:
                 "--no-color",
                 "--src-prefix=a/",
                 "--dst-prefix=b/",
+                "--no-relative",
                 "--binary",
                 "HEAD",
                 "--",
@@ -309,21 +316,29 @@ class TestWorkingTreeDiff:
             check=False,
         )
         assert mock_run.call_args_list[1] == call(
-            ["git", "ls-files", "-z", "--others", "--exclude-standard", "--", "."],
+            [
+                "git",
+                "ls-files",
+                "-z",
+                "--others",
+                "--exclude-standard",
+                "--full-name",
+                "--",
+                ".",
+            ],
             cwd=tmp_path,
             capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
             check=True,
         )
 
     @patch("code_forge.git._is_likely_binary", return_value=False)
     @patch("code_forge.git.subprocess.run")
     def test_untracked_uses_no_index_and_newline_join(self, mock_run, _mock_binary, tmp_path):
+        (tmp_path / "a.py").write_text("x\n")
+        (tmp_path / "b.py").write_text("y\n")
         mock_run.side_effect = [
             MagicMock(returncode=0, stdout="tracked\n", stderr=""),
-            MagicMock(returncode=0, stdout="a.py\0b.py\0", stderr=""),
+            MagicMock(returncode=0, stdout=b"a.py\0b.py\0", stderr=""),
             MagicMock(returncode=1, stdout="U1", stderr=""),
             MagicMock(returncode=1, stdout="U2", stderr=""),
         ]
@@ -338,6 +353,7 @@ class TestWorkingTreeDiff:
                 "--no-color",
                 "--src-prefix=a/",
                 "--dst-prefix=b/",
+                "--no-relative",
                 "--binary",
                 "--no-index",
                 "--",
@@ -360,6 +376,7 @@ class TestWorkingTreeDiff:
                 "--no-color",
                 "--src-prefix=a/",
                 "--dst-prefix=b/",
+                "--no-relative",
                 "--binary",
                 "--no-index",
                 "--",
@@ -376,20 +393,23 @@ class TestWorkingTreeDiff:
 
     @patch("code_forge.git._is_likely_binary", return_value=False)
     @patch("code_forge.git.subprocess.run")
-    def test_untracked_no_index_exit_zero_is_kept(self, mock_run, _mock_binary, tmp_path):
+    def test_untracked_no_index_empty_output_is_refused(self, mock_run, _mock_binary, tmp_path):
+        # git prints a header block even for an empty file, so silence means
+        # the entry cannot be represented; keeping it would shrink the scope.
+        (tmp_path / "a.py").write_text("x\n")
         mock_run.side_effect = [
             MagicMock(returncode=0, stdout="", stderr=""),
-            MagicMock(returncode=0, stdout="a.py\0", stderr=""),
-            MagicMock(returncode=0, stdout="U0", stderr=""),
+            MagicMock(returncode=0, stdout=b"a.py\0", stderr=""),
+            MagicMock(returncode=0, stdout="", stderr=""),
         ]
-        out = working_tree_diff("HEAD", [Path(".")], tmp_path)
-        assert out == "U0"
+        with pytest.raises(BaselineResolutionError, match="produced no output"):
+            working_tree_diff("HEAD", [Path(".")], tmp_path)
 
     @patch("code_forge.git.subprocess.run")
     def test_untracked_no_index_failure_raises(self, mock_run, tmp_path):
         mock_run.side_effect = [
             MagicMock(returncode=0, stdout="", stderr=""),
-            MagicMock(returncode=0, stdout="keep.py\0", stderr=""),
+            MagicMock(returncode=0, stdout=b"keep.py\0", stderr=""),
             MagicMock(returncode=2, stdout="", stderr="fatal: no-index"),
         ]
         (tmp_path / "keep.py").write_text("x\n")
@@ -450,6 +470,7 @@ class TestCachedDiff:
                 "--no-color",
                 "--src-prefix=a/",
                 "--dst-prefix=b/",
+                "--no-relative",
                 "--binary",
                 "--cached",
                 "HEAD",
@@ -523,6 +544,7 @@ class TestGitDiff:
                 "--no-color",
                 "--src-prefix=a/",
                 "--dst-prefix=b/",
+                "--no-relative",
                 "--binary",
                 "HEAD~1",
                 "HEAD",

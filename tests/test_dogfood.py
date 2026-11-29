@@ -388,7 +388,7 @@ class TestDogfood:
         assert "planning-leak guard" in hook_text, (
             "Hook should contain planning-leak guard for forge repos.\nHook content:\n%s" % hook_text
         )
-        assert "_LEAK=$(git diff --cached --name-only" in hook_text, (
+        assert "_LEAK=$(git diff --cached --no-relative --name-only" in hook_text, (
             "Hook should contain the leak detection logic"
         )
 

@@ -3690,6 +3690,18 @@ class StateMachine:
         diff_files = [str(f) for f in self._executable_source_files()]
 
         if not diff_files:
+            from .diff import get_changed_files
+
+            diff_text = self.resolved_review.git_diff or ""
+            if diff_text.strip() and not get_changed_files(diff_text):
+                # A diff with content that parses to no file was never measured;
+                # passing here would report a clean run over an empty scope.
+                message = "the captured diff could not be parsed into files"
+                self._mutation_bound_failure = True
+                self._l2_infra_error = message + "; mutation was not measured"
+                line = "L2: mutation not measured: " + message
+                if line not in self._state.infra_errors:
+                    self._state.infra_errors.append(line)
             return []
 
         # A language with a registered adapter needs the baseline command.
@@ -6526,7 +6538,14 @@ class StateMachine:
         return self.resolved_review.source_files
 
     def _source_root(self) -> Path:
-        """Return the source repository separately from private state storage."""
+        """Return the source repository separately from private state storage.
+
+        The reviewed paths are spelled from the checkout root, so a review
+        started in a subdirectory still measures them there.
+        """
+        resolved_root = self.resolved_review.repo_root
+        if resolved_root:
+            return Path(resolved_root)
         return self.source_root if self.source_root is not None else self.cwd
 
     def _executable_source_files(self) -> list[Path]:

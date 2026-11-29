@@ -1499,7 +1499,7 @@ def run_gate_check(
     # is never quoted, so names with non-ASCII or control characters stay literal.
     try:
         result = subprocess.run(
-            ["git", "diff", "--cached", "--name-only", "-z"],
+            ["git", "diff", "--cached", "--no-relative", "--name-only", "-z"],
             capture_output=True,
             check=False,
             cwd=str(cwd),
