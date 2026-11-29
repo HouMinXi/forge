@@ -9,12 +9,25 @@ not: another process, another selection, a skipped or interrupted run, or a
 line reached only off the traced path all produce the same empty record.
 
 The counter refuses when a trace was already installed, and it checks again
-when the call returns. That second check only sees the trace that is current
-at the end. A test can swap the trace out, run the line, and swap it back,
-and the record can then under-count the line, down to zero. A count of
-zero does not mean the line did not run. The check catches a swap
-that is still in place when the call ends, not one that was undone before
-then.
+when the call returns. The end check only sees the trace that is current
+then, so a swap that was undone before the call returns still slips past it.
+A swap that goes through sys.settrace does not: the counter wraps that
+function for the whole call, and the wrapper records the swap even when the
+original trace is put back afterwards. A count of zero does not mean the
+line did not run.
+
+A swap made on another thread is caught only when it goes through
+sys.settrace. That function is process-wide, so the counter wraps it for
+the duration of the call and any thread's call is visible. A swap that
+calls the C API directly, PyEval_SetTrace, changes only that thread's own
+trace pointer and never passes through sys.settrace, so the wrapper does
+not see it. The pointer lives on the thread state, and no public API reads
+another thread's. PyEval_SetTraceAllThreads, added in 3.12, writes the
+same trace into every thread; it does not report what was there, so it can
+only overwrite the swap, not reveal it. Reading the pointer means depending
+on CPython's internal thread-state layout, which moves between versions,
+and this tool does not do that. A line run under such a swap can still be
+counted as zero.
 """
 
 from __future__ import annotations
@@ -30,6 +43,11 @@ import pytest
 
 SCHEMA = "forge-r3-target-hits-v1"
 MAX_RECORD_BYTES = 64 * 1024
+
+# sys.settrace is one function for the whole process. Wrapping it is how a
+# swap made on another thread becomes visible, and only one wrapper can be in
+# place at a time.
+_SETTRACE_LOCK = threading.Lock()
 
 
 class TargetError(Exception):
@@ -113,24 +131,73 @@ class LineHits:
             self.counts.setdefault(nodeid, 0)
         scope = self._file_scope(nodeid, token)
         self._installed = scope
+        self._arm_settrace()
         threading.settrace(scope)
         sys.settrace(scope)
         return token
 
+    def _arm_settrace(self) -> None:
+        """Wrap the process-wide settrace so a swap on any thread is visible."""
+        _SETTRACE_LOCK.acquire()
+        real = sys.settrace
+        self._real_settrace = real
+        # A list so the closure and end() share one flag. A bool would be
+        # copied into the closure and end() could not switch it off. It is
+        # per wrapper: the next begin() builds a new one, so a wrapper kept
+        # from an earlier call cannot be switched back on.
+        live = [True]
+
+        def watching(trace, real=real, live=live):
+            # Only while this call is running. None counts: our own cleanup
+            # runs after the wrapper is gone, so a None seen here came from
+            # the code under observation.
+            if live[0] and trace is not self._installed:
+                self.displaced = True
+            return real(trace)
+
+        self._watching = watching
+        self._watching_live = live
+        sys.settrace = watching
+
+    def _disarm_settrace(self) -> None:
+        real = getattr(self, "_real_settrace", None)
+        if real is None:
+            return
+        # Only take the setter back if it is still ours. Something that
+        # replaced the setter itself keeps its replacement.
+        if sys.settrace is getattr(self, "_watching", None):
+            sys.settrace = real
+        _SETTRACE_LOCK.release()
+
     def _release(self) -> None:
+        real = getattr(self, "_real_settrace", None)
+        self._disarm_settrace()
         installed = getattr(self, "_installed", None)
         if installed is not None and sys.gettrace() is installed:
-            sys.settrace(None)
+            # Clear through the setter captured at the start, not whatever is
+            # installed now. A replacement that raises would otherwise escape
+            # before the refusal is recorded.
+            (real or sys.settrace)(None)
         if installed is not None and threading.gettrace() is installed:
             threading.settrace(None)
+        self._real_settrace = None
 
     def end(self, token: object) -> None:
+        # Stop the wrapper before reading the trace, so its own bookkeeping
+        # cannot mark the call it is finishing.
+        live = getattr(self, "_watching_live", None)
+        if live is not None:
+            live[0] = False
         installed = getattr(self, "_installed", None)
         if installed is not None and (
             sys.gettrace() is not installed or threading.gettrace() is not installed
         ):
             # The trace was swapped out while the call ran, so the count covers
             # only the stretch before the swap. Drop it rather than report it.
+            self.displaced = True
+        if sys.settrace is not getattr(self, "_watching", None):
+            # The setter itself was replaced. Swaps made through the new setter
+            # never reached the wrapper, so the observation is incomplete.
             self.displaced = True
         self._release()
         with self.lock:
