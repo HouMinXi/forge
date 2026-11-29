@@ -117,6 +117,13 @@ class LineHits:
             threading.settrace(None)
 
     def end(self, token: object) -> None:
+        installed = getattr(self, "_installed", None)
+        if installed is not None and (
+            sys.gettrace() is not installed or threading.gettrace() is not installed
+        ):
+            # The trace was swapped out while the call ran, so the count covers
+            # only the stretch before the swap. Drop it rather than report it.
+            self.displaced = True
         self._release()
         with self.lock:
             if self.active is token:
@@ -151,6 +158,8 @@ class Collector:
             return (yield)
         finally:
             self.hits.end(token)
+            if getattr(self.hits, "displaced", False):
+                self.refused = "the trace function changed during the call"
 
     def pytest_sessionfinish(self, session, exitstatus) -> None:
         self.hits.close()

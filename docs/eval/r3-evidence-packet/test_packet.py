@@ -1036,3 +1036,53 @@ def test_an_existing_tracer_is_kept_and_no_packet_is_written(project, tmp_path, 
     proc.join(60)
     assert proc.exitcode == 0, proc.exitcode
     assert recv.recv() == {"refused": True, "kept": True, "written": False}
+
+
+def _packet_midrun_child(root, line, output, send):
+    import argparse
+    import importlib.util
+
+    (root / "test_mod.py").write_text(
+        "import sys\nimport mod\n"
+        "def other(frame, event, arg):\n    return other\n"
+        "def test_hits_the_line():\n"
+        "    sys.settrace(other)\n    assert mod.hit() == 1\n",
+        encoding="utf-8",
+    )
+    spec = importlib.util.spec_from_file_location("r3_packet_midrun", PACKET)
+    packet = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(packet)
+    args = argparse.Namespace(
+        root=root,
+        source="mod.py",
+        node="test_mod.py::test_hits_the_line",
+        file="mod.py",
+        line=line,
+        run_id="midrun1",
+        output=output,
+        pytest_args=["test_mod.py::test_hits_the_line"],
+    )
+    try:
+        packet.produce(args)
+        refused = False
+    except packet.PacketError as exc:
+        refused = "changed during the call" in str(exc)
+    send.send({"refused": refused, "written": output.exists()})
+    send.close()
+
+
+def test_a_tracer_swapped_mid_run_writes_no_packet(project, tmp_path):
+    import multiprocessing
+
+    output = tmp_path / "packet.json"
+    context = multiprocessing.get_context("spawn")
+    recv, send = context.Pipe(duplex=False)
+    proc = context.Process(
+        target=_packet_midrun_child,
+        args=(project, _line_of(MODULE, "return VALUE"), output, send),
+    )
+    proc.start()
+    send.close()
+    proc.join(60)
+    assert proc.exitcode == 0, proc.exitcode
+    assert recv.recv() == {"refused": True, "written": False}
