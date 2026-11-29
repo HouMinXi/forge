@@ -141,18 +141,22 @@ class LineHits:
         _SETTRACE_LOCK.acquire()
         real = sys.settrace
         self._real_settrace = real
-        self._watching_live = True
+        # A list so the closure and end() share one flag. A bool would be
+        # copied into the closure and end() could not switch it off. It is
+        # per wrapper: the next begin() builds a new one, so a wrapper kept
+        # from an earlier call cannot be switched back on.
+        live = [True]
 
-        def watching(trace, real=real):
-            # Only while the call is running. A wrapper kept past the call and
-            # invoked later must not mark a call that has already finished.
-            # None counts: our own cleanup runs after the wrapper is gone, so
-            # a None seen here came from the code under observation.
-            if self._watching_live and trace is not self._installed:
+        def watching(trace, real=real, live=live):
+            # Only while this call is running. None counts: our own cleanup
+            # runs after the wrapper is gone, so a None seen here came from
+            # the code under observation.
+            if live[0] and trace is not self._installed:
                 self.displaced = True
             return real(trace)
 
         self._watching = watching
+        self._watching_live = live
         sys.settrace = watching
 
     def _disarm_settrace(self) -> None:
@@ -163,21 +167,27 @@ class LineHits:
         # replaced the setter itself keeps its replacement.
         if sys.settrace is getattr(self, "_watching", None):
             sys.settrace = real
-        self._real_settrace = None
         _SETTRACE_LOCK.release()
 
     def _release(self) -> None:
+        real = getattr(self, "_real_settrace", None)
         self._disarm_settrace()
         installed = getattr(self, "_installed", None)
         if installed is not None and sys.gettrace() is installed:
-            sys.settrace(None)
+            # Clear through the setter captured at the start, not whatever is
+            # installed now. A replacement that raises would otherwise escape
+            # before the refusal is recorded.
+            (real or sys.settrace)(None)
         if installed is not None and threading.gettrace() is installed:
             threading.settrace(None)
+        self._real_settrace = None
 
     def end(self, token: object) -> None:
         # Stop the wrapper before reading the trace, so its own bookkeeping
         # cannot mark the call it is finishing.
-        self._watching_live = False
+        live = getattr(self, "_watching_live", None)
+        if live is not None:
+            live[0] = False
         installed = getattr(self, "_installed", None)
         if installed is not None and (
             sys.gettrace() is not installed or threading.gettrace() is not installed
