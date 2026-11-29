@@ -8,6 +8,7 @@ import runpy
 import secrets
 import subprocess
 import sys
+import threading
 from pathlib import Path
 
 import pytest
@@ -978,3 +979,60 @@ def test_an_identity_record_without_a_digest_is_refused(project, key):
     check = _verify(packet, _expectations(project, node, announced["run_id"], body["packet_sha256"]))
     assert check.returncode == 1
     assert check.stderr == f"packet refused: {key} digest does not match\n"
+
+
+def _packet_tracer_child(which, root, line, output, send):
+    import argparse
+    import importlib.util
+
+    spec = importlib.util.spec_from_file_location("r3_packet_child", PACKET)
+    packet = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(packet)
+
+    def prior(frame, event, arg):
+        return prior
+
+    if which == "sys":
+        sys.settrace(prior)
+    else:
+        threading.settrace(prior)
+    args = argparse.Namespace(
+        root=root,
+        source="mod.py",
+        node="test_mod.py::test_hits_the_line",
+        file="mod.py",
+        line=line,
+        run_id="tracer1",
+        output=output,
+        pytest_args=["test_mod.py::test_hits_the_line"],
+    )
+    try:
+        try:
+            packet.produce(args)
+            refused = False
+        except packet.PacketError as exc:
+            refused = "another trace function is installed" in str(exc)
+        kept = (sys.gettrace() if which == "sys" else threading.gettrace()) is prior
+    finally:
+        sys.settrace(None)
+        threading.settrace(None)
+    send.send({"refused": refused, "kept": kept, "written": output.exists()})
+    send.close()
+
+
+@pytest.mark.parametrize("which", ["sys", "threading"])
+def test_an_existing_tracer_is_kept_and_no_packet_is_written(project, tmp_path, which):
+    import multiprocessing
+
+    output = tmp_path / "packet.json"
+    context = multiprocessing.get_context("spawn")
+    recv, send = context.Pipe(duplex=False)
+    proc = context.Process(
+        target=_packet_tracer_child,
+        args=(which, project, _line_of(MODULE, "return VALUE"), output, send),
+    )
+    proc.start()
+    send.close()
+    proc.join(60)
+    assert proc.exitcode == 0, proc.exitcode
+    assert recv.recv() == {"refused": True, "kept": True, "written": False}

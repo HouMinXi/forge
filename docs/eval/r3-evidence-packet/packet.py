@@ -86,6 +86,7 @@ class PacketCollector:
         self.collected: list[str] = []
         self.phases: dict[str, list[list[str]]] = {}
         self.exit_status: int | None = None
+        self.refused: str | None = None
 
     def pytest_collection_finish(self, session) -> None:
         self.collected = [item.nodeid for item in session.items]
@@ -113,7 +114,11 @@ class PacketCollector:
 
     @pytest.hookimpl(wrapper=True)
     def pytest_runtest_call(self, item):
-        token = self.hits.begin(item.nodeid)
+        try:
+            token = self.hits.begin(item.nodeid)
+        except Exception as exc:
+            self.refused = str(exc)
+            raise
         try:
             return (yield)
         finally:
@@ -183,6 +188,8 @@ def produce(args: argparse.Namespace) -> int:
     finally:
         os.chdir(cwd)
         hits.close()
+    if collector.refused is not None:
+        raise PacketError(collector.refused)
     closing = stamp()
     drifted = sorted(name for name in opening if opening[name] != closing[name])
     if drifted:
