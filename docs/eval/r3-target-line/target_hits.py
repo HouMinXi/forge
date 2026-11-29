@@ -7,6 +7,13 @@ observation, not a receipt and not an attestation.
 A recorded hit proves the line ran. No recorded hit does not prove it did
 not: another process, another selection, a skipped or interrupted run, or a
 line reached only off the traced path all produce the same empty record.
+
+The counter refuses when a trace was already installed, and it checks again
+when the call returns. That second check only sees the trace that is current
+at the end. A test can swap the trace out, run the line, and swap it back,
+and the record then reports the line as not run. The check catches a swap
+that is still in place when the call ends, not one that was undone before
+then.
 """
 
 from __future__ import annotations
