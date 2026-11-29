@@ -7,6 +7,14 @@ observation, not a receipt and not an attestation.
 A recorded hit proves the line ran. No recorded hit does not prove it did
 not: another process, another selection, a skipped or interrupted run, or a
 line reached only off the traced path all produce the same empty record.
+
+The counter refuses when a trace was already installed, and it checks again
+when the call returns. That second check only sees the trace that is current
+at the end. A test can swap the trace out, run the line, and swap it back,
+and the record can then under-count the line, down to zero. A count of
+zero does not mean the line did not run. The check catches a swap
+that is still in place when the call ends, not one that was undone before
+then.
 """
 
 from __future__ import annotations
@@ -117,6 +125,13 @@ class LineHits:
             threading.settrace(None)
 
     def end(self, token: object) -> None:
+        installed = getattr(self, "_installed", None)
+        if installed is not None and (
+            sys.gettrace() is not installed or threading.gettrace() is not installed
+        ):
+            # The trace was swapped out while the call ran, so the count covers
+            # only the stretch before the swap. Drop it rather than report it.
+            self.displaced = True
         self._release()
         with self.lock:
             if self.active is token:
@@ -151,6 +166,8 @@ class Collector:
             return (yield)
         finally:
             self.hits.end(token)
+            if getattr(self.hits, "displaced", False):
+                self.refused = "the trace function changed during the call"
 
     def pytest_sessionfinish(self, session, exitstatus) -> None:
         self.hits.close()

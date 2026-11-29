@@ -123,6 +123,8 @@ class PacketCollector:
             return (yield)
         finally:
             self.hits.end(token)
+            if getattr(self.hits, "displaced", False):
+                self.refused = "the trace function changed during the call"
 
     def pytest_sessionfinish(self, session, exitstatus) -> None:
         self.hits.close()
