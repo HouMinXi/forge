@@ -11,7 +11,8 @@ line reached only off the traced path all produce the same empty record.
 The counter refuses when a trace was already installed, and it checks again
 when the call returns. That second check only sees the trace that is current
 at the end. A test can swap the trace out, run the line, and swap it back,
-and the record then reports the line as not run. The check catches a swap
+and the record can then under-count the line, down to zero. A count of
+zero does not mean the line did not run. The check catches a swap
 that is still in place when the call ends, not one that was undone before
 then.
 """
