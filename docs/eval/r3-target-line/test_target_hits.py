@@ -564,22 +564,25 @@ def _revived_wrapper_child(root, line, output, send):
     import importlib.util
 
     (root / "test_mod.py").write_text(
-        "import sys\nimport threading\nimport mod\nSAVED = None\ngo = threading.Event()\n"
-        "def sleeper():\n    go.wait()\n    if SAVED is not None:\n        SAVED(None)\n"
+        "import sys\nimport threading\nimport mod\nSAVED = None\ngo = threading.Event()\ndone = threading.Event()\n"
+        "def sleeper():\n    go.wait()\n    assert SAVED is not None\n    SAVED(None)\n    done.set()\n"
         "def test_one():\n    global SAVED\n    SAVED = sys.settrace\n    assert mod.hit() == 1\n"
-        "def test_two():\n    go.set()\n    threading.Event().wait(0.05)\n    assert mod.hit() == 1\n"
-        "threading.Thread(target=sleeper).start()\n",
+        "def test_two():\n    go.set()\n    assert done.wait(timeout=10), 'saved setter did not complete'\n    assert mod.hit() == 1\n"
+        "threading.Thread(target=sleeper, daemon=True).start()\n",
         encoding="utf-8",
     )
     spec = importlib.util.spec_from_file_location("r3_target_revived", CLI)
     observer = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(observer)
+    status = None
     try:
-        observer.run(root, root / "mod.py", line, output, ["test_mod.py"])
+        status = observer.run(
+            root, root / "mod.py", line, output, ["test_mod.py::test_one", "test_mod.py::test_two"]
+        )
         refused = False
     except observer.TargetError as exc:
         refused = "changed during the call" in str(exc)
-    send.send({"refused": refused, "written": output.exists()})
+    send.send({"refused": refused, "written": output.exists(), "status": status})
     send.close()
 
 
@@ -597,7 +600,7 @@ def test_a_revived_wrapper_does_not_refuse_the_next_call(project, tmp_path):
     send.close()
     proc.join(60)
     assert proc.exitcode == 0, proc.exitcode
-    assert recv.recv() == {"refused": False, "written": True}
+    assert recv.recv() == {"refused": False, "written": True, "status": 0}
 
 
 def _raising_setter_child(root, line, output, send):
