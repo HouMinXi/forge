@@ -31,6 +31,11 @@ import pytest
 SCHEMA = "forge-r3-target-hits-v1"
 MAX_RECORD_BYTES = 64 * 1024
 
+# sys.settrace is one function for the whole process. Wrapping it is how a
+# swap made on another thread becomes visible, and only one wrapper can be in
+# place at a time.
+_SETTRACE_LOCK = threading.Lock()
+
 
 class TargetError(Exception):
     """The target or the record location does not meet the profile."""
@@ -113,11 +118,35 @@ class LineHits:
             self.counts.setdefault(nodeid, 0)
         scope = self._file_scope(nodeid, token)
         self._installed = scope
+        self._arm_settrace()
         threading.settrace(scope)
         sys.settrace(scope)
         return token
 
+    def _arm_settrace(self) -> None:
+        """Wrap the process-wide settrace so a swap on any thread is visible."""
+        _SETTRACE_LOCK.acquire()
+        self._real_settrace = sys.settrace
+
+        def watching(trace):
+            # Any call other than our own installing or clearing the scope is
+            # someone replacing the trace, on this thread or another.
+            if trace is not self._installed and trace is not None:
+                self.displaced = True
+            return self._real_settrace(trace)
+
+        sys.settrace = watching
+
+    def _disarm_settrace(self) -> None:
+        real = getattr(self, "_real_settrace", None)
+        if real is None:
+            return
+        sys.settrace = real
+        self._real_settrace = None
+        _SETTRACE_LOCK.release()
+
     def _release(self) -> None:
+        self._disarm_settrace()
         installed = getattr(self, "_installed", None)
         if installed is not None and sys.gettrace() is installed:
             sys.settrace(None)

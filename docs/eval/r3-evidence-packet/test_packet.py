@@ -1143,3 +1143,55 @@ def test_a_threading_tracer_swapped_mid_run_keeps_the_pytest_failure(project, tm
     assert proc.exitcode == 0, proc.exitcode
     assert recv.recv() == {"refused": True, "written": False}
     assert "assert mod.hit() == 2" in captured.read_text(encoding="utf-8")
+
+
+def _packet_thread_swap_child(root, line, output, send):
+    import argparse
+    import importlib.util
+
+    (root / "test_mod.py").write_text(
+        "import sys\nimport threading\nimport mod\n"
+        "def other(frame, event, arg):\n    return other\n"
+        "def worker():\n    sys.settrace(other)\n    assert mod.hit() == 1\n"
+        "def test_hits_the_line():\n"
+        "    thread = threading.Thread(target=worker)\n"
+        "    thread.start()\n    thread.join()\n",
+        encoding="utf-8",
+    )
+    spec = importlib.util.spec_from_file_location("r3_packet_threadswap", PACKET)
+    packet = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(packet)
+    args = argparse.Namespace(
+        root=root,
+        source="mod.py",
+        node="test_mod.py::test_hits_the_line",
+        file="mod.py",
+        line=line,
+        run_id="threadswap1",
+        output=output,
+        pytest_args=["test_mod.py::test_hits_the_line"],
+    )
+    try:
+        packet.produce(args)
+        refused = False
+    except packet.PacketError as exc:
+        refused = "changed during the call" in str(exc)
+    send.send({"refused": refused, "written": output.exists()})
+    send.close()
+
+
+def test_a_tracer_swapped_in_another_thread_writes_no_packet(project, tmp_path):
+    import multiprocessing
+
+    output = tmp_path / "packet.json"
+    context = multiprocessing.get_context("spawn")
+    recv, send = context.Pipe(duplex=False)
+    proc = context.Process(
+        target=_packet_thread_swap_child,
+        args=(project, _line_of(MODULE, "return VALUE"), output, send),
+    )
+    proc.start()
+    send.close()
+    proc.join(60)
+    assert proc.exitcode == 0, proc.exitcode
+    assert recv.recv() == {"refused": True, "written": False}
