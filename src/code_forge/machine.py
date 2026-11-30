@@ -1183,6 +1183,7 @@ class StateMachine:
     def run(self) -> Verdict:
         """Dispatch to LOCAL or CI execution per mode."""
         self.host_attribution = None
+        self.host_attribution_state_sha256: str | None = None
         # fix10 (CR2F9-L1): no per-run, per-attempt, per-round or L2-phase state
         # an earlier run() on this instance left is this run's; reset it before
         # any step can fail. This includes the fix9 (CR3R3-L1) clear of
@@ -6515,7 +6516,13 @@ class StateMachine:
             # "awaiting human disposition" next to PASS misleads readers.
             self._state.hold_reason = None
         try:
-            save_state(self._state, state_path)
+            self.host_attribution_state_sha256 = None
+            if self.host_attribution is None:
+                save_state(self._state, state_path)
+            else:
+                self.host_attribution_state_sha256 = save_state(
+                    self._state, state_path, capture_sha256=True
+                )
         except OSError:
             self._state.verdict = Verdict.FAIL
             self._state.converged = False

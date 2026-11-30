@@ -282,8 +282,10 @@ responses or plain timeouts), `attributedReceiptBlockCount` (uniquely matched
 receipt blocks attributable only to such interruptions), and
 `remainingProductPathCount` (records still on the legacy product path after
 separating those records, including ambiguous or otherwise unclassified
-failures). These are record counts, not distinct incident counts. A missing
-property means unavailable, not zero. Even when available, zero means no
+failures). These are record counts, not distinct incident counts. The counts
+are bound to the exact state bytes written by the live review, and are omitted
+if the snapshot no longer matches or the extension would make stdout exceed
+the SARIF reader's limit. A missing property means unavailable, not zero. Even when available, zero means no
 matching records, not proof that there were no interruptions.
 
 The legacy summary, SARIF results and classification, verdict, exit value,

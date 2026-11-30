@@ -273,9 +273,10 @@ def test_default_ci_output_preserves_legacy_fields_with_live_attribution(tmp_pat
     interrupt = _interrupt("adversarial", kind="no_json")
     receipt = _receipt("pass did not complete: c1p3 status=incomplete")
     state_path = tmp_path / "state.json"
-    save_state(_state([interrupt, receipt]), state_path)
+    digest = save_state(_state([interrupt, receipt]), state_path, capture_sha256=True)
     prior_state = state_path.read_bytes()
     attribution = {
+        "state_sha256": digest,
         "captured": [_captured(interrupt, kind="no_json")],
         "booked": [_booked(receipt)],
     }
@@ -306,6 +307,46 @@ def test_default_ci_output_preserves_legacy_fields_with_live_attribution(tmp_pat
     assert _once_more(state_path, host_attribution=attribution) == (before, before_summary)
 
 
+def test_ci_attribution_counts_stdout_newline_against_real_mcp_budget(tmp_path, monkeypatch):
+    from code_forge.mcp_server import _sarif_projection_with_status
+    from code_forge.state import save_state
+
+    interrupt = _interrupt("adversarial", kind="no_json")
+    state_path = tmp_path / "state.json"
+    digest = save_state(_state([interrupt]), state_path, capture_sha256=True)
+    attribution = {"state_sha256": digest, "captured": [_captured(interrupt, kind="no_json")]}
+    legacy = _once_more(state_path)
+    extended = _once_more(state_path, host_attribution=attribution)
+    assert len(legacy[0]) < len(extended[0]) and extended[0].endswith("\n")
+    assert _sarif_projection_with_status(legacy[0], 1)[0] == 1
+
+    for budget, expected in ((len(extended[0]), extended), (len(extended[0]) - 1, legacy)):
+        monkeypatch.setattr("code_forge.report_presentation._MAX_SARIF_REPORT_CHARS", budget)
+        monkeypatch.setattr("code_forge.mcp_server._MAX_SARIF_REPORT_CHARS", budget)
+        actual = _once_more(state_path, host_attribution=attribution)
+        assert actual == expected
+        assert _sarif_projection_with_status(actual[0], 1) == _sarif_projection_with_status(legacy[0], 1)
+
+
+def test_ci_attribution_requires_the_exact_state_written_by_this_run(tmp_path, capsys):
+    from code_forge.cli import _emit_host_attributed_view
+    from code_forge.state import save_state
+
+    finding = _interrupt("adversarial", kind="no_json")
+    state_path = tmp_path / "state.json"
+    digest = save_state(_state([finding]), state_path, capture_sha256=True)
+    attribution = {"state_sha256": digest, "captured": [_captured(finding, kind="no_json")]}
+    assert "hostAttribution" in _once_more(state_path, host_attribution=attribution)[0]
+
+    # Same matching fields, different provider failure. The actual state
+    # reader sees the replacement, and legacy output describes that state.
+    finding.provider_failure = {"kind": "credentials"}
+    save_state(_state([finding]), state_path)
+    assert _once_more(state_path, host_attribution=attribution) == _once_more(state_path)
+    _emit_host_attributed_view(attribution, state_path)
+    assert capsys.readouterr().err == ""
+
+
 def test_ci_attribution_does_not_filter_ambiguous_or_independent_records(tmp_path):
     import json
 
@@ -315,11 +356,12 @@ def test_ci_attribution_does_not_filter_ambiguous_or_independent_records(tmp_pat
     duplicate = _interrupt("adversarial", kind="no_json")
     receipt = _receipt("coverage 40% < 60% cycle 3")
     state_path = tmp_path / "state.json"
-    save_state(_state([interrupt, duplicate, receipt]), state_path)
+    digest = save_state(_state([interrupt, duplicate, receipt]), state_path, capture_sha256=True)
 
     stdout, _ = _once_more(
         state_path,
         host_attribution={
+            "state_sha256": digest,
             "captured": [_captured(interrupt, kind="no_json")],
             "booked": [dict(_booked(receipt), pure=False)],
         },
@@ -381,7 +423,8 @@ def _ci_round(fault):
         import json
 
         stdout, stderr = _once_more(
-            workspace / ".code-forge" / "state.json", host_attribution=attribution
+            workspace / ".code-forge" / "state.json",
+            host_attribution={**attribution, "state_sha256": machine.host_attribution_state_sha256},
         )
         counts = json.loads(stdout)["runs"][0]["properties"]["hostAttribution"]
         assert counts["remainingProductPathCount"] == report["product_count"]
@@ -433,8 +476,9 @@ def test_host_attributed_flag_prints_the_view_without_touching_the_report(tmp_pa
     interrupt = _interrupt("adversarial", kind="no_json")
     receipt = _receipt("pass did not complete: c1p3 status=error")
     state_path = tmp_path / "state.json"
-    save_state(_state([interrupt, receipt]), state_path)
+    digest = save_state(_state([interrupt, receipt]), state_path, capture_sha256=True)
     attribution = {
+        "state_sha256": digest,
         "captured": [_captured(interrupt, kind="no_json")],
         "booked": [_booked(receipt)],
     }

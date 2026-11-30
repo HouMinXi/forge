@@ -198,11 +198,24 @@ def _host_attributed_counts(state: Any, host_attribution: Any) -> dict[str, int]
     }
 
 
+def _load_report_state(state_path: Path, host_attribution: Any) -> tuple[Any, bool]:
+    """Reuse the canonical read; attribute only the snapshot this run wrote."""
+    expected = host_attribution.get("state_sha256") if isinstance(host_attribution, dict) else None
+    if not isinstance(expected, str):
+        return _load_state(state_path), False
+    from .state import load_state_snapshot
+
+    return load_state_snapshot(state_path, expected_sha256=expected)
+
+
 def _emit_host_attributed_view(host_attribution, state_path: Path) -> None:
     """Print the optional host-attributed view without modifying the report."""
     if not isinstance(host_attribution, dict):
         return
-    counts = _host_attributed_counts(_load_state(state_path), host_attribution)
+    state, matches = _load_report_state(state_path, host_attribution)
+    if not matches:
+        return
+    counts = _host_attributed_counts(state, host_attribution)
     if counts is None:
         return
     print(
@@ -268,7 +281,9 @@ def _emit_ci_output(
         loaded_path = resolved
     except (OSError, ValueError, RuntimeError):
         pass
-    final_state = _load_state(state_path)
+    final_state, attribution_matches = _load_report_state(
+        state_path, host_attribution if report_version == "v1" else None
+    )
     if final_state is None:
         return
     tool_versions = {name: capture_tool_version(tc.command, tc.args) for name, tc in registry.items()}
@@ -300,7 +315,7 @@ def _emit_ci_output(
     prepared = prepare_report_views(substrate, projection)
     if report_version == "v1":
         stdout = prepared.stdout
-        if substrate.sarif_document is not None:
+        if attribution_matches and substrate.sarif_document is not None:
             counts = _host_attributed_counts(final_state, host_attribution)
             if counts is not None:
                 stdout = add_host_attribution_counts(stdout, counts)
@@ -5548,7 +5563,11 @@ def _run_hold_loop(
         )
         verdict = sm.run()
         if l1_provider is not None:
-            l1_provider.last_host_attribution = getattr(sm, "host_attribution", None)
+            attribution = getattr(sm, "host_attribution", None)
+            digest = getattr(sm, "host_attribution_state_sha256", None)
+            l1_provider.last_host_attribution = (
+                {**attribution, "state_sha256": digest} if attribution and digest else None
+            )
         # CLI-08 B6: load final state from disk for cost fields.
         # PENDING is not exempt: a CI run that ended PENDING with
         # UNCERTAIN findings still spent tokens, and the cost line

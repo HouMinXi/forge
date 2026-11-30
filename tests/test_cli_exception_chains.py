@@ -187,8 +187,9 @@ def test_ci_publishes_live_attribution_without_opt_in(pipeline, monkeypatch, cap
 
     def failed_review(*, l1_provider, state_path, **kwargs):
         assert kwargs["mode"] is Mode.CI
-        save_state(_state([interrupt]), state_path)
+        digest = save_state(_state([interrupt]), state_path, capture_sha256=True)
         l1_provider.last_host_attribution = {
+            "state_sha256": digest,
             "captured": [_captured(interrupt, kind="no_json")],
             "booked": [],
         }
