@@ -1,0 +1,74 @@
+name: Semgrep 1.187.0 macOS arm64 qualification
+
+'on':
+  push:
+    branches: [ci/semgrep-1187-arm64-qualification]
+
+permissions:
+  contents: read
+
+jobs:
+  arm64-smoke:
+    runs-on: macos-15
+    timeout-minutes: 12
+    env:
+      SEMGREP_SEND_METRICS: 'off'
+      SEMGREP_ENABLE_VERSION_CHECK: '0'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: 0350a54d2122c67a12ba4f0cfc5cd25fd9516028
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+        with:
+          python-version: '3.12'
+          architecture: arm64
+      - name: Qualify the pinned integration tree
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(uname -m)" = arm64
+          python -c 'import platform; assert (platform.system(), platform.machine()) == ("Darwin", "arm64")'
+          test "$(git rev-parse HEAD)" = 0350a54d2122c67a12ba4f0cfc5cd25fd9516028
+          git fetch --no-tags origin refs/pull/612/head
+          test "$(git rev-parse FETCH_HEAD)" = eae6ece57f6c5f2b7f70e6177d978176884618a7
+          git -c user.name=Qualification -c user.email=qualification@example.invalid merge --no-ff --no-commit eae6ece57f6c5f2b7f70e6177d978176884618a7
+          printf 'Main %s\nPR %s\nTree %s\n' '0350a54d2122c67a12ba4f0cfc5cd25fd9516028' 'eae6ece57f6c5f2b7f70e6177d978176884618a7' "$(git write-tree)"
+          export XDG_CONFIG_HOME="$RUNNER_TEMP/semgrep-config" XDG_CACHE_HOME="$RUNNER_TEMP/semgrep-cache"
+          export SEMGREP_SETTINGS_FILE="$XDG_CONFIG_HOME/settings.yml"
+          python -m venv "$RUNNER_TEMP/semgrep-smoke"
+          source "$RUNNER_TEMP/semgrep-smoke/bin/activate"
+          python -m pip install --index-url https://pypi.org/simple '.[semgrep]' 'semgrep==1.187.0'
+          python - <<'PY'
+          import importlib.metadata
+          import platform
+          from pathlib import Path
+          from tempfile import TemporaryDirectory
+          
+          from code_forge.rulepack import RuleMeta, RulepackManifest, RulepackRunner
+          
+          assert platform.system() == "Darwin" and platform.machine() == "arm64", platform.platform()
+          assert importlib.metadata.version("semgrep") == "1.187.0"
+          with TemporaryDirectory() as d:
+              root = Path(d)
+              cfg = root / "check.yml"
+              cfg.write_text('rules:\n  - id: forge-qualification-anchor\n    languages: [python]\n    message: Fixture anchor\n    pattern: print("fixture-anchor")\n    severity: INFO\n')
+              key = "forge-qualification-anchor"
+              rule = RuleMeta(id=key, title="Fixture anchor", category="test", impact_tier="low", languages=["python"], source="fixture")
+              pack = RulepackManifest("fixture", [rule], cfg, root / "meta.yml")
+              for filename, source, expected in (
+                  ("input.py", 'print("fixture-anchor")\n', "VIOLATION"),
+                  ("clean.py", 'print("other")\n', "CLEAN"),
+              ):
+                  (root / filename).write_text(source)
+                  runner = RulepackRunner()
+                  runner.source_files = [Path(filename)]
+                  statuses, reasons, findings = runner._run_pack(pack, root, 60, 1)
+                  assert not runner.infra_errors, runner.infra_errors
+                  assert statuses == {key: expected}, (statuses, reasons, findings)
+                  assert len(findings) == (expected == "VIOLATION"), findings
+                  if findings:
+                      assert findings[0].file == filename and findings[0].line_range == (1, 1), findings
+                  print(f"{filename}: {expected}")
+          PY
