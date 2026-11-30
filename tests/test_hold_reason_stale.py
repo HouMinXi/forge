@@ -71,5 +71,26 @@ def test_pending_verdict_keeps_hold_reason(tmp_path):
     machine = _machine(tmp_path, [])
     machine._state.hold_reason = "1 UNCERTAIN finding(s) awaiting human disposition"
     machine._state.verdict = Verdict.PENDING
+    assert machine.host_attribution is None
+    assert machine.host_attribution_state_sha256 is None
     machine._persist_state()
+    assert machine.host_attribution_state_sha256 is None
     assert _disk(tmp_path)["hold_reason"].startswith("1 UNCERTAIN")
+
+
+def test_reused_machine_resets_host_attribution_before_review(tmp_path, monkeypatch):
+    machine = _machine(tmp_path, [])
+    assert machine.run() == Verdict.PASS
+    machine.host_attribution = {"captured": [{"kind": "no_json"}], "booked": []}
+    machine.host_attribution_state_sha256 = "0" * 64
+    reset = machine._reset_run_state
+
+    def check_before_reset():
+        assert machine.host_attribution is None
+        assert machine.host_attribution_state_sha256 is None
+        reset()
+
+    monkeypatch.setattr(machine, "_reset_run_state", check_before_reset)
+    assert machine.run() == Verdict.PASS
+    assert machine.host_attribution is None
+    assert machine.host_attribution_state_sha256 is None

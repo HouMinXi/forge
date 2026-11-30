@@ -275,6 +275,24 @@ honest about being un-enforced).
 真跑过的证据。inline 跑不产出真 receipt、不产出真 verdict——这是有意的(它对"未被
 强制"这件事诚实)。
 
+**Live host attribution (default CI SARIF v1):** when a review has live
+attribution, its SARIF may include `runs[0].properties.hostAttribution`.
+Version `1` contains `attributedInterruptCount` (uniquely matched no-JSON
+responses or plain timeouts), `attributedReceiptBlockCount` (uniquely matched
+receipt blocks attributable only to such interruptions), and
+`remainingProductPathCount` (records still on the legacy product path after
+separating those records, including ambiguous or otherwise unclassified
+failures). These are record counts, not distinct incident counts. The counts
+are bound to the exact state bytes written by the live review, and are omitted
+if the snapshot no longer matches or the extension would make stdout exceed
+the SARIF reader's limit. A missing property means unavailable, not zero. Even when available, zero means no
+matching records, not proof that there were no interruptions.
+
+The legacy summary, SARIF results and classification, verdict, exit value,
+state and receipts are unchanged. Historical reports and state-only exports
+are not backfilled. The opt-in v2 report is unchanged.
+`--host-attributed` still adds the human-readable counts to stderr.
+
 **LOCAL assertion advice:** ordinary single-repository LOCAL subprocess reviews
 write `local-assertion-report.json` beside the state file (normally
 `.code-forge/local-assertion-report.json`) and a `code-forge: test_assertion=...`

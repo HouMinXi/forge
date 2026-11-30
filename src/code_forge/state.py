@@ -807,8 +807,13 @@ def load_state(path: Path) -> State | None:
             invalid enum values, or cache mismatch.
         SchemaVersionMismatchError: schema_version != SCHEMA_VERSION.
     """
+    return load_state_snapshot(path)[0]
+
+
+def load_state_snapshot(path: Path, *, expected_sha256: str | None = None) -> tuple[State | None, bool]:
+    """Load state and check the exact bytes decoded, from the same read."""
     if not path.exists():
-        return None
+        return None, False
     original = path.read_bytes()
     try:
         data = json.loads(original.decode("utf-8"))
@@ -925,7 +930,8 @@ def load_state(path: Path) -> State | None:
     # Phase 53a additions: exec_evidence snapshot
     state.exec_evidence = data.get("exec_evidence")
 
-    return state
+    matches = expected_sha256 is not None and hashlib.sha256(original).hexdigest() == expected_sha256
+    return state, matches
 
 
 def _finding_to_dict(f: StateFinding) -> dict:
@@ -982,8 +988,11 @@ def _archive_legacy_survivor_state(state: State, path: Path) -> None:
     state._legacy_survivor_state = None
 
 
-def save_state(state: State, path: Path) -> None:
+def save_state(state: State, path: Path, *, capture_sha256: bool = False) -> str | None:
     """Atomic write of state.json. Rebuilds dispositions cache first.
+
+    If requested, return the digest of the exact bytes published, but only
+    after the atomic replacement succeeds.
 
     02-04 rewrite: no asdict on State. asdict cannot handle the set-typed
     promoted_fingerprints field. All fields serialized explicitly.
@@ -1031,5 +1040,13 @@ def save_state(state: State, path: Path) -> None:
         data["clean_window_migration"] = state.clean_window_migration
     _archive_legacy_survivor_state(state, path)
     tmp = path.with_suffix(".tmp")
-    tmp.write_text(json.dumps(data, indent=2), encoding="utf-8")
+    text = json.dumps(data, indent=2)
+    if capture_sha256:
+        # Match write_text's default platform newline handling.
+        payload = text.replace("\n", os.linesep).encode("utf-8")
+        tmp.write_bytes(payload)
+        tmp.replace(path)
+        return hashlib.sha256(payload).hexdigest()
+    tmp.write_text(text, encoding="utf-8")
     tmp.replace(path)
+    return None

@@ -1330,6 +1330,24 @@ def prepare_report_views(
     return _prepare_raw_legacy_views(legacy)
 
 
+def add_host_attribution_counts(stdout: str, counts: dict[str, int]) -> str:
+    """Extend a completed v1 report only if the companion property fits.
+
+    In particular, never replace a previously available classification with
+    a fallback just to make room for this optional metadata.
+    """
+    accepted, doc = _legacy_envelope_accepted(stdout)
+    if not accepted or doc is None:
+        return stdout
+    props = doc["runs"][0].setdefault("properties", {})
+    if "hostAttribution" in props:
+        return stdout
+    props["hostAttribution"] = counts
+    candidate = _serialize_stdout(doc)
+    # The CLI prints this JSON with a trailing newline; MCP counts it too.
+    return candidate if _block_fits(stdout, candidate + "\n") else stdout
+
+
 def _cross_envelope_cardinality_ok(block: dict[str, Any], accepted_run: dict[str, Any]) -> bool:
     """§3.2 cross-envelope cardinality vs accepted_run['results'].
 
