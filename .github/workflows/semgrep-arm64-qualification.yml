@@ -1,4 +1,4 @@
-name: Semgrep macOS arm64 matched version control
+name: Semgrep macOS arm64 rule ID requalification
 
 'on':
   push:
@@ -17,7 +17,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
-          ref: 0350a54d2122c67a12ba4f0cfc5cd25fd9516028
+          ref: 6f00749a4073b11dd6d3f2c5631b1e763209a3ec
           persist-credentials: false
           fetch-depth: 0
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
@@ -30,11 +30,12 @@ jobs:
           set -euo pipefail
           test "$(uname -m)" = arm64
           python -c 'import platform; assert (platform.system(), platform.machine()) == ("Darwin", "arm64")'
-          test "$(git rev-parse HEAD)" = 0350a54d2122c67a12ba4f0cfc5cd25fd9516028
+          test "$(git rev-parse HEAD)" = 6f00749a4073b11dd6d3f2c5631b1e763209a3ec
+          git merge-base --is-ancestor fc90bdd8630160f3a597a1083e11e3b7fb98bda1 HEAD
           git fetch --no-tags origin refs/pull/612/head
           test "$(git rev-parse FETCH_HEAD)" = eae6ece57f6c5f2b7f70e6177d978176884618a7
           git -c user.name=Qualification -c user.email=qualification@example.invalid merge --no-ff --no-commit eae6ece57f6c5f2b7f70e6177d978176884618a7
-          printf 'Main %s\nPR %s\nTree %s\n' '0350a54d2122c67a12ba4f0cfc5cd25fd9516028' 'eae6ece57f6c5f2b7f70e6177d978176884618a7' "$(git write-tree)"
+          printf 'Fix %s\nDependency PR %s\nTree %s\n' '6f00749a4073b11dd6d3f2c5631b1e763209a3ec' 'eae6ece57f6c5f2b7f70e6177d978176884618a7' "$(git write-tree)"
           export XDG_CONFIG_HOME="$RUNNER_TEMP/semgrep-config" XDG_CACHE_HOME="$RUNNER_TEMP/semgrep-cache"
           export SEMGREP_SETTINGS_FILE="$XDG_CONFIG_HOME/settings.yml"
           cat > "$RUNNER_TEMP/semgrep-compare.py" <<'PY'
