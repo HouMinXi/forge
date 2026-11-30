@@ -1,4 +1,4 @@
-name: Semgrep 1.187.0 macOS arm64 qualification
+name: Semgrep macOS arm64 matched version control
 
 'on':
   push:
@@ -10,7 +10,7 @@ permissions:
 jobs:
   arm64-smoke:
     runs-on: macos-15
-    timeout-minutes: 12
+    timeout-minutes: 18
     env:
       SEMGREP_SEND_METRICS: 'off'
       SEMGREP_ENABLE_VERSION_CHECK: '0'
@@ -24,7 +24,7 @@ jobs:
         with:
           python-version: '3.12'
           architecture: arm64
-      - name: Qualify the pinned integration tree
+      - name: Compare Semgrep 1.186.0 and 1.187.0 on the pinned integration tree
         shell: bash
         run: |
           set -euo pipefail
@@ -37,38 +37,66 @@ jobs:
           printf 'Main %s\nPR %s\nTree %s\n' '0350a54d2122c67a12ba4f0cfc5cd25fd9516028' 'eae6ece57f6c5f2b7f70e6177d978176884618a7' "$(git write-tree)"
           export XDG_CONFIG_HOME="$RUNNER_TEMP/semgrep-config" XDG_CACHE_HOME="$RUNNER_TEMP/semgrep-cache"
           export SEMGREP_SETTINGS_FILE="$XDG_CONFIG_HOME/settings.yml"
-          python -m venv "$RUNNER_TEMP/semgrep-smoke"
-          source "$RUNNER_TEMP/semgrep-smoke/bin/activate"
-          python -m pip install --index-url https://pypi.org/simple '.[semgrep]' 'semgrep==1.187.0'
-          python - <<'PY'
+          cat > "$RUNNER_TEMP/semgrep-compare.py" <<'PY'
           import importlib.metadata
+          import json
+          import os
           import platform
+          import sys
+          from dataclasses import replace
           from pathlib import Path
-          from tempfile import TemporaryDirectory
           
-          from code_forge.rulepack import RuleMeta, RulepackManifest, RulepackRunner
+          from code_forge.rulepack import RulepackRunner, resolve_active_packs
           
-          assert platform.system() == "Darwin" and platform.machine() == "arm64", platform.platform()
-          assert importlib.metadata.version("semgrep") == "1.187.0"
-          with TemporaryDirectory() as d:
-              root = Path(d)
-              cfg = root / "check.yml"
-              cfg.write_text('rules:\n  - id: forge-qualification-anchor\n    languages: [python]\n    message: Fixture anchor\n    pattern: print("fixture-anchor")\n    severity: INFO\n')
-              key = "forge-qualification-anchor"
-              rule = RuleMeta(id=key, title="Fixture anchor", category="test", impact_tier="low", languages=["python"], source="fixture")
-              pack = RulepackManifest("fixture", [rule], cfg, root / "meta.yml")
-              for filename, source, expected in (
+          version = sys.argv[1]
+          assert (platform.system(), platform.machine()) == ("Darwin", "arm64")
+          assert importlib.metadata.version("semgrep") == version
+          root = Path(os.environ["RUNNER_TEMP"]) / "semgrep-fixture"
+          pack_dir = root / ".code-forge" / "packs" / "qualification"
+          pack_dir.mkdir(parents=True, exist_ok=True)
+          key = "forge-qualification-anchor"
+          rules = 'rules:\n  - id: forge-qualification-anchor\n    languages: [python]\n    message: Fixture anchor\n    pattern: print("fixture-anchor")\n    severity: INFO\n'
+          (pack_dir / "rules.yaml").write_text(rules)
+          (pack_dir / "meta.yaml").write_text(json.dumps({
+              "name": "qualification",
+              "rules": [{"id": key, "title": "Fixture anchor", "category": "test",
+                         "impact_tier": "low", "languages": ["python"], "source": "fixture"}],
+          }))
+          (root / "rules.yaml").write_text(rules)
+          (actual,) = resolve_active_packs({"rulepacks": ["qualification"]}, root)
+          assert actual.load_error is None and not actual.missing_rule_ids
+          assert actual.rules_yaml_path == pack_dir / "rules.yaml" and actual.rules_yaml_path.is_absolute()
+          summary = []
+          for shape, pack in [("loader", actual), ("relative-control", replace(actual, rules_yaml_path=Path("rules.yaml")))]:
+              for filename, source, expected in [
                   ("input.py", 'print("fixture-anchor")\n', "VIOLATION"),
                   ("clean.py", 'print("other")\n', "CLEAN"),
-              ):
+              ]:
                   (root / filename).write_text(source)
                   runner = RulepackRunner()
                   runner.source_files = [Path(filename)]
                   statuses, reasons, findings = runner._run_pack(pack, root, 60, 1)
-                  assert not runner.infra_errors, runner.infra_errors
-                  assert statuses == {key: expected}, (statuses, reasons, findings)
-                  assert len(findings) == (expected == "VIOLATION"), findings
-                  if findings:
-                      assert findings[0].file == filename and findings[0].line_range == (1, 1), findings
-                  print(f"{filename}: {expected}")
+                  exact_location = len(findings) == 1 and findings[0].file == filename and findings[0].line_range == (1, 1)
+                  good_findings = exact_location if expected == "VIOLATION" else not findings
+                  summary.append({
+                      "version": version, "config": shape, "file": filename, "expected": expected,
+                      "status": statuses.get(key), "finding_ids": [finding.id for finding in findings],
+                      "infra": runner.infra_errors, "reasons": reasons,
+                      "pass": statuses == {key: expected} and not runner.infra_errors and bool(good_findings),
+                  })
+          for row in summary:
+              print(json.dumps(row, sort_keys=True))
+          raise SystemExit(0 if all(row["pass"] for row in summary) else 1)
           PY
+          failed=0
+          for version in 1.186.0 1.187.0; do
+            venv="$RUNNER_TEMP/semgrep-$version"
+            python -m venv "$venv"
+            if ! "$venv/bin/python" -m pip install --index-url https://pypi.org/simple '.[semgrep]' "semgrep==$version"; then
+              echo "Installation failed for $version"
+              failed=1
+              continue
+            fi
+            PATH="$venv/bin:$PATH" "$venv/bin/python" "$RUNNER_TEMP/semgrep-compare.py" "$version" || failed=1
+          done
+          exit "$failed"
