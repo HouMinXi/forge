@@ -48,8 +48,8 @@ PLATFORM_EXTRA_REQUIREMENTS = {
     ("semgrep", "semgrep>=1.176,<1.183; platform_system == 'Darwin' and platform_machine == 'x86_64'"): (
         'semgrep<1.183,>=1.176; (platform_system == "Darwin" and platform_machine == "x86_64") and extra == "semgrep"'
     ),
-    ("semgrep", "semgrep>=1.176,<1.187; platform_system != 'Darwin' or platform_machine != 'x86_64'"): (
-        'semgrep<1.187,>=1.176; (platform_system != "Darwin" or platform_machine != "x86_64") and extra == "semgrep"'
+    ("semgrep", "semgrep>=1.176,<1.188; platform_system != 'Darwin' or platform_machine != 'x86_64'"): (
+        'semgrep<1.188,>=1.176; (platform_system != "Darwin" or platform_machine != "x86_64") and extra == "semgrep"'
     ),
 }
 
