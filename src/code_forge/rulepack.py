@@ -484,6 +484,8 @@ class RulepackRunner:
             "--config",
             str(pack.rules_yaml_path),
             "--sarif",
+            # The manifest and blocking allowlist use the rule IDs as declared.
+            "--no-rewrite-rule-ids",
             "--timeout",
             str(timeout),
             "--jobs",
