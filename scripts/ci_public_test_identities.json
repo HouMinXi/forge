@@ -12375,6 +12375,7 @@
     "tests/test_hold_noninteractive.py::test_noninteractive_hold_does_not_prompt",
     "tests/test_hold_reason_stale.py::test_hold_then_pass_clears_hold_reason",
     "tests/test_hold_reason_stale.py::test_pending_verdict_keeps_hold_reason",
+    "tests/test_hold_reason_stale.py::test_reused_machine_resets_host_attribution_before_review",
     "tests/test_hold_reason_stale.py::test_terminal_verdict_persists_without_hold_reason[ESCALATED]",
     "tests/test_hold_reason_stale.py::test_terminal_verdict_persists_without_hold_reason[FAIL]",
     "tests/test_hold_reason_stale.py::test_terminal_verdict_persists_without_hold_reason[PASS]",

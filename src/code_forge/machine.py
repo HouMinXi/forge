@@ -1152,6 +1152,9 @@ class StateMachine:
         self._untracked_gate_pinned = False
         self._trusted_gate_cache = None
         self._mutation_measurement_eligible = False
+        # State can be persisted before run() (e.g. a HOLD state update).
+        self.host_attribution: dict | None = None
+        self.host_attribution_state_sha256: str | None = None
 
     def _capture_mutation_review_source(self) -> None:
         """Retain the initial subject across autofix rounds; never refresh its guard."""
@@ -1183,7 +1186,7 @@ class StateMachine:
     def run(self) -> Verdict:
         """Dispatch to LOCAL or CI execution per mode."""
         self.host_attribution = None
-        self.host_attribution_state_sha256: str | None = None
+        self.host_attribution_state_sha256 = None
         # fix10 (CR2F9-L1): no per-run, per-attempt, per-round or L2-phase state
         # an earlier run() on this instance left is this run's; reset it before
         # any step can fail. This includes the fix9 (CR3R3-L1) clear of
