@@ -1,10 +1,10 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Opt-in product view that drops only records this round can still name.
+"""Separate product view that drops only records this run can still name.
 
 The default v1 report counts every record reporting_product_findings keeps.
-This view is separate and never changes that count. It drops a record only
-when the caller hands it the capture made while this round handled the
-failure, and that capture points at exactly one persisted finding. After a
+This view never changes that count. It drops a record from its own count
+only when the caller hands it the capture made while handling the failure,
+and that capture points at exactly one persisted finding. After a
 reload, two findings that share an id and a fingerprint cannot be told
 apart, so neither is dropped.
 """

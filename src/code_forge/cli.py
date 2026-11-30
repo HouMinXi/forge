@@ -179,27 +179,39 @@ def _report_v2_downgrade_notice(stderr: str, reason: str, limit: int) -> str:
     return stderr
 
 
-def _emit_host_attributed_view(host_attribution, state_path: Path) -> None:
-    """Print the host-attributed product view. Never changes the default report.
-
-    The attribution lives in memory for this round only. A missing or reloaded
-    attribution prints nothing, because the view would otherwise guess.
-    """
-    if not isinstance(host_attribution, dict):
-        return
+def _host_attributed_counts(state: Any, host_attribution: Any) -> dict[str, int] | None:
+    """Summarize live, uniquely matched attribution without exposing captures."""
+    if state is None or not isinstance(host_attribution, dict):
+        return None
     from .host_attributed_view import host_attributed_report
 
-    state = _load_state(state_path)
-    if state is None:
-        return
     report = host_attributed_report(
         state,
         captured=list(host_attribution.get("captured") or []),
         booked=list(host_attribution.get("booked") or []),
     )
+    return {
+        "version": 1,
+        "remainingProductPathCount": report["product_count"],
+        "attributedInterruptCount": len(report["interrupts"]),
+        "attributedReceiptBlockCount": len(report["receipt_blocks"]),
+    }
+
+
+def _emit_host_attributed_view(host_attribution, state_path: Path) -> None:
+    """Print the optional host-attributed view without modifying the report."""
+    if not isinstance(host_attribution, dict):
+        return
+    counts = _host_attributed_counts(_load_state(state_path), host_attribution)
+    if counts is None:
+        return
     print(
         "code-forge: host-attributed product=%d interrupts=%d receipt-blocks=%d"
-        % (report["product_count"], len(report["interrupts"]), len(report["receipt_blocks"])),
+        % (
+            counts["remainingProductPathCount"],
+            counts["attributedInterruptCount"],
+            counts["attributedReceiptBlockCount"],
+        ),
         file=sys.stderr,
     )
 
@@ -214,6 +226,7 @@ def _emit_ci_output(
     *,
     assertion_outcome: AssertionOutcome | None = None,
     report_version: str = "v1",
+    host_attribution: Any = None,
 ) -> None:
     """Emit SARIF to stdout and summary to stderr in CI mode.
 
@@ -237,7 +250,11 @@ def _emit_ci_output(
     if report_version not in ("v1", "v2"):
         raise ValueError("unsupported report version")
     from .receipt_provenance import receipt_finding_provenance
-    from .report_presentation import prepare_legacy_report, prepare_report_views
+    from .report_presentation import (
+        add_host_attribution_counts,
+        prepare_legacy_report,
+        prepare_report_views,
+    )
     from .report_projection import classify_report_records
 
     # Capture the source without changing load_state's caller-path semantics.
@@ -275,14 +292,19 @@ def _emit_ci_output(
     # Match presentation serializer domain (allow_nan=False) so the substrate
     # accepts the same document the pure helpers will extend.
     legacy_stdout = json.dumps(log_dict, ensure_ascii=False, allow_nan=False)
-    # The default v1 and v2 reports stay on the unfiltered state. The
-    # host-attributed counts are a separate view, produced only when the
-    # caller asks for them, and they never change this output.
+    # Both reports retain the unfiltered state for legacy fields and results.
+    # Attach the v1 companion property after preparing the existing report,
+    # so it cannot make the existing classification lose its report budget.
     substrate = prepare_legacy_report(log_dict, stdout=legacy_stdout, stderr=legacy_summary)
     projection = classify_report_records(final_state) if substrate.sarif_document is not None else None
     prepared = prepare_report_views(substrate, projection)
     if report_version == "v1":
-        print(prepared.stdout, file=sys.stdout)
+        stdout = prepared.stdout
+        if substrate.sarif_document is not None:
+            counts = _host_attributed_counts(final_state, host_attribution)
+            if counts is not None:
+                stdout = add_host_attribution_counts(stdout, counts)
+        print(stdout, file=sys.stdout)
         # Order: legacy summary (+ optional budget qualifier in prepared.stderr)
         # then §5 classification line. print() adds the trailing newline.
         if prepared.stderr:
@@ -665,7 +687,7 @@ def _build_parser() -> argparse.ArgumentParser:
     review_parser.add_argument(
         "--host-attributed",
         action="store_true",
-        help="print the host-attributed product view after the report; the default report is unchanged",
+        help="also print live host-attributed counts to stderr",
     )
     review_parser.add_argument(
         "--falsification-engine",
@@ -5390,10 +5412,9 @@ def _run(args, env, cwd: Path, *, audit_diagnostics=None) -> Verdict:
                 )
             )
             # SARIF emission in CI mode, inside lock scope.
+            host_attribution = getattr(l1_provider, "last_host_attribution", None)
             if getattr(args, "host_attributed", False):
-                _emit_host_attributed_view(
-                    getattr(l1_provider, "last_host_attribution", None), state_path
-                )
+                _emit_host_attributed_view(host_attribution, state_path)
             if mode == Mode.CI:
                 _emit_ci_output(
                     state_path,
@@ -5403,6 +5424,7 @@ def _run(args, env, cwd: Path, *, audit_diagnostics=None) -> Verdict:
                     manifest=_manifest_a,
                     assertion_outcome=assertion_outcome,
                     **({"report_version": "v2"} if report_version == "v2" else {}),
+                    **({"host_attribution": host_attribution} if host_attribution is not None else {}),
                 )
             elif mode == Mode.LOCAL:
                 emit_local_assertion_report(state_path, assertion_outcome)

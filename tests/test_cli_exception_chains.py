@@ -173,3 +173,38 @@ def test_interrupt_suppresses_traceback_context(monkeypatch, capsys):
     assert len(lines) == 2
     assert lines[0] == "code-forge: interrupted"
     assert lines[1].endswith("command done: exit=130")
+
+
+def test_ci_publishes_live_attribution_without_opt_in(pipeline, monkeypatch, capsys):
+    import json
+
+    from code_forge.state import Mode, save_state
+    from tests.test_host_attributed_view import _captured, _interrupt, _state
+
+    root, args = pipeline
+    args.mode = "ci"
+    interrupt = _interrupt("adversarial", kind="no_json")
+
+    def failed_review(*, l1_provider, state_path, **kwargs):
+        assert kwargs["mode"] is Mode.CI
+        save_state(_state([interrupt]), state_path)
+        l1_provider.last_host_attribution = {
+            "captured": [_captured(interrupt, kind="no_json")],
+            "booked": [],
+        }
+        return Verdict.FAIL
+
+    monkeypatch.setattr(cli, "_run_hold_loop", failed_review)
+    verdict = cli._run(args, {"FORGE_PROJECT_DIR": str(root)}, root)
+    output = capsys.readouterr()
+    assert verdict is Verdict.FAIL
+    run = json.loads(output.out)["runs"][0]
+    assert len(run["results"]) == 1
+    assert run["properties"]["hostAttribution"] == {
+        "version": 1,
+        "remainingProductPathCount": 0,
+        "attributedInterruptCount": 1,
+        "attributedReceiptBlockCount": 0,
+    }
+    assert "code-forge: FAIL findings=1 " in output.err
+    assert "code-forge: host-attributed " not in output.err

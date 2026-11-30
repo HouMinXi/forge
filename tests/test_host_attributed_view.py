@@ -1,8 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 """The explicit host-attributed product view for #70.
 
-The default v1 report stays on reporting_product_findings. This view is
-opt-in and only drops a record when the current round both captured it and
+Legacy v1 fields stay on reporting_product_findings. The separate view
+only drops a record when the current run both captured it and
 can still point at exactly one persisted finding. A matching shape is not
 enough, and a matching id or fingerprint is not enough once two records
 share them.
@@ -265,31 +265,76 @@ def test_summary_and_results_come_from_the_same_view():
     assert len(report["results"]) == report["product_count"]
 
 
-def test_default_ci_output_is_byte_identical_with_and_without_attribution(tmp_path, monkeypatch):
-    """The real CI emitter must not change its stdout or stderr when the
-    round's attribution is present. The new counts live only in the view."""
-    import io
-    from contextlib import redirect_stderr, redirect_stdout
+def test_default_ci_output_preserves_legacy_fields_with_live_attribution(tmp_path, monkeypatch):
+    import json
 
-    from code_forge.cli import _emit_ci_output
     from code_forge.state import save_state
 
     interrupt = _interrupt("adversarial", kind="no_json")
     receipt = _receipt("pass did not complete: c1p3 status=incomplete")
-    state = _state([interrupt, receipt])
     state_path = tmp_path / "state.json"
-    save_state(state, state_path)
+    save_state(_state([interrupt, receipt]), state_path)
+    prior_state = state_path.read_bytes()
+    attribution = {
+        "captured": [_captured(interrupt, kind="no_json")],
+        "booked": [_booked(receipt)],
+    }
 
-    out, err = io.StringIO(), io.StringIO()
-    with redirect_stdout(out), redirect_stderr(err):
-        _emit_ci_output(state_path, {})
-    # The emitter takes no attribution. Running it twice on the same state
-    # must produce the same bytes, and the findings line keeps both records.
-    assert (out.getvalue(), err.getvalue()) == _once_more(state_path)
-    assert "findings=2 " in err.getvalue()
+    before, before_summary = _once_more(state_path)
+    after, after_summary = _once_more(state_path, host_attribution=attribution)
+    assert before_summary == after_summary
+    assert "code-forge: FAIL findings=2 " in after_summary
+    actual = json.loads(after)
+    assert actual["runs"][0]["properties"].pop("hostAttribution") == {
+        "version": 1,
+        "remainingProductPathCount": 0,
+        "attributedInterruptCount": 1,
+        "attributedReceiptBlockCount": 1,
+    }
+    assert actual == json.loads(before)
+    assert state_path.read_bytes() == prior_state
+    assert _once_more(state_path) == (before, before_summary)
+
+    # The v2 writer and its completed-v1 fallback contract stay unchanged.
+    assert _once_more(state_path, report_version="v2", host_attribution=attribution) == (
+        _once_more(state_path, report_version="v2")
+    )
+
+    # At the exact old report limit, do not sacrifice its classification
+    # (or change its bytes) to insert companion metadata.
+    monkeypatch.setattr("code_forge.report_presentation._MAX_SARIF_REPORT_CHARS", len(before))
+    assert _once_more(state_path, host_attribution=attribution) == (before, before_summary)
 
 
-def _once_more(state_path):
+def test_ci_attribution_does_not_filter_ambiguous_or_independent_records(tmp_path):
+    import json
+
+    from code_forge.state import save_state
+
+    interrupt = _interrupt("adversarial", kind="no_json")
+    duplicate = _interrupt("adversarial", kind="no_json")
+    receipt = _receipt("coverage 40% < 60% cycle 3")
+    state_path = tmp_path / "state.json"
+    save_state(_state([interrupt, duplicate, receipt]), state_path)
+
+    stdout, _ = _once_more(
+        state_path,
+        host_attribution={
+            "captured": [_captured(interrupt, kind="no_json")],
+            "booked": [dict(_booked(receipt), pure=False)],
+        },
+    )
+    run = json.loads(stdout)["runs"][0]
+    assert len(run["results"]) == 3
+    assert run["properties"]["hostAttribution"] == {
+        "version": 1,
+        "remainingProductPathCount": 3,
+        "attributedInterruptCount": 0,
+        "attributedReceiptBlockCount": 0,
+    }
+
+
+def _once_more(state_path, **kwargs):
     import io
     from contextlib import redirect_stderr, redirect_stdout
 
@@ -297,7 +342,7 @@ def _once_more(state_path):
 
     out, err = io.StringIO(), io.StringIO()
     with redirect_stdout(out), redirect_stderr(err):
-        _emit_ci_output(state_path, {})
+        _emit_ci_output(state_path, {}, **kwargs)
     return out.getvalue(), err.getvalue()
 
 
@@ -333,6 +378,16 @@ def _ci_round(fault):
         report = host_attributed_report(
             machine._state, captured=attribution["captured"], booked=attribution["booked"]
         )
+        import json
+
+        stdout, stderr = _once_more(
+            workspace / ".code-forge" / "state.json", host_attribution=attribution
+        )
+        counts = json.loads(stdout)["runs"][0]["properties"]["hostAttribution"]
+        assert counts["remainingProductPathCount"] == report["product_count"]
+        assert counts["attributedInterruptCount"] == len(report["interrupts"])
+        assert counts["attributedReceiptBlockCount"] == len(report["receipt_blocks"])
+        assert "code-forge: FAIL" in stderr
         return verdict.value, report, list(machine._state.findings)
     finally:
         os.chdir(home)
