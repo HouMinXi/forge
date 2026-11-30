@@ -140,10 +140,15 @@ class TestRulepackRunner:
         _install_repo_local_pack(tmp_path)
         monkeypatch.setattr("code_forge.rulepack.shutil.which", lambda _: "/bin/semgrep")
         monkeypatch.setattr("code_forge.gate_check.load_gate_config", lambda p: dict(GATE))
-        monkeypatch.setattr(
-            "code_forge.rulepack.subprocess.run",
-            lambda *a, **k: _FakeProcess(stdout=_sarif(rule_id="rule-a", line=1)),
-        )
+
+        def _scan(cmd, **kwargs):
+            pack_rules = tmp_path / ".code-forge" / "packs" / "testpack" / "rules.yaml"
+            assert Path(cmd[cmd.index("--config") + 1]) == pack_rules
+            assert kwargs["cwd"] == str(tmp_path)
+            rule_id = "rule-a" if "--no-rewrite-rule-ids" in cmd else "code-forge.packs.testpack.rule-a"
+            return _FakeProcess(stdout=_sarif(rule_id=rule_id, line=1))
+
+        monkeypatch.setattr("code_forge.rulepack.subprocess.run", _scan)
 
         runner = RulepackRunner()
         runner.source_files = [Path("app.py"), Path("readme.md")]
