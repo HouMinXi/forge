@@ -23,9 +23,9 @@ def source(tmp_path):
     return tmp_path
 
 
-def check(source):
+def check(source, *, probe=PROBE):
     return subprocess.run(
-        [sys.executable, str(PROBE), "--source", str(source), "--check"],
+        [sys.executable, str(probe), "--source", str(source), "--check"],
         capture_output=True,
         text=True,
         timeout=45,
@@ -88,3 +88,41 @@ def test_broken_child_report_is_not_a_regression(source):
     parser = source / PARSER
     parser.write_bytes(parser.read_bytes() + b'\nprint("extra diagnostic in child stdout")\n')
     assert_measurement_error(check(source))
+
+
+def test_one_over_budget_row_is_enough_to_fail_check(source):
+    parser = source / PARSER
+    original = parser.read_bytes()
+    assert original.count(NEEDLE) == 1
+    clean = results(check(source), 0)
+    parser.write_bytes(
+        original.replace(
+            NEEDLE,
+            b"    lines = diff_text.splitlines()\n"
+            b"    if len(lines) == 8120:\n"
+            b"        for _ in lines:\n"
+            b"            pass\n"
+            b"    for line in lines:\n",
+        )
+    )
+    limited, over = results(check(source), 1)
+
+    assert limited == clean[0]
+    assert over["fixture"] == "40-file"
+    assert over["within_budget"] is False
+    assert over["counts"] == {"splitlines_calls": 1, "iterations": 2, "visited_lines": 16240}
+    assert over["input_sha256"] == clean[1]["input_sha256"]
+    assert over["output_sha256"] == clean[1]["output_sha256"]
+
+
+def test_valid_json_with_inconsistent_verdict_is_measurement_error(source, tmp_path):
+    probe = tmp_path / "inconsistent_probe.py"
+    original = PROBE.read_text(encoding="utf-8")
+    report = "    print(json.dumps(rows))"
+    assert original.count(report) == 1
+    probe.write_text(
+        original.replace(report, '    rows[0]["within_budget"] = False\n' + report),
+        encoding="utf-8",
+    )
+
+    assert_measurement_error(check(source, probe=probe))
