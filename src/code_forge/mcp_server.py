@@ -1109,6 +1109,25 @@ def _test_assertion_projection(value: object) -> dict[str, Any] | None:
         return None
 
 
+def _host_attribution_projection(value: object) -> dict[str, int] | None:
+    """Read only the v1 presentation counts; missing or invalid is unavailable."""
+    keys = (
+        "version",
+        "remainingProductPathCount",
+        "attributedInterruptCount",
+        "attributedReceiptBlockCount",
+    )
+    if type(value) is not dict or type(value.get("version")) is not int or value["version"] != 1:
+        return None
+    result = {}
+    for key in keys:
+        count = value.get(key)
+        if type(count) is not int or not 0 <= count <= 2**53 - 1:
+            return None
+        result[key] = count
+    return result
+
+
 def _sarif_projection_with_status(
     stdout: str,
     exit_code: int | None = None,
@@ -1121,6 +1140,21 @@ def _sarif_projection_with_assertion(
     stdout: str,
     exit_code: int | None = None,
 ) -> tuple[int | None, list[dict] | None, list[dict] | None, str | None, dict[str, Any] | None]:
+    """Compatibility projection retaining the original assertion field."""
+    return _sarif_projection(stdout, exit_code)[:5]
+
+
+def _sarif_projection(
+    stdout: str,
+    exit_code: int | None = None,
+) -> tuple[
+    int | None,
+    list[dict] | None,
+    list[dict] | None,
+    str | None,
+    dict[str, Any] | None,
+    dict[str, int] | None,
+]:
     """Read presentation from one CLI SARIF document, never review authority.
 
     The 1 MiB-character cutoff limits optional parsing and structured copies
@@ -1149,11 +1183,12 @@ def _sarif_projection_with_assertion(
         None,
         _NO_REPORT_COUNT_STATUS if no_report else _UNPARSEABLE_COUNT_STATUS,
         None,
+        None,
     )
     if type(stdout) is not str:
-        return (None, None, None, None, None)
+        return (None, None, None, None, None, None)
     if len(stdout) > _MAX_SARIF_REPORT_CHARS:
-        return (None, None, None, _OVERSIZE_COUNT_STATUS, None)
+        return (None, None, None, _OVERSIZE_COUNT_STATUS, None, None)
     try:
         check_json_container_depth(stdout)
         document = json.loads(
@@ -1189,6 +1224,7 @@ def _sarif_projection_with_assertion(
         # Escaped unpaired surrogates can parse but cannot reach MCP UTF-8.
         json.dumps((findings, audit), ensure_ascii=False, allow_nan=False).encode("utf-8")
         test_assertion = _test_assertion_projection(properties.get("testAssertion"))
+        host_attribution = _host_attribution_projection(properties.get("hostAttribution"))
         diagnostics = properties.get("providerDiagnostics")
         if type(diagnostics) is list and any(
             type(row) is dict and row.get("diagnostic_kind") == "capacity-incomplete"
@@ -1196,8 +1232,15 @@ def _sarif_projection_with_assertion(
         ):
             # #221: a capacity-incomplete review did not acquire every pass;
             # its result list is not a count. Unknown, labelled -- never 0.
-            return None, findings, audit, _CAPACITY_INCOMPLETE_COUNT_STATUS, test_assertion
-        return len(findings), findings, audit, None, test_assertion
+            return (
+                None,
+                findings,
+                audit,
+                _CAPACITY_INCOMPLETE_COUNT_STATUS,
+                test_assertion,
+                host_attribution,
+            )
+        return len(findings), findings, audit, None, test_assertion, host_attribution
     except (ValueError, TypeError, UnicodeError, RecursionError):
         return unknown
 
@@ -1258,8 +1301,8 @@ def _make_result(
     note = signal_exit_note(exit_code)
     if note:
         output = output + ("\n" if output else "") + note
-    findings_count, findings, receipt_audit, count_status, test_assertion = (
-        _sarif_projection_with_assertion(stdout, exit_code)
+    findings_count, findings, receipt_audit, count_status, test_assertion, host_attribution = (
+        _sarif_projection(stdout, exit_code)
     )
     structured = ForgeResult(
         verdict=exit_to_verdict(exit_code),
@@ -1269,6 +1312,7 @@ def _make_result(
         findings=findings,
         receipt_audit=receipt_audit,
         test_assertion=test_assertion,
+        host_attribution=host_attribution if report_version == "v1" else None,
         duration_s=round(elapsed, 2),
         output=output,
         report_classification=_report_classification_from_stdout(stdout),
@@ -1783,8 +1827,8 @@ async def forge_job_status(job_id: str) -> CallToolResult:
             if note:
                 output = output + ("\n" if output else "") + note
         job_stdout = r.get("stdout", "")
-        findings_count, findings, receipt_audit, count_status, test_assertion = (
-            _sarif_projection_with_assertion(job_stdout, r.get("exit_code"))
+        findings_count, findings, receipt_audit, count_status, test_assertion, host_attribution = (
+            _sarif_projection(job_stdout, r.get("exit_code"))
         )
         selection = None
         metadata = None
@@ -1803,6 +1847,11 @@ async def forge_job_status(job_id: str) -> CallToolResult:
             findings=findings,
             receipt_audit=receipt_audit,
             test_assertion=test_assertion,
+            host_attribution=(
+                host_attribution
+                if entry.get("report_version", "v1") == "v1" and not r.get("stdout_lost")
+                else None
+            ),
             duration_s=r.get("duration_s", 0.0),
             output=output,
             report_classification=_report_classification_from_stdout(job_stdout),

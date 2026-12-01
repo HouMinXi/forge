@@ -102,9 +102,11 @@ async def consume(
     verdict="FAIL",
     stderr="",
     duration=12.345,
+    report_version="v1",
+    stdout_lost=False,
 ):
     if route == "inline":
-        result = server._make_result(stdout, exit_code, duration, stderr)
+        result = server._make_result(stdout, exit_code, duration, stderr, report_version)
         return result, result.structuredContent
     entry = {
         "status": status,
@@ -116,6 +118,10 @@ async def consume(
             "duration_s": duration,
         },
     }
+    if report_version != "v1":
+        entry["report_version"] = report_version
+    if stdout_lost:
+        entry["result"]["stdout_lost"] = True
     before = deepcopy(entry)
     monkeypatch.setattr(server, "get_job", lambda job_id: entry)
     result = (
@@ -727,3 +733,90 @@ async def test_job_status_record_without_exit_code_still_counts_a_report(monkeyp
     data = (await server.forge_job_status("job")).structuredContent["result"]
     assert data["findings_count"] == 2
     assert data["findings_count_status"] is None
+
+
+_ATTRIBUTION = {
+    "version": 1,
+    "remainingProductPathCount": 0,
+    "attributedInterruptCount": 1,
+    "attributedReceiptBlockCount": 1,
+}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("route", ROUTES)
+async def test_host_attribution_keeps_legacy_fields(monkeypatch, report, route):
+    _, baseline = await consume(monkeypatch, route, json.dumps(report))
+    report["runs"][0]["properties"]["hostAttribution"] = {
+        **_ATTRIBUTION,
+        "privateDetail": "do not project",
+    }
+    stdout = json.dumps(report)
+    result, data = await consume(monkeypatch, route, stdout, stderr="interrupted")
+    assert data["host_attribution"] == _ATTRIBUTION
+    assert {k: v for k, v in data.items() if k not in ("host_attribution", "output")} == {
+        k: v for k, v in baseline.items() if k != "output"
+    }
+    assert data["output"] == stdout + "\n--- stderr ---\ninterrupted"
+    assert json.loads(result.model_dump_json())["structuredContent"] == result.structuredContent
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("route", ROUTES)
+@pytest.mark.parametrize(
+    "case",
+    [
+        "missing",
+        "boolean-version",
+        "unknown-version",
+        "missing-count",
+        "negative",
+        "float",
+        "oversize-integer",
+        "boolean-count",
+        "oversize-report",
+        "wrong-tool",
+        "duplicate-key",
+        "v2",
+    ],
+)
+async def test_host_attribution_is_omitted_when_unavailable(monkeypatch, report, route, case):
+    run = report["runs"][0]
+    counts = dict(_ATTRIBUTION)
+    run["properties"]["hostAttribution"] = counts
+    if case == "missing":
+        del run["properties"]["hostAttribution"]
+    elif case == "boolean-version":
+        counts["version"] = True
+    elif case == "unknown-version":
+        counts["version"] = 2
+    elif case == "missing-count":
+        del counts["attributedInterruptCount"]
+    elif case in {"negative", "float", "oversize-integer", "boolean-count"}:
+        counts["remainingProductPathCount"] = {
+            "negative": -1,
+            "float": 0.0,
+            "oversize-integer": 2**53,
+            "boolean-count": False,
+        }[case]
+    elif case == "wrong-tool":
+        run["tool"]["driver"]["name"] = "not-code-forge"
+    stdout = json.dumps(report)
+    if case == "oversize-report":
+        monkeypatch.setattr(server, "_MAX_SARIF_REPORT_CHARS", len(stdout) - 1)
+    elif case == "duplicate-key":
+        stdout = stdout.replace('"version": 1', '"version": 1, "version": 1')
+    _, data = await consume(monkeypatch, route, stdout, report_version="v2" if case == "v2" else "v1")
+    assert "host_attribution" not in data
+    expected_count = None if case in {"oversize-report", "wrong-tool", "duplicate-key"} else 2
+    assert data["findings_count"] == expected_count
+    assert data["exit_code"] == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("route", ["handler", "sdk"])
+async def test_host_attribution_is_omitted_when_job_lost_stdout(monkeypatch, report, route):
+    report["runs"][0]["properties"]["hostAttribution"] = _ATTRIBUTION
+    _, data = await consume(monkeypatch, route, json.dumps(report), stdout_lost=True)
+    assert "host_attribution" not in data
+    assert data["findings_count"] == 2

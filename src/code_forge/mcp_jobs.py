@@ -101,6 +101,8 @@ class ForgeResult(BaseModel):
     receipt_audit: list[dict] | None = None  # metadata diagnostics, not product findings
     # Validated optional advisory outcome; None means no validated outcome.
     test_assertion: dict[str, Any] | None = None
+    # Presentation only. Omitted on the wire when attribution is unavailable.
+    host_attribution: dict[str, int] | None = None
     duration_s: float
     output: str
     # Additive #332 report_classification block (IC-03 include routes).
@@ -114,6 +116,8 @@ class ForgeResult(BaseModel):
     @model_serializer(mode="wrap")
     def _serialize(self, handler):
         result = handler(self)
+        if self.host_attribution is None:
+            result.pop("host_attribution", None)
         if self.report_reader is None:
             result.pop("report_reader", None)
         return result
