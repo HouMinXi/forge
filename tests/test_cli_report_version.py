@@ -218,6 +218,15 @@ def test_review_callsite_forwards_only_optin(tmp_path, monkeypatch, version):
     assert len(seen) == 1
     assert seen[0].get("report_version", "v1") == version
     assert ("report_version" in seen[0]) is (version == "v2")
+    assert seen[0]["show_host_attribution_summary"] is (version == "v1")
+
+    explicit = []
+    monkeypatch.setattr(cli, "_emit_host_attributed_view", lambda *args: explicit.append(args))
+    sys.argv.append("--host-attributed")
+    assert cli.main() == 1
+    assert len(explicit) == 1
+    assert len(seen) == 2
+    assert seen[1]["show_host_attribution_summary"] is False
 
 
 @pytest.mark.parametrize("reason", ["snapshot-rejected", "private path /tmp/secret"])

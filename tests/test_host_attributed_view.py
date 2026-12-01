@@ -298,8 +298,21 @@ def test_default_ci_output_preserves_legacy_fields_with_live_attribution(tmp_pat
     assert state_path.read_bytes() == prior_state
     assert _once_more(state_path) == (before, before_summary)
 
+    show = {"show_host_attribution_summary": True}
+    live_line = "code-forge: host-attribution remaining-product-path=0 interrupts=1 receipt-blocks=1"
+    unavailable_line = "code-forge: host-attribution unavailable"
+    shown, shown_summary = _once_more(state_path, host_attribution=attribution, **show)
+    assert shown == after
+    assert shown_summary.splitlines().count(live_line) == 1
+    assert shown_summary == after_summary + live_line + "\n"
+    for unavailable in (None, {**attribution, "state_sha256": "0" * 64}):
+        shown, shown_summary = _once_more(state_path, host_attribution=unavailable, **show)
+        assert shown == before
+        assert shown_summary.splitlines().count(unavailable_line) == 1
+        assert shown_summary == before_summary + unavailable_line + "\n"
+
     # The v2 writer and its completed-v1 fallback contract stay unchanged.
-    assert _once_more(state_path, report_version="v2", host_attribution=attribution) == (
+    assert _once_more(state_path, report_version="v2", host_attribution=attribution, **show) == (
         _once_more(state_path, report_version="v2")
     )
 
@@ -307,6 +320,10 @@ def test_default_ci_output_preserves_legacy_fields_with_live_attribution(tmp_pat
     # (or change its bytes) to insert companion metadata.
     monkeypatch.setattr("code_forge.report_presentation._MAX_SARIF_REPORT_CHARS", len(before))
     assert _once_more(state_path, host_attribution=attribution) == (before, before_summary)
+    shown, shown_summary = _once_more(state_path, host_attribution=attribution, **show)
+    assert shown == before
+    assert shown_summary == before_summary + unavailable_line + "\n"
+    assert shown_summary.splitlines().count(unavailable_line) == 1
 
 
 def test_ci_attribution_counts_stdout_newline_against_real_mcp_budget(tmp_path, monkeypatch):
@@ -563,6 +580,11 @@ def test_ci_mixed_failure_keeps_the_receipt(tmp_path):
         stdout, stderr = _once_more(
             state_path,
             host_attribution={**attribution, "state_sha256": machine.host_attribution_state_sha256},
+            show_host_attribution_summary=True,
+        )
+        assert (
+            "code-forge: host-attribution remaining-product-path=1 interrupts=1 receipt-blocks=1"
+            in stderr.splitlines()
         )
         mcp = _make_result(stdout, 1, 0.0, stderr).structuredContent
         assert mcp["host_attribution"] == {

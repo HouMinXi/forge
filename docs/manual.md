@@ -291,7 +291,12 @@ matching records, not proof that there were no interruptions.
 The legacy summary, SARIF results and classification, verdict, exit value,
 state and receipts are unchanged. Historical reports and state-only exports
 are not backfilled. The opt-in v2 report is unchanged.
-`--host-attributed` still adds the human-readable counts to stderr.
+For a standard CI v1 review, stderr adds a `host-attribution` line beside the
+legacy summary. `remaining-product-path` includes unclassified records; it is
+not a count of confirmed code defects. If the SARIF companion is not available,
+the line says `host-attribution unavailable` rather than reporting zero.
+`--host-attributed` still selects the existing explicit view instead of adding
+a second line (and continues to work for LOCAL reviews).
 
 **LOCAL assertion advice:** ordinary single-repository LOCAL subprocess reviews
 write `local-assertion-report.json` beside the state file (normally
