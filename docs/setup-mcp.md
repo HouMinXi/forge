@@ -136,6 +136,19 @@ and replaces the watchdog with that deadline. It controls the total CLI run,
 not an individual LLM invocation. It also cannot extend the MCP client's own
 request timeout, which is configured by the client.
 
+## CI review interruption counts
+
+A terminal v1 MCP review result may include `host_attribution` in its structured
+result, both inline and when polled with `forge_job_status`. It carries
+`version: 1` and the SARIF counts `remainingProductPathCount`,
+`attributedInterruptCount`, and `attributedReceiptBlockCount`. Only the
+interruption types the CLI attributes to its current run are counted here.
+
+A missing field means attribution is unavailable, not zero. The legacy
+`findings_count` and `findings` keep their existing meaning and may include
+attributed rows. Do not add the two views together or use these counts to
+infer a passing review: verdict, exit code, and receipt requirements are unchanged.
+
 ## Troubleshooting
 
 ### Zombie processes after /mcp reconnect

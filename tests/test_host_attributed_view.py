@@ -426,7 +426,13 @@ def _ci_round(fault):
             workspace / ".code-forge" / "state.json",
             host_attribution={**attribution, "state_sha256": machine.host_attribution_state_sha256},
         )
+        from code_forge.mcp_server import _make_result
+
         counts = json.loads(stdout)["runs"][0]["properties"]["hostAttribution"]
+        mcp = _make_result(stdout, 1, 0.0, stderr).structuredContent
+        assert mcp["host_attribution"] == counts
+        assert mcp["findings_count"] == 2
+        assert mcp["verdict"] == "FAIL"
         assert counts["remainingProductPathCount"] == report["product_count"]
         assert counts["attributedInterruptCount"] == len(report["interrupts"])
         assert counts["attributedReceiptBlockCount"] == len(report["receipt_blocks"])
@@ -549,6 +555,26 @@ def test_ci_mixed_failure_keeps_the_receipt(tmp_path):
         assert any(item.startswith("l1-qodo-") for item in kept)
         assert len(report["interrupts"]) == 1
         assert len(report["receipt_blocks"]) == 1
+        from code_forge.mcp_server import _make_result
+
+        state_path = workspace / ".code-forge" / "state.json"
+        stdout, stderr = _once_more(
+            state_path,
+            host_attribution={**attribution, "state_sha256": machine.host_attribution_state_sha256},
+        )
+        mcp = _make_result(stdout, 1, 0.0, stderr).structuredContent
+        assert mcp["host_attribution"] == {
+            "version": 1,
+            "remainingProductPathCount": 1,
+            "attributedInterruptCount": 1,
+            "attributedReceiptBlockCount": 1,
+        }
+        assert mcp["findings_count"] == 3
+        assert mcp["verdict"] == "FAIL"
+        without_binding, _ = _once_more(state_path)
+        unavailable = _make_result(without_binding, 1, 0.0).structuredContent
+        assert "host_attribution" not in unavailable
+        assert unavailable["findings_count"] == 3
     finally:
         os.chdir(home)
         monkeypatch.undo()
