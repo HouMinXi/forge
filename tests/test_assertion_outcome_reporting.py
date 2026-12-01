@@ -304,6 +304,7 @@ def test_actual_ci_lock_spans_transport_and_writer(monkeypatch, tmp_path, capsys
     assert cli.main() == 0
     output = capsys.readouterr()
     assert events == ["advice", "report"]
+    assert output.err.splitlines().count("code-forge: host-attribution unavailable") == 1
     assert (
         json.loads(output.out)["runs"][0]["properties"]["testAssertion"]["status"] == "completed_empty"
     )

@@ -240,6 +240,7 @@ def _emit_ci_output(
     assertion_outcome: AssertionOutcome | None = None,
     report_version: str = "v1",
     host_attribution: Any = None,
+    show_host_attribution_summary: bool = False,
 ) -> None:
     """Emit SARIF to stdout and summary to stderr in CI mode.
 
@@ -315,10 +316,13 @@ def _emit_ci_output(
     prepared = prepare_report_views(substrate, projection)
     if report_version == "v1":
         stdout = prepared.stdout
+        published_counts = None
         if attribution_matches and substrate.sarif_document is not None:
             counts = _host_attributed_counts(final_state, host_attribution)
             if counts is not None:
                 stdout = add_host_attribution_counts(stdout, counts)
+                if stdout != prepared.stdout:
+                    published_counts = counts
         print(stdout, file=sys.stdout)
         # Order: legacy summary (+ optional budget qualifier in prepared.stderr)
         # then §5 classification line. print() adds the trailing newline.
@@ -368,6 +372,22 @@ def _emit_ci_output(
     if report_version == "v1":
         if infra_lines:
             sys.stderr.write(infra_lines)
+        # Keep every legacy stderr line in its original order. Only describe
+        # the companion if that same count was actually published on stdout.
+        if show_host_attribution_summary:
+            if published_counts is None:
+                print("code-forge: host-attribution unavailable", file=sys.stderr)
+            else:
+                print(
+                    "code-forge: host-attribution remaining-product-path=%d "
+                    "interrupts=%d receipt-blocks=%d"
+                    % (
+                        published_counts["remainingProductPathCount"],
+                        published_counts["attributedInterruptCount"],
+                        published_counts["attributedReceiptBlockCount"],
+                    ),
+                    file=sys.stderr,
+                )
     else:
         from .report_baseline_v2 import RenderingInputs
         from .report_preparation_v2 import FinalText
@@ -5428,7 +5448,8 @@ def _run(args, env, cwd: Path, *, audit_diagnostics=None) -> Verdict:
             )
             # SARIF emission in CI mode, inside lock scope.
             host_attribution = getattr(l1_provider, "last_host_attribution", None)
-            if getattr(args, "host_attributed", False):
+            explicit_host_view = getattr(args, "host_attributed", False)
+            if explicit_host_view:
                 _emit_host_attributed_view(host_attribution, state_path)
             if mode == Mode.CI:
                 _emit_ci_output(
@@ -5439,6 +5460,7 @@ def _run(args, env, cwd: Path, *, audit_diagnostics=None) -> Verdict:
                     manifest=_manifest_a,
                     assertion_outcome=assertion_outcome,
                     **({"report_version": "v2"} if report_version == "v2" else {}),
+                    show_host_attribution_summary=report_version == "v1" and not explicit_host_view,
                     **({"host_attribution": host_attribution} if host_attribution is not None else {}),
                 )
             elif mode == Mode.LOCAL:
