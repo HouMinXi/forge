@@ -9,10 +9,12 @@ share them.
 """
 
 import hashlib
+import pytest
 
 from code_forge.disposition import Disposition
 from code_forge.host_attributed_view import host_attributed_report
 from code_forge.state import Mode, State, StateFinding, Verdict
+from tests import _review_harness as _harness
 
 
 def _interrupt(pass_name, *, kind, is_timeout=False):
@@ -770,3 +772,84 @@ def test_a_quoted_interruption_still_matches(tmp_path):
         os.chdir(home)
         monkeypatch.undo()
         shutil.rmtree(workspace, ignore_errors=True)
+
+
+# The ordinary LOCAL harness actually earns the first two rounds. Its
+# transport and analyzer seams remain offline; the ledger, receipts and
+# report consumers below are real.
+
+offline_workspace = _harness.offline_workspace
+
+
+@pytest.mark.parametrize(
+    "fault,mixed,drift,credit,verdict,counts,legacy_count",
+    [
+        ("no-json", False, False, 2, "FAIL", (0, 1, 1), 2),
+        ("timeout-empty-kind", False, False, 2, "FAIL", (0, 1, 1), 2),
+        ("timeout-empty-kind", True, False, 0, "ESCALATED", (1, 1, 0), 2),
+        ("no-json", False, True, 0, "FAIL", (0, 1, 1), 2),
+    ],
+    ids=["no-json", "timeout", "timeout-with-product", "no-json-after-source-change"],
+)
+def test_earned_credit_and_live_attribution_agree(
+    offline_workspace, monkeypatch, capsys, fault, mixed, drift, credit, verdict, counts, legacy_count
+):
+    import json
+
+    from code_forge.cli import _emit_host_attributed_view
+    from code_forge.exit_codes import verdict_to_exit
+    from code_forge.mcp_server import _make_result
+    from code_forge.source import compute_source_hash
+
+    root = offline_workspace
+    proof, original = _harness._earned_prefix(root, monkeypatch)
+    diff = _harness.CHANGED_DIFF if drift else _harness.DIFF
+    if drift:
+        (root / "control.ts").write_text(
+            _harness.CONTENT["control.ts"].replace("value = 2", "value = 20"), encoding="utf-8"
+        )
+    machine, calls = _harness._new_machine(
+        root, monkeypatch, diff=diff, fault=fault, mixed_product=mixed
+    )
+    result = machine.run()
+    assert result.value == verdict
+    _harness._assert_calls(calls, [3])
+    state, _ = _harness._state(root)
+    assert not state.converged
+    assert state.verdict == result
+    assert state.source_hash == compute_source_hash(git_diff=diff)
+    assert state.consecutive_clean_rounds == credit
+    assert state.earned_clean_window["cycles"] == (proof["cycles"] if credit else [])
+    assert state.round_history[-1]["clean_credit_action"] == ("reset" if mixed else "interrupted")
+    assert state.round_history[-1]["clean_rounds_after"] == credit
+    _harness._assert_original_receipts(original)
+    assert not _harness._verify(root, diff).passed
+
+    attribution = {**machine.host_attribution, "state_sha256": machine.host_attribution_state_sha256}
+    state_path = root / ".code-forge" / "state.json"
+    capsys.readouterr()
+    _emit_host_attributed_view(attribution, state_path)
+    product, interrupts, receipt_blocks = counts
+    assert capsys.readouterr().err.strip() == (
+        f"code-forge: host-attributed product={product} "
+        f"interrupts={interrupts} receipt-blocks={receipt_blocks}"
+    )
+    # Feed the actual v1 emitter and MCP decoder the just-persisted LOCAL
+    # state. This is a report projection check, not a multi-round CI run.
+    stdout, stderr = _once_more(state_path, host_attribution=attribution)
+    run = json.loads(stdout)["runs"][0]
+    expected = {
+        "version": 1,
+        "remainingProductPathCount": product,
+        "attributedInterruptCount": interrupts,
+        "attributedReceiptBlockCount": receipt_blocks,
+    }
+    assert run["properties"]["hostAttribution"] == expected
+    assert len(run["results"]) == legacy_count
+    assert f"code-forge: {verdict} findings={legacy_count}" in stderr
+    if mixed:
+        assert any("constructed product defect" in row["message"]["text"] for row in run["results"])
+    mcp = _make_result(stdout, verdict_to_exit(result), 0.0, stderr).structuredContent
+    assert mcp["host_attribution"] == expected
+    assert mcp["findings_count"] == legacy_count
+    assert mcp["verdict"] == verdict
