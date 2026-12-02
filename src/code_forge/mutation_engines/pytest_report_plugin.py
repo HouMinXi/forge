@@ -43,6 +43,8 @@ class _Recorder:
         self.collected = 0
         self.executed = 0
         self.failed_assertions = 0
+        self.call_errors = 0
+        self.failed_subtests_by_node: dict[str, int] = {}
         self.setup_errors = 0
         self.teardown_errors = 0
         self.collection_errors = 0
@@ -68,6 +70,7 @@ class _Recorder:
             "collected": self.collected,
             "executed": self.executed,
             "failed_assertions": self.failed_assertions,
+            "call_errors": self.call_errors,
             "setup_errors": self.setup_errors,
             "teardown_errors": self.teardown_errors,
             "collection_errors": self.collection_errors,
@@ -105,6 +108,7 @@ class _Hooks:
             run_id=run_id,
             mutant_id=os.environ.get("MUTANT_UNDER_TEST") or None,
         )
+        _install_call_report_hook(config)
 
     def pytest_collection_finish(self, session) -> None:
         if self.recorder is not None:
@@ -124,8 +128,22 @@ class _Hooks:
             return
         if report.when == "call":
             recorder.executed += 1
+            if getattr(report, "_forge_is_subtest", False):
+                if report.failed:
+                    count = recorder.failed_subtests_by_node.get(report.nodeid, 0)
+                    recorder.failed_subtests_by_node[report.nodeid] = count + 1
+            else:
+                count = recorder.failed_subtests_by_node.pop(report.nodeid, 0)
+                if count and report.failed and getattr(report, "_forge_originally_passed", False):
+                    suffix = "s" if count > 1 else ""
+                    if report.longrepr == f"contains {count} failed subtest{suffix}":
+                        # Pytest already reported each failed subtest.
+                        return
             if report.failed:
-                recorder.failed_assertions += 1
+                if getattr(report, "_forge_failed_assertion", False):
+                    recorder.failed_assertions += 1
+                else:
+                    recorder.call_errors += 1
                 if len(recorder.failed_nodes) < _MAX_FAILED_NODES:
                     recorder.failed_nodes.append(report.nodeid[:_MAX_MESSAGE])
         elif report.when == "setup" and report.failed:
@@ -145,6 +163,31 @@ class _Hooks:
         except (TypeError, ValueError):
             self.recorder.exit_status = -1
         self.recorder.write_final()
+
+
+def _install_call_report_hook(config) -> None:
+    # The host adapter imports PLUGIN_ID without requiring the pytest extra.
+    import pytest
+
+    class CallReportHook:
+        @pytest.hookimpl(hookwrapper=True, tryfirst=True)
+        def pytest_runtest_makereport(self, item, call):
+            outcome = yield
+            report = outcome.get_result()
+            if report.when == "call":
+                report._forge_originally_passed = report.passed
+            if report.when == "call" and report.failed:
+                # Exit 1 also covers I/O and other call errors. Inspect the
+                # original exception, not a name in rendered traceback text.
+                exc = call.excinfo.value if call.excinfo is not None else None
+                report._forge_failed_assertion = isinstance(exc, (AssertionError, pytest.fail.Exception))
+
+        @pytest.hookimpl(tryfirst=True)
+        def pytest_runtest_logreport(self, report):
+            if isinstance(report, getattr(pytest, "SubtestReport", ())):
+                report._forge_is_subtest = True
+
+    config.pluginmanager.register(CallReportHook())
 
 
 _HOOKS = _Hooks()

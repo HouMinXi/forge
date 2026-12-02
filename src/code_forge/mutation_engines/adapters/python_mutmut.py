@@ -174,6 +174,7 @@ def _event_identity_ok(event: dict, run_id: str, mutant: str | None) -> bool:
 def _harness_errors(event: dict) -> int:
     return (
         int(event.get("setup_errors", 0))
+        + int(event.get("call_errors", 0))
         + int(event.get("teardown_errors", 0))
         + int(event.get("collection_errors", 0))
         + int(event.get("internal_errors", 0))
