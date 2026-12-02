@@ -66,8 +66,13 @@ _BEHAVIOURAL_CLAIM_PATTERNS = (
     # Unlike "deprecates", "deprecated" can qualify a noun anywhere in
     # a sentence ("the deprecated label"). Require a predicate with an
     # external-looking subject, not merely a nearby adjective.
-    r"(?<![\w.])(?!this\b|the\b|it\b|self\b|cls\b|_)"
+    # A balanced Markdown code span around the subject is only formatting.
+    # Rendering verbs are not bare package subjects in "renders deprecated labels".
+    r"(?<![\w.`])(?P<deprecated_ticks>`+)?(?!this\b|the\b|it\b|self\b|cls\b|_)"
+    r"(?!(?:(?:render|display)(?:s|ed|ing)?|show(?:s|ed|ing|n)?|emit(?:s|ted|ting)?)"
+    r"[ \t]+(?:[a-z]{2,}ly[ \t]+)?deprecated\b)"
     r"(?:[a-z][\w]*\.[\w.]+|[a-z][a-z0-9_]{2,})"
+    r"(?(deprecated_ticks)(?P=deprecated_ticks))"
     r"[ \t]+(?:(?:has|have|had|is|are|was|were|will)[ \t]+)?"
     r"(?:[a-z]{2,}ly[ \t]+)?deprecated\b",
     # Behavioural verbs that are also common in ordinary logic claims.

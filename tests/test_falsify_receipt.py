@@ -235,12 +235,28 @@ class TestFalsifierIntegration:
         }
         assert self._run(response, CLICK_TRANSLATION_CLAIM) is Disposition.DISMISSED
 
+    def test_label_rendering_prose_does_not_need_a_library_receipt(self):
+        for description in (
+            "renders deprecated labels",
+            "The view renders deprecated labels with a leading space",
+            "The new branch displays deprecated labels without extra indentation",
+            "The formatter emits deprecated labels unchanged",
+        ):
+            for verdict in ("CONFIRMED", "DISMISSED"):
+                response = {"verdict": verdict, "reasoning": "The diff shows the label formatting."}
+                assert self._run(response, description) is Disposition(verdict), description
+
     def test_external_deprecation_claim_still_needs_host_evidence(self):
         for description in (
             "aiohttp deprecates the sync client",
             "aiohttp no longer deprecates the sync client",
             "boto3 has deprecated the resource interface",
             "pandas.DataFrame.append is deprecated",
+            "render is deprecated",
+            "`pandas.DataFrame.append` is deprecated",
+            "``pandas.DataFrame.append`` is deprecated",
+            "`boto3` has deprecated the resource interface",
+            "The view renders deprecated labels. `pandas.DataFrame.append` is deprecated.",
         ):
             for verdict in ("CONFIRMED", "DISMISSED"):
                 response = {
@@ -248,7 +264,7 @@ class TestFalsifierIntegration:
                     "reasoning": "checked",
                     "receipt": {"command": "not executed", "output": "model only"},
                 }
-                assert self._run(response, description) is Disposition.UNCERTAIN
+                assert self._run(response, description) is Disposition.UNCERTAIN, description
 
     def test_ordinary_findings_are_untouched(self):
         got = self._run({"verdict": "CONFIRMED", "reasoning": "real"}, DIFF_CLAIM)
