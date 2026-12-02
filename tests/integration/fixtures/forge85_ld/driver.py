@@ -54,6 +54,9 @@ def main():
         raise SystemExit(f"refusing existing run root: {run_root}")
     project = run_root / "project"
     shutil.copytree(template, project)
+    retained = run_root / "retained"
+    retained.mkdir()
+    os.environ["TMPDIR"] = str(retained)
     observations = project / "observations"
     preserved = observations / "preserved"
     observations.mkdir()
@@ -118,7 +121,7 @@ def main():
             while not stop.is_set():
                 try:
                     results = list(
-                        project.glob(".forge-native-evidence-*/native-result-child-000000.json")
+                        retained.glob("forge-native-evidence-*/receipts/native-result-child-000000.json")
                     )
                     if stats.is_file() and meta.is_file() and len(results) == 1:
                         metadata = json.loads(meta.read_text())

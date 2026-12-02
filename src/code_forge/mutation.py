@@ -1482,10 +1482,11 @@ def _declared_command(
         raise ValueError("legacy native invocation requires a project and evidence directory")
     project = Path(cwd).resolve()
     evidence_dir = Path(evidence_dir)
-    relative_evidence = evidence_dir.relative_to(project)
-    child_evidence = (
-        str(Path("/workspace") / relative_evidence) if controlled is not None else str(evidence_dir)
-    )
+    child_evidence = str(evidence_dir)
+    if controlled is not None:
+        from ._mutation_legacy_controlled import EVIDENCE_MOUNT
+
+        child_evidence = EVIDENCE_MOUNT
     tool = "pytest" if phase == "baseline" else "mutmut"
     if tool not in command or command[0] == tool:
         raise ValueError("unsupported-command")
@@ -1807,18 +1808,33 @@ def _run_mutation(
     evidence_dir = None
     controlled_baseline = None
     if _native_exec_declaration is not None:
-        from code_forge._mutation_legacy_controlled import prepare_controlled_input
+        from ._mutation_legacy_controlled import ControlledInputError, prepare_controlled_input
+
+        from .git import repository_root
 
         project = Path(repo_root).resolve()
-        # This run owns a fresh directory; retain its immutable receipts for audit.
-        evidence_dir = Path(tempfile.mkdtemp(prefix=".forge-native-evidence-", dir=project))
-        controlled_baseline = prepare_controlled_input(
-            repo_root,
-            run_env,
-            _native_exec_declaration,
-            "baseline",
-            evidence_dir=evidence_dir,
-        )
+        try:
+            temp_root = Path(tempfile.gettempdir()).resolve()
+            if temp_root.is_relative_to(project) or temp_root.is_relative_to(
+                repository_root(project).resolve()
+            ):
+                raise ControlledInputError(
+                    "legacy-evidence-root: temporary directory is inside the worktree"
+                )
+            # Retain receipts outside the worktree, separate from input and cache.
+            run_dir = Path(tempfile.mkdtemp(prefix="forge-native-evidence-", dir=temp_root))
+            evidence_dir = run_dir / "receipts"
+            evidence_dir.mkdir(mode=0o700)
+            controlled_baseline = prepare_controlled_input(
+                repo_root,
+                run_env,
+                _native_exec_declaration,
+                "baseline",
+                evidence_dir=evidence_dir,
+            )
+        except ControlledInputError as exc:
+            error = _process_error(str(exc))
+            return _with_other([error], [error.description])
 
     try:
         status, guard_findings, guard_infra = _run_baseline_guard(
@@ -1929,15 +1945,19 @@ def _run_mutation(
     # fresh native mirror; originals are never overwritten by name alone.
     controlled_native = None
     if _native_exec_declaration is not None:
-        from code_forge._mutation_legacy_controlled import prepare_controlled_input
+        from ._mutation_legacy_controlled import ControlledInputError, prepare_controlled_input
 
-        controlled_native = prepare_controlled_input(
-            repo_root,
-            run_env,
-            _native_exec_declaration,
-            "native",
-            evidence_dir=evidence_dir,
-        )
+        try:
+            controlled_native = prepare_controlled_input(
+                repo_root,
+                run_env,
+                _native_exec_declaration,
+                "native",
+                evidence_dir=evidence_dir,
+            )
+        except ControlledInputError as exc:
+            error = _process_error(str(exc))
+            return _with_other([error], [error.description])
     cleanup_complete = True
     try:
         _workspace.prepare()

@@ -53,6 +53,9 @@ def main():
         raise SystemExit(f"refusing existing run root: {run_root}")
     project = run_root / "project"
     shutil.copytree(template, project)
+    retained = run_root / "retained"
+    retained.mkdir()
+    os.environ["TMPDIR"] = str(retained)
     observations = project / "observations"
     preserved = observations / "preserved"
     observations.mkdir()
@@ -236,8 +239,8 @@ def main():
         + "\n"
     )
     if args.arm == "declared":
-        (descriptor_path,) = project.glob(
-            ".forge-native-evidence-*/descriptor-native-legacy-detached.json"
+        (descriptor_path,) = retained.glob(
+            "forge-native-evidence-*/receipts/descriptor-native-legacy-detached.json"
         )
         descriptor = json.loads(descriptor_path.read_bytes())
         assert descriptor["launcher"] == "legacy-detached"

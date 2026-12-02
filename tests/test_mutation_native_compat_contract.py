@@ -12,6 +12,7 @@ import importlib
 import json
 import math
 import os
+import subprocess
 import sys
 import tomllib
 from collections.abc import Mapping
@@ -3555,7 +3556,28 @@ def test_legacy_baseline_retry_owns_a_new_slot_and_separate_runs(tmp_path, monke
     declaration["tests"] = [declaration["tests"][0]]
     declaration["tests"][0]["test_sha256"] = hashlib.sha256(test_source).hexdigest()
     monkeypatch.chdir(outside)
-    monkeypatch.setattr(controlled, "controlled_argv", lambda argv, *_: argv)
+    retained = tmp_path / "retained"
+    retained.mkdir()
+    monkeypatch.setattr(mutation.tempfile, "gettempdir", lambda: str(retained))
+
+    def git(*args):
+        return subprocess.check_output(["git", "-C", str(project), *args], text=True)
+
+    git("init", "-q")
+    git("add", "subject.py", "tests/test_subject.py")
+    git(
+        "-c",
+        "user.name=Fixture",
+        "-c",
+        "user.email=fixture@example.invalid",
+        "-c",
+        "core.hooksPath=/dev/null",
+        "commit",
+        "--no-gpg-sign",
+        "-qm",
+        "fixture",
+    )
+    assert not git("status", "--porcelain")
 
     attempts = []
 
@@ -3563,8 +3585,11 @@ def test_legacy_baseline_retry_owns_a_new_slot_and_separate_runs(tmp_path, monke
         assert Path(cwd) == project
         descriptor = json.loads(argv[argv.index("--descriptor") + 1])
         path = Path(descriptor["run_dir"])
-        assert path.parent == Path("/workspace")
-        evidence = project / path.name
+        assert path == Path(controlled.EVIDENCE_MOUNT)
+        binds = {argv[i + 2]: Path(argv[i + 1]) for i, arg in enumerate(argv) if arg == "--bind"}
+        evidence = binds[str(path)]
+        assert evidence.parent.parent == retained
+        assert evidence.name == "receipts"
         assert evidence.is_dir()
         snapshot = (evidence / "registry.json").read_bytes()
         attempts.append((evidence, descriptor, snapshot))
@@ -3596,3 +3621,63 @@ def test_legacy_baseline_retry_owns_a_new_slot_and_separate_runs(tmp_path, monke
         assert (path / "issued-pytest-01-child-000000.json").is_file()
     assert attempts[0][1]["run_id"] != attempts[2][1]["run_id"]
     assert not list(outside.iterdir())
+    staged = git("add", "--dry-run", "-A")
+    assert "forge-native-evidence-" not in staged
+    assert "test_subject.py" not in staged and "controlled-baseline" not in staged
+    assert not git("diff", "--cached")
+    assert all(
+        (path.parent / "controlled-baseline/input/tests/test_subject.py").read_bytes() == test_source
+        for path in {row[0] for row in attempts}
+    )
+
+
+@pytest.mark.parametrize("phase", ["baseline", "native", "in-tree-temp", "sibling-temp"])
+def test_legacy_controlled_input_refusal_returns_infrastructure_error(
+    tmp_path, monkeypatch, declaration, phase
+):
+    from code_forge import mutation
+
+    checkout = tmp_path / "checkout"
+    project = checkout / "project"
+    (project / "tests").mkdir(parents=True)
+    (project / "subject.py").write_text("def canonical():\n    return 7\n")
+    test = project / "tests/test_subject.py"
+    original = b"def test_ok():\n    assert True\n"
+    test.write_bytes(original)
+    declaration["tests"] = [declaration["tests"][0]]
+    declaration["tests"][0]["test_sha256"] = hashlib.sha256(original).hexdigest()
+    if phase == "sibling-temp":
+        subprocess.run(["git", "init", "-q", str(checkout)], check=True)
+        retained = checkout / "retained"
+    else:
+        retained = project / "tmp" if phase == "in-tree-temp" else tmp_path / "retained"
+    retained.mkdir()
+    monkeypatch.setattr(mutation.tempfile, "gettempdir", lambda: str(retained))
+    monkeypatch.setattr(
+        mutation, "_resolve_mutmut_invocation", lambda *a, **kw: [sys.executable, "-m", "mutmut"]
+    )
+    called = []
+
+    def guard(*args, **kwargs):
+        called.append(True)
+        test.write_bytes(original + b"\n")
+        return ("passed", [], [])
+
+    monkeypatch.setattr(mutation, "_run_baseline_guard", guard)
+    if phase == "baseline":
+        test.write_bytes(original + b"\n")
+    proof = {}
+    findings, infra = mutation.run_mutation(
+        ["subject.py"],
+        [sys.executable, "-m", "pytest"],
+        cwd=project,
+        _native_exec_declaration=_raw(declaration),
+        _evidence=proof,
+    )
+    code = "legacy-evidence-root" if phase.endswith("-temp") else "legacy-controlled-source-mismatch"
+    assert len(findings) == len(infra) == 1
+    assert findings[0].id == "MUTATION_ERROR" and code in infra[0]
+    assert proof["infra_errors"] == infra and not proof["completed_measurement"]
+    assert called == ([True] if phase == "native" else [])
+    assert not (project / "mutants").exists()
+    assert not list(checkout.rglob("forge-native-evidence-*"))

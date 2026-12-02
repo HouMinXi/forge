@@ -9,16 +9,25 @@ from pathlib import Path
 from code_forge.mutation_engines import isolate
 
 PROOF_CLASS = "legacy-controlled-1.0"
+EVIDENCE_MOUNT = "/native-evidence"
 _SOURCE_LIMIT = 1024 * 1024
+
+
+class ControlledInputError(ValueError):
+    """The declared legacy input cannot be admitted."""
 
 
 def _source_bytes(path: Path) -> bytes:
     if path.is_symlink() or not path.is_file():
-        raise ValueError("legacy-controlled-source-unavailable: declared test is not a regular file")
+        raise ControlledInputError(
+            "legacy-controlled-source-unavailable: declared test is not a regular file"
+        )
     with path.open("rb") as stream:
         data = stream.read(_SOURCE_LIMIT + 1)
     if len(data) > _SOURCE_LIMIT:
-        raise ValueError("legacy-controlled-source-unavailable: declared test exceeds the input limit")
+        raise ControlledInputError(
+            "legacy-controlled-source-unavailable: declared test exceeds the input limit"
+        )
     return data
 
 
@@ -39,23 +48,23 @@ def prepare_controlled_input(
 
     target = declared_assertion_target(declaration)
     if not isinstance(target, dict):
-        raise ValueError("legacy-controlled-declaration: exactly one target test is required")  # noqa: TRY004 - declaration refusal
+        raise ControlledInputError("legacy-controlled-declaration: exactly one target test is required")  # noqa: TRY004 - declaration refusal
     test_source = target["test_source"]
     original = Path(repo_root) / test_source
     data = _source_bytes(original)
     if hashlib.sha256(data).hexdigest() != target["test_sha256"]:
-        raise ValueError("legacy-controlled-source-mismatch: declared test bytes differ")
-    host_root = evidence_dir / ("controlled-" + phase)
+        raise ControlledInputError("legacy-controlled-source-mismatch: declared test bytes differ")
+    host_root = evidence_dir.parent / ("controlled-" + phase)
     input_root = host_root / "input"
     cache = host_root / "cache"
     if host_root.exists():
-        raise ValueError("legacy-controlled-reuse: phase input directory already exists")
+        raise ControlledInputError("legacy-controlled-reuse: phase input directory already exists")
     copied = input_root / test_source
     copied.parent.mkdir(parents=True, mode=0o700)
     cache.mkdir(parents=True, mode=0o700)
     copied.write_bytes(data)
     if any(cache.iterdir()):
-        raise ValueError("legacy-controlled-cache: cache is not empty")
+        raise ControlledInputError("legacy-controlled-cache: cache is not empty")
     payload_env = controlled_environment(run_env)
     binding = {
         "proof_class": PROOF_CLASS,
@@ -71,6 +80,7 @@ def prepare_controlled_input(
         "binding": binding,
         "workspace": str(Path(repo_root).absolute()),
         "input_root": input_root,
+        "evidence_dir": evidence_dir,
         "cache": cache,
         "env": payload_env,
         "nodeid": target["nodeid"],
@@ -119,7 +129,10 @@ def controlled_argv(argv: list[str], controlled: dict, phase: str) -> list[str]:
         env=tuple(sorted(controlled["env"].items())),
         workspace_host=controlled["workspace"],
         extra_ro_binds=tuple(ro_binds),
-        extra_rw_binds=((str(controlled["cache"]), "/cache"),),
+        extra_rw_binds=(
+            (str(controlled["cache"]), "/cache"),
+            (str(controlled["evidence_dir"]), EVIDENCE_MOUNT),
+        ),
     )
     supervisor = isolate.Supervisor(spec, "/sys/fs/cgroup")
     return supervisor._bwrap_argv()
