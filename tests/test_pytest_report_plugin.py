@@ -191,3 +191,62 @@ def test_skipped_test_is_not_executed(tmp_path):
     assert event["executed"] == 0
     assert event["failed_assertions"] == 0
     assert result.returncode != 1
+
+
+def test_call_errors_do_not_supply_mutation_kill_evidence(tmp_path):
+    from code_forge.mutation_engines.adapters.python_mutmut import _map_outcome
+    from code_forge.mutation_engines.schemas import NormalizedStatus
+
+    key = "x_calc.add__mutmut_2"
+    cases = (
+        ("assertion", "def test_value():\n    assert 7 == 8\n", 1, 0, NormalizedStatus.KILLED),
+        (
+            "explicit-failure",
+            "import pytest\n\ndef test_value():\n    pytest.fail('wrong value')\n",
+            1,
+            0,
+            NormalizedStatus.KILLED,
+        ),
+        (
+            "missing-file",
+            "def test_value(tmp_path):\n    (tmp_path / 'missing.txt').read_text()\n",
+            0,
+            1,
+            NormalizedStatus.UNKNOWN,
+        ),
+        (
+            "mixed-failure",
+            "def test_value():\n    assert False\n\n"
+            "def test_missing(tmp_path):\n    (tmp_path / 'missing.txt').read_text()\n",
+            1,
+            1,
+            NormalizedStatus.UNKNOWN,
+        ),
+    )
+    for name, source, assertions, errors, expected in cases:
+        suite = tmp_path / name
+        suite.mkdir()
+        _write(suite, "test_value.py", source)
+        events = suite / "events"
+        result = _run_pytest(suite, events, mutant=key)
+        assert result.returncode == 1, result.stdout + result.stderr
+        event = _read_event(events, mutant=key)
+        assert _map_outcome(result.returncode, event, "run-t", key) is expected, name
+        assert event["failed_assertions"] == assertions, name
+        assert event.get("call_errors", 0) == errors, name
+        assert event["setup_errors"] == 0, name
+
+
+def test_host_adapter_import_does_not_require_pytest():
+    result = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            "import sys; sys.modules['pytest'] = None; "
+            "from code_forge.mutation_engines.adapters.python_mutmut import MutmutAdapter",
+        ],
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
