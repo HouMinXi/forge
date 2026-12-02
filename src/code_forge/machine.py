@@ -4675,8 +4675,9 @@ class StateMachine:
             return
         # Bind from the verifier's structured result, never from the text.
         # A receipt counts only when exactly one pass is incomplete, that
-        # pass's status is a plain error, and this round captured that pass
-        # as no-JSON or a plain timeout. Mixed causes and anything else stay.
+        # pass's status matches an eligible capture this round. Mixed causes
+        # and independently rejected receipts keep their existing treatment.
+        from .host_attributed_view import captured_interrupt_matches
         from .state import _PASS_NAMES
 
         verification = getattr(error, "verification", None)
@@ -4696,16 +4697,6 @@ class StateMachine:
         ):
             cycle, number, status = unfinished[0]
             index = number - 1
-            # A no-JSON response reports status "error" with kind "no_json".
-            # A plain timeout reports status "timeout" with an empty kind.
-            # A connect timeout also reports "timeout" but carries a kind, so
-            # the two have to agree or the receipt stays.
-            if status == "error":
-                accepted = ("no_json",)
-            elif status == "timeout":
-                accepted = ("",)
-            else:
-                accepted = ()
             if (
                 cycle == self._state.round + 1
                 and number == incomplete[0]
@@ -4717,7 +4708,7 @@ class StateMachine:
                     for capture in captures
                     if type(capture) is dict
                     and capture.get("fingerprint") == wanted
-                    and capture.get("kind") in accepted
+                    and captured_interrupt_matches(capture, status)
                 ]
                 if len(named) == 1:
                     # Compare whole rows, the way _capacity_incomplete does.
