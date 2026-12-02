@@ -62,7 +62,26 @@ _BEHAVIOURAL_CLAIM_PATTERNS = (
     r"(?:[a-z][\w]*\.[\w.]+|[a-z][a-z0-9_]{2,})"
     r"\b[^.!?\n]{0,60}?"
     r"\b(?:registers|is registered|inherits from|implements|"
-    r"is a subclass|subclasses|coerces|promotes|deprecat\w+)\b",
+    r"is a subclass|subclasses|coerces|promotes|deprecates?|deprecating)\b",
+    # Unlike "deprecates", "deprecated" can qualify a noun anywhere in
+    # a sentence ("the deprecated label"). Require a predicate with an
+    # external-looking subject, not merely a nearby adjective.
+    # A balanced Markdown code span around the subject is only formatting.
+    # Rendering verbs are not bare package subjects in "renders deprecated labels".
+    r"(?<![\w.`])(?P<deprecated_ticks>`+)?(?!this\b|the\b|it\b|self\b|cls\b|_)"
+    r"(?!(?:(?:render|display|print)(?:s|ed|ing)?|show(?:s|ed|ing|n)?|"
+    r"emit(?:s|ted|ting)?|writ(?:e|es|ing|ten)|wrote)"
+    r"[ \t]+(?:[a-z]{2,}ly[ \t]+)?deprecated\b)"
+    r"(?:[a-z][\w]*\.[\w.]+|[a-z][a-z0-9_]{2,})"
+    # Documentation can spell a symbol as a call, within or after its
+    # code span. Keep this to one line of shallow call notation.
+    r"(?:[ \t]*\([^()\r\n`]{0,60}\))?"
+    r"(?(deprecated_ticks)(?P=deprecated_ticks)(?:[ \t]*\([^()\r\n`]{0,60}\))?)"
+    # Auxiliary chains matter: "will be deprecated" and "has been
+    # deprecated" assert library behavior just as "is deprecated" does.
+    r"[ \t]+(?:(?:will|would|can|could|may|might|must|should)[ \t]+)?"
+    r"(?:(?:has|have|had|is|are|was|were|be|been|being|not|yet|soon|[a-z]{2,}ly)[ \t]+){0,4}"
+    r"deprecated\b",
     # Behavioural verbs that are also common in ordinary logic claims.
     # A dotted subject is enough on its own -- "requests.Session returns
     # a new pool" is unambiguously about a library.
