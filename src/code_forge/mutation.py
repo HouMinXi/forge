@@ -34,6 +34,7 @@ import shutil
 import stat
 import subprocess
 import sys
+import tempfile
 from code_forge import host_idle
 from code_forge.baseline_guard import _run_baseline_guard, _strip_venv_from_env, env_retry_record
 from dataclasses import dataclass
@@ -1387,10 +1388,12 @@ def _native_binding_context(phase, interpreter_digest=None):
     }
 
 
-def _native_binding_roots():
+def _native_binding_roots(project=None, host_evidence=None):
     roots = {name: {"namespace": "host", "absolute_path": "/" + name, "custody_id": str(i) * 32}
              for i, name in enumerate(("project", "evidence", "outside"), start=1)}
-    roots["project"]["absolute_path"] = str(Path.cwd().resolve())
+    roots["project"]["absolute_path"] = str(project if project is not None else Path.cwd().resolve())
+    if host_evidence is not None:
+        roots["evidence"]["absolute_path"] = str(host_evidence)
     return roots
 
 
@@ -1400,18 +1403,6 @@ def _native_binding_limits():
     limits = dict(_LIMITS)
     limits["owner_limits_ref"] = {"name": "owner-limits.json", "bytes": 0, "sha256": digest}
     return limits
-
-
-def _baseline_slot():
-    return 0
-
-
-def _baseline_evidence():
-    return Path("evidence")
-
-
-def _native_evidence():
-    return Path("evidence")
 
 
 def _declared_interpreter_identity(command, *, cwd, env):
@@ -1450,12 +1441,20 @@ def _declared_interpreter_identity(command, *, cwd, env):
 
 
 def _declared_command(
-    command, declaration, phase, launcher, *, cwd=None, env=None, controlled=None, owner_budget=None,
+    command, declaration, phase, launcher, *, cwd=None, env=None, controlled=None,
+    owner_budget=None, evidence_dir=None, baseline_slot=0,
 ):
     """Keep the old command unless a validated declaration selects bootstrap."""
     if declaration is None:
         return command
-    import json
+    if cwd is None or evidence_dir is None:
+        raise ValueError("legacy native invocation requires a project and evidence directory")
+    project = Path(cwd).resolve()
+    evidence_dir = Path(evidence_dir)
+    relative_evidence = evidence_dir.relative_to(project)
+    child_evidence = (
+        str(Path("/workspace") / relative_evidence) if controlled is not None else str(evidence_dir)
+    )
     tool = "pytest" if phase == "baseline" else "mutmut"
     if tool not in command or command[0] == tool:
         raise ValueError("unsupported-command")
@@ -1466,7 +1465,7 @@ def _declared_command(
     entrypoint = command[0]
     if phase == "baseline":
         from code_forge._mutation_native_compat import issue_baseline
-        issued = issue_baseline(_baseline_evidence(), slot=_baseline_slot())["descriptor"]
+        issued = issue_baseline(evidence_dir, slot=baseline_slot, run_dir=child_evidence)["descriptor"]
     elif phase == "native":
         from code_forge._mutation_native_compat import (
             issue_native,
@@ -1482,17 +1481,16 @@ def _declared_command(
         measured = measure_native_installation(Path(entrypoint))
         if measured["interpreter_digest"] != interpreter_digest:
             raise ValueError("artifact-mismatch: legacy interpreter changed during measurement")
-        evidence_dir = _native_evidence()
-        issued = json.loads(issue_native(evidence_dir, launcher)["descriptor"])
+        issued = json.loads(issue_native(evidence_dir, launcher, run_dir=child_evidence)["descriptor"])
         limits = _native_binding_limits()
         owner_bytes = legacy_owner_limits(issued["run_id"], **owner_budget)
         limits["owner_limits_ref"] = publish_native_owner_limits(evidence_dir, owner_bytes)
-        roots = _native_binding_roots()
+        roots = _native_binding_roots(project, evidence_dir)
         if controlled is not None:
             roots["project"]["namespace"] = "sandbox"
             roots["project"]["absolute_path"] = "/workspace"
             roots["evidence"]["namespace"] = "sandbox"
-            roots["evidence"]["absolute_path"] = "/workspace/evidence"
+            roots["evidence"]["absolute_path"] = child_evidence
         binding_context = _native_binding_context(phase)
         binding_context.update(
             measured,
@@ -1505,16 +1503,15 @@ def _declared_command(
         )
         if controlled is not None:
             bound["controlled_input"] = controlled["binding"]
-            issued["run_dir"] = "/workspace/evidence"
         issued["binding"] = bound
         issued = json.dumps(issued, sort_keys=True)
         descriptor_bytes = json.dumps(bound["run_descriptor"], sort_keys=True).encode() + b"\n"
-        issue_native(_native_evidence(), launcher, descriptor_bytes=descriptor_bytes)
+        issue_native(evidence_dir, launcher, descriptor_bytes=descriptor_bytes)
     else:
         from code_forge._mutation_native_compat import prepare_native_binding
         bound = prepare_native_binding(
             raw=declaration, launcher=launcher, phase_kind=phase,
-            context=_native_binding_context(phase), roots=_native_binding_roots(),
+            context=_native_binding_context(phase), roots=_native_binding_roots(project, evidence_dir),
             limits=_native_binding_limits(),
         )
         issued = json.dumps(bound["run_descriptor"], sort_keys=True)
@@ -1760,18 +1757,22 @@ def _run_mutation(
         if os.path.isdir(project_bin):
             run_env["PATH"] = project_bin + os.pathsep + run_env.get("PATH", "")
 
+    evidence_dir = None
     controlled_baseline = None
     if _native_exec_declaration is not None:
         from code_forge._mutation_legacy_controlled import prepare_controlled_input
+        project = Path(repo_root).resolve()
+        # This run owns a fresh directory; retain its immutable receipts for audit.
+        evidence_dir = Path(tempfile.mkdtemp(prefix=".forge-native-evidence-", dir=project))
         controlled_baseline = prepare_controlled_input(
-            repo_root, run_env, _native_exec_declaration, "baseline"
+            repo_root, run_env, _native_exec_declaration, "baseline", evidence_dir=evidence_dir,
         )
 
     try:
         status, guard_findings, guard_infra = _run_baseline_guard(
             _declared_command(
                 baseline_cmd, _native_exec_declaration, "baseline", _native_exec_launcher,
-                controlled=controlled_baseline,
+                cwd=repo_root, evidence_dir=evidence_dir, controlled=controlled_baseline,
             ),
             run_env,
             repo_root,
@@ -1794,7 +1795,8 @@ def _run_mutation(
             status, guard_findings, guard_infra = _run_baseline_guard(
                 _declared_command(
                     baseline_cmd, _native_exec_declaration, "baseline", _native_exec_launcher,
-                    controlled=controlled_baseline,
+                    cwd=repo_root, evidence_dir=evidence_dir, controlled=controlled_baseline,
+                    baseline_slot=1,
                 ),
                 run_env,
                 repo_root,
@@ -1866,7 +1868,7 @@ def _run_mutation(
     if _native_exec_declaration is not None:
         from code_forge._mutation_legacy_controlled import prepare_controlled_input
         controlled_native = prepare_controlled_input(
-            repo_root, run_env, _native_exec_declaration, "native"
+            repo_root, run_env, _native_exec_declaration, "native", evidence_dir=evidence_dir,
         )
     cleanup_complete = True
     try:
@@ -1919,6 +1921,7 @@ def _run_mutation(
                     cwd=repo_root,
                     env=run_env,
                     controlled=controlled_native,
+                    evidence_dir=evidence_dir,
                     owner_budget={
                         "address_space_bytes": address_space,
                         "max_children": children,
@@ -1960,7 +1963,7 @@ def _run_mutation(
             native_root = None
             native_run = None
             if _native_exec_declaration is not None:
-                native_root = _native_evidence()
+                native_root = evidence_dir
                 descriptor_path = Path(native_root) / f"descriptor-native-{_native_exec_launcher}.json"
                 descriptor = json.loads(descriptor_path.read_bytes())
                 ref = descriptor.get("producer_registry_ref") if isinstance(descriptor, dict) else None

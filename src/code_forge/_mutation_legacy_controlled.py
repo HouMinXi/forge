@@ -30,7 +30,8 @@ def controlled_environment(run_env: dict) -> dict:
     return env
 
 
-def prepare_controlled_input(repo_root: str, run_env: dict, declaration: str, phase: str) -> dict:
+def prepare_controlled_input(repo_root: str, run_env: dict, declaration: str, phase: str, *, evidence_dir: Path
+) -> dict:
     """Freeze one declared test and an empty cache before the phase starts."""
     from code_forge._mutation_native_compat import declared_assertion_target
 
@@ -42,7 +43,7 @@ def prepare_controlled_input(repo_root: str, run_env: dict, declaration: str, ph
     data = _source_bytes(original)
     if hashlib.sha256(data).hexdigest() != target["test_sha256"]:
         raise ValueError("legacy-controlled-source-mismatch: declared test bytes differ")
-    host_root = Path(repo_root) / "evidence" / ("controlled-" + phase)
+    host_root = evidence_dir / ("controlled-" + phase)
     input_root = host_root / "input"
     cache = host_root / "cache"
     if host_root.exists():

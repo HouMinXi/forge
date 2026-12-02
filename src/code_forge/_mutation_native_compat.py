@@ -1687,7 +1687,7 @@ def _lease_bytes(run_id, *, role, slot, producer_id, owner_id, kinds, events, si
     return json.dumps(lease, sort_keys=True).encode() + b"\n"
 
 
-def issue_baseline(evidence, *, slot):
+def issue_baseline(evidence, *, slot, run_dir=None):
     """Reserve 66 leases once, then bind one baseline slot. Never overwrite."""
     if type(slot) is not int or not 0 <= slot <= 31:
         raise ValueError(compatibility_diagnostic("protocol-invalid", context={"detail": "slot"}))
@@ -1721,7 +1721,7 @@ def issue_baseline(evidence, *, slot):
     lease_bytes = (evidence / lease_name).read_bytes()
     descriptor = {
         "version": 1, "run_id": registry["run_id"], "launcher": "legacy-direct",
-        "phase_kind": "baseline", "run_dir": str(evidence),
+        "phase_kind": "baseline", "run_dir": run_dir if run_dir is not None else str(evidence),
         "producer_registry_ref": _file_ref(registry_name, registry_bytes),
         "baseline_pytest_producer_lease_ref": _file_ref(lease_name, lease_bytes),
         "attempt": slot,

@@ -143,7 +143,8 @@ class TestNativeExecCourse:
         assert missing_report["source_digests"] == report["source_digests"]
 
         def read_evidence(project, name):
-            return json.loads((project / "evidence" / name).read_bytes())
+            (record,) = project.glob(".forge-native-evidence-*/" + name)
+            return json.loads(record.read_bytes())
 
         missing_project = missing / "project"
         missing_stats = json.loads(
@@ -220,9 +221,8 @@ class TestNativeExecCourse:
                 == hashlib.sha256(raw).hexdigest()
             )
             project = root / "project"
-            descriptor = _read(
-                project / "evidence/descriptor-native-legacy-detached.json"
-            )
+            (descriptor_path,) = project.glob(".forge-native-evidence-*/descriptor-native-legacy-detached.json")
+            descriptor = _read(descriptor_path)
             assert descriptor["launcher"] == "legacy-detached"
             _assert_value_failure(
                 _read(project / "observations/scheduled-call-phase.json")

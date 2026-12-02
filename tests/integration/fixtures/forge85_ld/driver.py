@@ -108,7 +108,7 @@ def main():
     meta = project / "mutants/subject.py.meta"
     generated = project / "mutants/subject.py"
     generated_test = project / "mutants/tests/test_exec_child.py"
-    native_result = project / "evidence/native-result-child-000000.json"
+
     stop = threading.Event()
     watcher_record = {"status": "NOT_FINAL", "copies": [], "errors": []}
 
@@ -116,7 +116,8 @@ def main():
         try:
             while not stop.is_set():
                 try:
-                    if stats.is_file() and meta.is_file() and native_result.is_file():
+                    results = list(project.glob(".forge-native-evidence-*/native-result-child-000000.json"))
+                    if stats.is_file() and meta.is_file() and len(results) == 1:
                         metadata = json.loads(meta.read_text())
                         if any(value is not None for value in metadata.get("exit_code_by_key", {}).values()):
                             for source, name in (
@@ -171,9 +172,7 @@ def main():
     }
     previous_cwd = Path.cwd()
     try:
-        from code_forge.mutation import run_mutation
 
-        os.chdir(project)
         try:
             findings, infra = mutation_module.run_mutation(
                 ["subject.py"],

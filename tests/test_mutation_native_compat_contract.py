@@ -12,6 +12,7 @@ import importlib
 import json
 import math
 import os
+import sys
 import tomllib
 from collections.abc import Mapping
 from contextlib import contextmanager
@@ -3538,3 +3539,57 @@ class TestConfig:
         _assert_json_exact(args, before_args)
         assert native_configuration._config is cache
         assert Path.cwd() == cwd and _tree_state(root) == before_files
+
+
+def test_legacy_baseline_retry_owns_a_new_slot_and_separate_runs(tmp_path, monkeypatch, declaration):
+    from code_forge import mutation
+    from code_forge import _mutation_legacy_controlled as controlled
+
+    project = tmp_path / "project"
+    outside = tmp_path / "outside"
+    (project / "tests").mkdir(parents=True)
+    outside.mkdir()
+    (project / "subject.py").write_text("def canonical():\n    return 7\n")
+    test_source = b"def test_ok():\n    assert True\n"
+    (project / "tests/test_subject.py").write_bytes(test_source)
+    declaration["tests"] = [declaration["tests"][0]]
+    declaration["tests"][0]["test_sha256"] = hashlib.sha256(test_source).hexdigest()
+    monkeypatch.chdir(outside)
+    monkeypatch.setattr(controlled, "controlled_argv", lambda argv, *_: argv)
+
+    attempts = []
+
+    def guard(argv, env, cwd, *, allow_strip_retry, retry_cause=None, **kwargs):
+        assert Path(cwd) == project
+        descriptor = json.loads(argv[argv.index("--descriptor") + 1])
+        path = Path(descriptor["run_dir"])
+        assert path.parent == Path("/workspace")
+        evidence = project / path.name
+        assert evidence.is_dir()
+        snapshot = (evidence / "registry.json").read_bytes()
+        attempts.append((evidence, descriptor, snapshot))
+        if allow_strip_retry:
+            retry_cause.append("simulated missing baseline module")
+            return "needs_strip_retry", [], []
+        return "skip", [], []
+
+    monkeypatch.setattr(mutation, "_run_baseline_guard", guard)
+    for _ in range(2):
+        assert mutation.run_mutation(
+            ["subject.py"], [sys.executable, "-m", "pytest"], cwd=project,
+            _native_exec_declaration=_raw(declaration),
+        ) == ([], [])
+
+    assert [row[1]["attempt"] for row in attempts] == [0, 1, 0, 1]
+    assert len({row[0] for row in attempts}) == 2
+    for first, retry in (attempts[:2], attempts[2:]):
+        path, admission, registry = first
+        assert path == retry[0] and registry == retry[2]
+        assert admission["run_id"] == retry[1]["run_id"]
+        assert admission["baseline_pytest_producer_lease_ref"] != retry[1][
+            "baseline_pytest_producer_lease_ref"
+        ]
+        assert (path / "issued-pytest-00-child-000000.json").is_file()
+        assert (path / "issued-pytest-01-child-000000.json").is_file()
+    assert attempts[0][1]["run_id"] != attempts[2][1]["run_id"]
+    assert not list(outside.iterdir())

@@ -125,7 +125,6 @@ def main():
         os.environ[name] = raw
     os.environ["FORGE_OBSERVATION_DIR"] = "/workspace/observations"
     os.environ["FORGE_ASSERTION_LOG"] = "/workspace/observations/scheduled-call-phase.json"
-    os.chdir(project)
     original = subprocess.Popen
     seen = []
     def intercept(argv, *args, **kw):
@@ -195,7 +194,8 @@ def main():
         "identity_remaining":residual is not None and residual[0]==pid_id[1],"final_process_state":residual,
     },indent=2)+"\n")
     if args.arm=="declared":
-        descriptor=json.loads((project/"evidence/descriptor-native-legacy-detached.json").read_bytes())
+        (descriptor_path,) = project.glob(".forge-native-evidence-*/descriptor-native-legacy-detached.json")
+        descriptor=json.loads(descriptor_path.read_bytes())
         assert descriptor["launcher"]=="legacy-detached"
         call=json.loads((observations/"scheduled-call-phase.json").read_bytes())
         assert call["longrepr"]=="assert 8 == 7"

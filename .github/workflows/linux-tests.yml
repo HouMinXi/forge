@@ -231,7 +231,7 @@ jobs:
         if [[ -x "$RUNNER_TEMP/forge-pytest-9.1.1/bin/python" ]]; then
           export FORGE_QUALIFICATION_PYTHON="$RUNNER_TEMP/forge-pytest-9.1.1/bin/python"
         fi
-        python -m pip install -e '.[dev,mcp,semgrep,vertex]' 'pytest==9.2.0' \
+        python -m pip install -e '.[dev,mcp,semgrep,vertex]' 'pytest==9.2.0' -c scripts/ci-linux-constraints.txt \
           2>&1 | (umask 077; exec tee "$EVIDENCE/install.log")
         # Some FIXVAL fixtures use /usr/bin/python3 and reset PYTHONPATH.
         # Its normal user site works without modifying the system interpreter.
@@ -606,7 +606,7 @@ jobs:
         if [[ -x "$RUNNER_TEMP/forge-pytest-9.1.1/bin/python" ]]; then
           export FORGE_QUALIFICATION_PYTHON="$RUNNER_TEMP/forge-pytest-9.1.1/bin/python"
         fi
-        python -m pip install -e '.[dev,mcp,semgrep,vertex]' 'pytest==9.2.0' \
+        python -m pip install -e '.[dev,mcp,semgrep,vertex]' 'pytest==9.2.0' -c scripts/ci-linux-constraints.txt \
           2>&1 | (umask 077; exec tee "$EVIDENCE/install.log")
         # Some FIXVAL fixtures use /usr/bin/python3 and reset PYTHONPATH.
         # Its normal user site works without modifying the system interpreter.
@@ -1090,7 +1090,7 @@ jobs:
         if [[ -x "$RUNNER_TEMP/forge-pytest-9.1.1/bin/python" ]]; then
           export FORGE_QUALIFICATION_PYTHON="$RUNNER_TEMP/forge-pytest-9.1.1/bin/python"
         fi
-        python -m pip install -e '.[dev,mcp,semgrep,vertex]' 'pytest==9.2.0' \
+        python -m pip install -e '.[dev,mcp,semgrep,vertex]' 'pytest==9.2.0' -c scripts/ci-linux-constraints.txt \
           2>&1 | (umask 077; exec tee "$EVIDENCE/install.log")
         # Some FIXVAL fixtures use /usr/bin/python3 and reset PYTHONPATH.
         # Its normal user site works without modifying the system interpreter.
