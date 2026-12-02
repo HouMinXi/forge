@@ -269,8 +269,16 @@ class TestFalsifierIntegration:
                 assert self._run(response, description) is Disposition.UNCERTAIN, description
 
     def test_external_passive_deprecation_still_needs_host_evidence(self):
-        for subject in ("pandas.DataFrame.append", "`pandas.DataFrame.append`"):
+        for subject in (
+            "pandas.DataFrame.append",
+            "`pandas.DataFrame.append`",
+            "pandas.DataFrame.append()",
+            "`pandas.DataFrame.append()`",
+            "`pandas.DataFrame.append`()",
+            "``pandas.DataFrame.append(other)``",
+        ):
             for predicate in (
+                "is deprecated",
                 "will be deprecated",
                 "has been deprecated",
                 "will have been deprecated",

@@ -73,7 +73,10 @@ _BEHAVIOURAL_CLAIM_PATTERNS = (
     r"emit(?:s|ted|ting)?|writ(?:e|es|ing|ten)|wrote)"
     r"[ \t]+(?:[a-z]{2,}ly[ \t]+)?deprecated\b)"
     r"(?:[a-z][\w]*\.[\w.]+|[a-z][a-z0-9_]{2,})"
-    r"(?(deprecated_ticks)(?P=deprecated_ticks))"
+    # Documentation can spell a symbol as a call, within or after its
+    # code span. Keep this to one line of shallow call notation.
+    r"(?:[ \t]*\([^()\r\n`]{0,60}\))?"
+    r"(?(deprecated_ticks)(?P=deprecated_ticks)(?:[ \t]*\([^()\r\n`]{0,60}\))?)"
     # Auxiliary chains matter: "will be deprecated" and "has been
     # deprecated" assert library behavior just as "is deprecated" does.
     r"[ \t]+(?:(?:will|would|can|could|may|might|must|should)[ \t]+)?"
