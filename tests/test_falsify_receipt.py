@@ -241,6 +241,8 @@ class TestFalsifierIntegration:
             "The view renders deprecated labels with a leading space",
             "The new branch displays deprecated labels without extra indentation",
             "The formatter emits deprecated labels unchanged",
+            "The command prints deprecated labels",
+            "The reporter writes deprecated labels",
         ):
             for verdict in ("CONFIRMED", "DISMISSED"):
                 response = {"verdict": verdict, "reasoning": "The diff shows the label formatting."}
@@ -265,6 +267,19 @@ class TestFalsifierIntegration:
                     "receipt": {"command": "not executed", "output": "model only"},
                 }
                 assert self._run(response, description) is Disposition.UNCERTAIN, description
+
+    def test_external_passive_deprecation_still_needs_host_evidence(self):
+        for subject in ("pandas.DataFrame.append", "`pandas.DataFrame.append`"):
+            for predicate in (
+                "will be deprecated",
+                "has been deprecated",
+                "will have been deprecated",
+                "may soon be deprecated",
+            ):
+                description = f"{subject} {predicate}"
+                for verdict in ("CONFIRMED", "DISMISSED"):
+                    response = {"verdict": verdict, "reasoning": "reviewed source"}
+                    assert self._run(response, description) is Disposition.UNCERTAIN, description
 
     def test_ordinary_findings_are_untouched(self):
         got = self._run({"verdict": "CONFIRMED", "reasoning": "real"}, DIFF_CLAIM)

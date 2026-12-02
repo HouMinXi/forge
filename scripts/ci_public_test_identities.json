@@ -10087,6 +10087,7 @@
     "tests/test_falsify_receipt.py::TestDowngrade::test_library_claim_without_receipt_downgrades",
     "tests/test_falsify_receipt.py::TestFalsifierIntegration::test_click_label_dismissal_does_not_need_a_library_receipt",
     "tests/test_falsify_receipt.py::TestFalsifierIntegration::test_external_deprecation_claim_still_needs_host_evidence",
+    "tests/test_falsify_receipt.py::TestFalsifierIntegration::test_external_passive_deprecation_still_needs_host_evidence",
     "tests/test_falsify_receipt.py::TestFalsifierIntegration::test_label_rendering_prose_does_not_need_a_library_receipt",
     "tests/test_falsify_receipt.py::TestFalsifierIntegration::test_ordinary_findings_are_untouched",
     "tests/test_falsify_receipt.py::TestFalsifierIntegration::test_the_r21_case_no_longer_reaches_confirmed",

@@ -69,12 +69,16 @@ _BEHAVIOURAL_CLAIM_PATTERNS = (
     # A balanced Markdown code span around the subject is only formatting.
     # Rendering verbs are not bare package subjects in "renders deprecated labels".
     r"(?<![\w.`])(?P<deprecated_ticks>`+)?(?!this\b|the\b|it\b|self\b|cls\b|_)"
-    r"(?!(?:(?:render|display)(?:s|ed|ing)?|show(?:s|ed|ing|n)?|emit(?:s|ted|ting)?)"
+    r"(?!(?:(?:render|display|print)(?:s|ed|ing)?|show(?:s|ed|ing|n)?|"
+    r"emit(?:s|ted|ting)?|writ(?:e|es|ing|ten)|wrote)"
     r"[ \t]+(?:[a-z]{2,}ly[ \t]+)?deprecated\b)"
     r"(?:[a-z][\w]*\.[\w.]+|[a-z][a-z0-9_]{2,})"
     r"(?(deprecated_ticks)(?P=deprecated_ticks))"
-    r"[ \t]+(?:(?:has|have|had|is|are|was|were|will)[ \t]+)?"
-    r"(?:[a-z]{2,}ly[ \t]+)?deprecated\b",
+    # Auxiliary chains matter: "will be deprecated" and "has been
+    # deprecated" assert library behavior just as "is deprecated" does.
+    r"[ \t]+(?:(?:will|would|can|could|may|might|must|should)[ \t]+)?"
+    r"(?:(?:has|have|had|is|are|was|were|be|been|being|not|yet|soon|[a-z]{2,}ly)[ \t]+){0,4}"
+    r"deprecated\b",
     # Behavioural verbs that are also common in ordinary logic claims.
     # A dotted subject is enough on its own -- "requests.Session returns
     # a new pool" is unambiguously about a library.
