@@ -136,18 +136,34 @@ and replaces the watchdog with that deadline. It controls the total CLI run,
 not an individual LLM invocation. It also cannot extend the MCP client's own
 request timeout, which is configured by the client.
 
-## CI review interruption counts
+## Review report records and interruption counts
 
-A terminal v1 MCP review result may include `host_attribution` in its structured
-result, both inline and when polled with `forge_job_status`. It carries
-`version: 1` and the SARIF counts `remainingProductPathCount`,
-`attributedInterruptCount`, and `attributedReceiptBlockCount`. Only the
-interruption types the CLI attributes to its current run are counted here.
+When available, MCP `findings_count` counts SARIF result records, not unique
+code defects. For example, several review passes can report the same defect,
+and a v1 report can also include interruption and receipt-block records.
+MCP counts the entries in SARIF `results`. The CI v1 CLI's `confirmed` is a
+legacy summary count and can include infrastructure records not in
+`results`. For example, a mutation infrastructure diagnostic can produce
+`findings=0 confirmed=1` in the CLI and `findings_count=0` in MCP.
 
-A missing field means attribution is unavailable, not zero. The legacy
-`findings_count` and `findings` keep their existing meaning and may include
-attributed rows. Do not add the two views together or use these counts to
-infer a passing review: verdict, exit code, and receipt requirements are unchanged.
+If MCP cannot report a count, `findings_count` is null, not zero. Check
+`findings_count_status` for the reason, even if the response includes a list
+of records.
+
+A terminal v1 MCP review result may also include `host_attribution`, both
+inline and when polled with `forge_job_status`. It carries `version: 1` and
+three counts:
+
+- `attributedInterruptCount`: records attributed to a host interruption in this run.
+- `attributedReceiptBlockCount`: receipt-block records attributed to that interruption.
+- `remainingProductPathCount`: legacy result records left after subtracting
+  those attributed records. It is not a deduplicated or verified defect count.
+
+An absent `host_attribution` means attribution is unavailable, not zero. The
+legacy result list still contains attributed records, so do not add the two
+views together. A background job marked `completed` can still have a failing
+review result. Use the review verdict and exit code for automation; the receipt
+requirements are unchanged.
 
 ## Troubleshooting
 

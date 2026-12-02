@@ -1581,7 +1581,8 @@ def _make_inprocess_result(
         "(the default) to review the working tree. An empty string means "
         "'not supplied', so it cannot be used to request an empty range. "
         "Long-running: returns inline if <20s, otherwise returns job_id for "
-        "polling via forge_job_status."
+        "polling via forge_job_status. When available, findings_count counts SARIF report records, "
+        "not unique code defects. Use the verdict and exit code, not the count, for gating."
     ),
     annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=False),
 )
@@ -1799,7 +1800,9 @@ async def forge_resolve_outlet(project_dir: str = "", ctx: Context = None) -> Ca
 @mcp.tool(
     name="forge_job_status",
     description=(
-        "Poll a long-running forge review job. Returns current status and result when complete."
+        "Poll a long-running forge review job. Returns current status and result when complete. "
+        "The job status is not the review verdict. When available, result.findings_count counts "
+        "SARIF report records, not unique code defects. Use the result verdict and exit code for gating."
     ),
     annotations=ToolAnnotations(readOnlyHint=True, idempotentHint=True),
 )

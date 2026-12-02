@@ -83,6 +83,9 @@ def test_tool_list_contains_seven_tools():
         "forge_diagnostic_history",
         "forge_scope_history",
     }
+    for name in ("forge_review", "forge_job_status"):
+        assert "SARIF report records, not unique code defects" in tools[name].description
+    assert "job status is not the review verdict" in tools["forge_job_status"].description
 
 
 def test_tool_annotations_resolve_outlet_readonly():
