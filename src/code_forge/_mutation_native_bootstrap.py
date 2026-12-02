@@ -3,6 +3,7 @@
 The preimport check runs before exec. Native and baseline are separate entries
 and neither is routed through the child command.
 """
+
 import hashlib
 import json
 import os
@@ -78,10 +79,20 @@ def _child_request_admitted(descriptor, request_id, tail):
     except (OSError, ValueError, TypeError):
         return None
     expected = {
-        "version", "phase_kind", "run_id", "nodeid", "request_id", "invocation_slot",
-        "expected_parent_producer_id", "child_producer_id", "producer_registry_ref",
-        "pytest_producer_lease_ref", "child_producer_lease_ref", "run_dir",
-        "effective_ref", "child_argv",
+        "version",
+        "phase_kind",
+        "run_id",
+        "nodeid",
+        "request_id",
+        "invocation_slot",
+        "expected_parent_producer_id",
+        "child_producer_id",
+        "producer_registry_ref",
+        "pytest_producer_lease_ref",
+        "child_producer_lease_ref",
+        "run_dir",
+        "effective_ref",
+        "child_argv",
     }
     if set(parsed) != expected or parsed.get("version") != 1 or parsed.get("phase_kind") != "child":
         return None
@@ -105,12 +116,19 @@ def _child_request_admitted(descriptor, request_id, tail):
     registry = _published(parsed.get("producer_registry_ref"), root)
     pytest_lease = _published(parsed.get("pytest_producer_lease_ref"), root)
     child_lease = _published(parsed.get("child_producer_lease_ref"), root)
-    if not isinstance(registry, dict) or not isinstance(pytest_lease, dict) or not isinstance(child_lease, dict):
+    if (
+        not isinstance(registry, dict)
+        or not isinstance(pytest_lease, dict)
+        or not isinstance(child_lease, dict)
+    ):
         return None
     if registry.get("run_id") != parsed["run_id"]:
         return None
     listed = registry.get("leases", [])
-    if parsed["pytest_producer_lease_ref"] not in listed or parsed["child_producer_lease_ref"] not in listed:
+    if (
+        parsed["pytest_producer_lease_ref"] not in listed
+        or parsed["child_producer_lease_ref"] not in listed
+    ):
         return None
     if (
         pytest_lease.get("run_id") != parsed["run_id"]
@@ -151,7 +169,7 @@ def _run_child_command(*, descriptor, request_id, tail, effective_ref):
     sys.argv = ["-c", *args]
     sys.path[0] = ""
     try:
-        exec(compile(code, "<child>", "exec"), namespace)
+        exec(compile(code, "<child>", "exec"), namespace)  # noqa: S102 - run the admitted child command
     except SystemExit as exc:
         return int(exc.code) if isinstance(exc.code, int) else 1
     finally:
@@ -194,9 +212,11 @@ def _run_native(*, descriptor, tail, publish=None):
     import json
     from pathlib import Path
     from code_forge._mutation_native_compat import (
-        apply_requested_native_config, select_requested_native_config,
+        apply_requested_native_config,
+        select_requested_native_config,
         verify_native_launch_artifacts,
     )
+
     parsed = json.loads(descriptor)
     binding = parsed["binding"]
     config_binding = {key: binding[key] for key in ("native_exec_raw", "run_descriptor")}
@@ -207,23 +227,31 @@ def _run_native(*, descriptor, tail, publish=None):
         print(f"native artifact admission refused: {exc}", file=sys.stderr)
         return 3
     root = Path(run_descriptor["roots"]["project"]["absolute_path"])
-    selected, _snapshot, _candidates = select_requested_native_config(project_root=root, binding=config_binding)
+    selected, _snapshot, _candidates = select_requested_native_config(
+        project_root=root, binding=config_binding
+    )
     if binding["run_descriptor"]["launcher"] == "registered":
         declared = binding["run_descriptor"]["declaration"]["tests"]
         target = next(entry for entry in declared if entry["role"] == "target")
         selected_nodes = ["/input/" + entry["nodeid"] for entry in declared]
         if selected.source_paths != [Path(target["target_source"])]:
-            print("config-mismatch: selected registered source differs from declaration", file=sys.stderr)
+            print(
+                "config-mismatch: selected registered source differs from declaration", file=sys.stderr
+            )
             return 3
         if selected.pytest_add_cli_args_test_selection != selected_nodes:
             print("config-mismatch: selected registered tests differ from declaration", file=sys.stderr)
             return 3
-    effective = apply_requested_native_config(selected, requested_settings=binding["run_descriptor"]["requested_settings"])
+    effective = apply_requested_native_config(
+        selected, requested_settings=binding["run_descriptor"]["requested_settings"]
+    )
     import mutmut.configuration as vendor
+
     if vendor.config() is not effective or vendor.config().mutate_only_covered_lines:
         return 3
     import hashlib
     from code_forge._mutation_native_compat import _publish_record
+
     evidence = Path(parsed["run_dir"])
     launcher = parsed["launcher"]
     descriptor_path = evidence / f"descriptor-native-{launcher}.json"
@@ -231,19 +259,25 @@ def _run_native(*, descriptor, tail, publish=None):
     descriptor_digest = hashlib.sha256(descriptor_bytes).hexdigest()
     receipt = json.dumps({"descriptor_sha256": descriptor_digest}, sort_keys=True).encode() + b"\n"
     _publish_record(evidence, receipt, {"owner_id": f"receipt-native-{launcher}", "sequence": 0})
-    (evidence / f"receipt-native-{launcher}-child-000000.json").rename(evidence / f"receipt-native-{launcher}.json")
+    (evidence / f"receipt-native-{launcher}-child-000000.json").rename(
+        evidence / f"receipt-native-{launcher}.json"
+    )
     import mutmut.workers.isolation as isolation
     import mutmut.__main__ as mutmut_main
     from code_forge._mutation_native_compat import observe_native_runner
+
     original = isolation.get_mutant_runner
     saved = getattr(mutmut_main, "get_mutant_runner", None)
+
     def wrapped(*args, **kwargs):
         evidence = parsed["run_dir"] if publish is not None else None
         return observe_native_runner(original(*args, **kwargs), binding=binding, evidence=evidence)
+
     isolation.get_mutant_runner = wrapped
     mutmut_main.get_mutant_runner = wrapped
     try:
         from mutmut.__main__ import cli
+
         return cli.main(args=list(tail), prog_name="mutmut", standalone_mode=True) or 0
     finally:
         isolation.get_mutant_runner = original
@@ -256,13 +290,14 @@ def _run_native(*, descriptor, tail, publish=None):
 def _run_baseline(*, descriptor, tail):
     """Delegate the unmutated tests to the installed pytest CLI."""
     import pytest
-    return int(pytest.main(list(tail)))
 
+    return int(pytest.main(list(tail)))
 
 
 def _published(ref, root):
     """Read one relative artifact and check its published length and digest."""
     import hashlib
+
     name = ref.get("name") if isinstance(ref, dict) else None
     if not isinstance(name, str) or name.startswith("/") or ".." in PurePosixPath(name).parts:
         return None
@@ -278,6 +313,7 @@ def _published(ref, root):
 def _descriptor_admitted(descriptor, phase):
     """Refuse a lease that was not reserved in this run's one registry."""
     import json
+
     try:
         parsed = json.loads(descriptor) if isinstance(descriptor, str) else None
     except ValueError:
@@ -288,7 +324,9 @@ def _descriptor_admitted(descriptor, phase):
     if root is None:
         return False
     registry = _published(parsed.get("producer_registry_ref"), root)
-    ref_key = "baseline_pytest_producer_lease_ref" if phase == "baseline" else "native_producer_lease_ref"
+    ref_key = (
+        "baseline_pytest_producer_lease_ref" if phase == "baseline" else "native_producer_lease_ref"
+    )
     lease = _published(parsed.get(ref_key), root)
     lease_name = parsed.get(ref_key, {}).get("name")
     if registry is None or lease is None:
@@ -303,22 +341,41 @@ def _descriptor_admitted(descriptor, phase):
     else:
         issued_path = root / f"issued-pytest-{parsed.get('attempt'):02d}-child-000000.json"
         pin = root / f"issued-pytest-{parsed.get('attempt'):02d}-digest-child-000000.json"
-        data = issued_path.read_bytes() if issued_path.is_file() and not issued_path.is_symlink() else b""
+        data = (
+            issued_path.read_bytes() if issued_path.is_file() and not issued_path.is_symlink() else b""
+        )
         pinned = pin.read_text().strip() if pin.is_file() and not pin.is_symlink() else ""
         issued = json.loads(data) if data and hashlib.sha256(data).hexdigest() == pinned else None
     if issued is None:
         return False
     listed = parsed[ref_key] in registry.get("leases", [])
-    same = issued.get("lease") == lease_name and issued.get("launcher") == parsed.get("launcher") if phase == "native" else issued.get("slot") == lease.get("slot")
+    same = (
+        issued.get("lease") == lease_name and issued.get("launcher") == parsed.get("launcher")
+        if phase == "native"
+        else issued.get("slot") == lease.get("slot")
+    )
     if phase == "native":
-        frozen = parsed.get("binding", {}).get("run_descriptor") if isinstance(parsed.get("binding"), dict) else None
+        frozen = (
+            parsed.get("binding", {}).get("run_descriptor")
+            if isinstance(parsed.get("binding"), dict)
+            else None
+        )
         if isinstance(frozen, dict):
             expected = json.dumps(frozen, sort_keys=True).encode() + b"\n"
             projected = root / f"descriptor-native-{parsed.get('launcher')}.json"
-            actual = projected.read_bytes() if projected.is_file() and not projected.is_symlink() else b""
+            actual = (
+                projected.read_bytes() if projected.is_file() and not projected.is_symlink() else b""
+            )
             if actual != expected:
                 return False
-    return bool(issued) and (same if phase == "native" else listed and issued.get("run_id") == registry.get("run_id") and issued.get("phase_kind") == phase and same)
+    return bool(issued) and (
+        same
+        if phase == "native"
+        else listed
+        and issued.get("run_id") == registry.get("run_id")
+        and issued.get("phase_kind") == phase
+        and same
+    )
 
 
 def _expected_descriptor(phase):
@@ -326,6 +383,7 @@ def _expected_descriptor(phase):
     if "--issued" not in sys.argv:
         return {}
     import json
+
     return json.loads(sys.argv[sys.argv.index("--issued") + 1])
 
 
@@ -335,18 +393,23 @@ def main(argv=None, *, effective_ref=None):
     if len(argv) > 1 and argv[1] in ("baseline", "native"):
         if "--" not in argv:
             return 2
-        tail = argv[argv.index("--") + 1:]
+        tail = argv[argv.index("--") + 1 :]
         descriptor = argv[3] if len(argv) > 3 and argv[2] == "--descriptor" else None
         if not _descriptor_admitted(descriptor, argv[1]):
             return 2
         if argv[1] == "baseline":
             return _run_baseline(descriptor=descriptor, tail=tail)
         import json as _json
+
         admitted = _json.loads(descriptor)
         binding = admitted.get("binding", {})
         controlled = binding.get("controlled_input", {}) if isinstance(binding, dict) else {}
         legacy_controlled = controlled.get("proof_class") == "legacy-controlled-1.0"
-        publish = admitted.get("run_dir") if admitted.get("launcher") == "registered" or legacy_controlled else None
+        publish = (
+            admitted.get("run_dir")
+            if admitted.get("launcher") == "registered" or legacy_controlled
+            else None
+        )
         return _run_native(descriptor=descriptor, tail=tail, publish=publish)
     if len(argv) < 2 or argv[1] != "child":
         return 2
@@ -356,8 +419,10 @@ def main(argv=None, *, effective_ref=None):
         return 2
     terminator = argv.index("--")
     return _run_child_command(
-        descriptor=argv[3], request_id=argv[5],
-        tail=argv[terminator + 1:], effective_ref=effective_ref,
+        descriptor=argv[3],
+        request_id=argv[5],
+        tail=argv[terminator + 1 :],
+        effective_ref=effective_ref,
     )
 
 

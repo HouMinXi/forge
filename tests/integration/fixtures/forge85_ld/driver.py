@@ -8,7 +8,6 @@ from pathlib import Path
 import shutil
 import sys
 import threading
-import time
 import traceback
 
 
@@ -73,18 +72,20 @@ def main():
             "mutate_only_covered_lines": False,
             "process_isolation": "fork",
         },
-        "tests": [{
-            "nodeid": "tests/test_exec_child.py::test_exec_child",
-            "role": "target",
-            "test_source": "tests/test_exec_child.py",
-            "test_sha256": sha(test_path),
-            "request_id": "request-legacy-direct",
-            "target_source": "subject.py",
-            "target_sha256": sha(subject_path),
-            "import_alias": "skill_evolution_mutants",
-            "value_oracle_line": line_number(test_text, '        assert completion["value"] == 7'),
-            "expected_fail_line": line_number(test_text, "        assert value == 7"),
-        }],
+        "tests": [
+            {
+                "nodeid": "tests/test_exec_child.py::test_exec_child",
+                "role": "target",
+                "test_source": "tests/test_exec_child.py",
+                "test_sha256": sha(test_path),
+                "request_id": "request-legacy-direct",
+                "target_source": "subject.py",
+                "target_sha256": sha(subject_path),
+                "import_alias": "skill_evolution_mutants",
+                "value_oracle_line": line_number(test_text, '        assert completion["value"] == 7'),
+                "expected_fail_line": line_number(test_text, "        assert value == 7"),
+            }
+        ],
     }
     raw = json.dumps(declaration, sort_keys=True)
     (run_root / "declaration.json").write_text(raw + "\n")
@@ -116,10 +117,14 @@ def main():
         try:
             while not stop.is_set():
                 try:
-                    results = list(project.glob(".forge-native-evidence-*/native-result-child-000000.json"))
+                    results = list(
+                        project.glob(".forge-native-evidence-*/native-result-child-000000.json")
+                    )
                     if stats.is_file() and meta.is_file() and len(results) == 1:
                         metadata = json.loads(meta.read_text())
-                        if any(value is not None for value in metadata.get("exit_code_by_key", {}).values()):
+                        if any(
+                            value is not None for value in metadata.get("exit_code_by_key", {}).values()
+                        ):
                             for source, name in (
                                 (stats, "mutmut-stats.json"),
                                 (meta, "subject.py.meta"),
@@ -130,12 +135,14 @@ def main():
                                 data = source.read_bytes()
                                 destination = preserved / name
                                 destination.write_bytes(data)
-                                watcher_record["copies"].append({
-                                    "source": str(source),
-                                    "destination": str(destination),
-                                    "bytes": len(data),
-                                    "sha256": hashlib.sha256(data).hexdigest(),
-                                })
+                                watcher_record["copies"].append(
+                                    {
+                                        "source": str(source),
+                                        "destination": str(destination),
+                                        "bytes": len(data),
+                                        "sha256": hashlib.sha256(data).hexdigest(),
+                                    }
+                                )
                             watcher_record["status"] = "PRESERVED_FINAL"
                             return
                 except (OSError, ValueError) as exc:
@@ -146,9 +153,14 @@ def main():
 
     thread = threading.Thread(target=watcher, name="preserve-native-artifacts", daemon=True)
     thread.start()
-    saved = {name: os.environ.get(name) for name in (
-        "FORGE_MUTMUT_NATIVE_EXEC", "FORGE_OBSERVATION_DIR", "FORGE_ASSERTION_LOG",
-    )}
+    saved = {
+        name: os.environ.get(name)
+        for name in (
+            "FORGE_MUTMUT_NATIVE_EXEC",
+            "FORGE_OBSERVATION_DIR",
+            "FORGE_ASSERTION_LOG",
+        )
+    }
     os.environ["FORGE_MUTMUT_NATIVE_EXEC"] = raw
     os.environ["FORGE_OBSERVATION_DIR"] = "/workspace/observations"
     os.environ["FORGE_ASSERTION_LOG"] = "/workspace/observations/scheduled-call-phase.json"
@@ -172,7 +184,6 @@ def main():
     }
     previous_cwd = Path.cwd()
     try:
-
         try:
             findings, infra = mutation_module.run_mutation(
                 ["subject.py"],
@@ -184,21 +195,25 @@ def main():
                 cwd=project,
                 _evidence=evidence,
             )
-            result.update({
-                "status": "RETURNED",
-                "findings": jsonable(findings),
-                "infra_errors": infra,
-                "evidence": jsonable(evidence),
-            })
+            result.update(
+                {
+                    "status": "RETURNED",
+                    "findings": jsonable(findings),
+                    "infra_errors": infra,
+                    "evidence": jsonable(evidence),
+                }
+            )
         finally:
             os.chdir(previous_cwd)
     except Exception as exc:  # noqa: BLE001 - return the first production failure verbatim
-        result.update({
-            "status": "ERROR",
-            "error": type(exc).__name__,
-            "message": str(exc),
-            "traceback": traceback.format_exc(),
-        })
+        result.update(
+            {
+                "status": "ERROR",
+                "error": type(exc).__name__,
+                "message": str(exc),
+                "traceback": traceback.format_exc(),
+            }
+        )
     finally:
         os.chdir(previous_cwd)
         for name, value in saved.items():
@@ -209,7 +224,9 @@ def main():
         stop.set()
         thread.join(timeout=3)
         watcher_record["thread_alive_after_join"] = thread.is_alive()
-        (observations / "watcher.json").write_text(json.dumps(watcher_record, indent=2, sort_keys=True) + "\n")
+        (observations / "watcher.json").write_text(
+            json.dumps(watcher_record, indent=2, sort_keys=True) + "\n"
+        )
         result["watcher"] = watcher_record
         result_path.write_text(json.dumps(result, indent=2, sort_keys=True) + "\n")
     print(json.dumps(result, indent=2, sort_keys=True))

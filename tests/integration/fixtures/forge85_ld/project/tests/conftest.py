@@ -13,10 +13,17 @@ def pytest_exception_interact(node, call, report):
         or not destination
     ):
         return
-    Path(destination).write_text(json.dumps({
-        "nodeid": node.nodeid,
-        "when": call.when,
-        "selector": selector,
-        "exception_type": call.excinfo.type.__name__,
-        "longrepr": str(report.longrepr),
-    }, indent=2, sort_keys=True) + "\n")
+    Path(destination).write_text(
+        json.dumps(
+            {
+                "nodeid": node.nodeid,
+                "when": call.when,
+                "selector": selector,
+                "exception_type": call.excinfo.type.__name__,
+                "longrepr": str(report.longrepr),
+            },
+            indent=2,
+            sort_keys=True,
+        )
+        + "\n"
+    )

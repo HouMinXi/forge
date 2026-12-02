@@ -3,6 +3,7 @@
 The recorder itself stays untouched. This module only decides whether a
 child hit reaches it, and it checks the frozen snapshot first.
 """
+
 from mutmut.stats import record_trampoline_hit
 
 from code_forge._mutation_native_bootstrap import _check_preimport

@@ -1,15 +1,12 @@
 import argparse
 import dataclasses
 import hashlib
-import importlib.metadata
 import json
 import os
 from pathlib import Path
 import shutil
 import sys
-import threading
 import time
-import traceback
 
 
 def sha(path):
@@ -64,12 +61,13 @@ def main():
     test_path = project / "tests/test_exec_child.py"
     if args.arm == "absent":
         (project / "tests/conftest.py").unlink()
-        test_path.write_text("from subject import canonical\n\n"
-                             "def test_exec_child():\n    assert canonical() == 7\n")
+        test_path.write_text(
+            "from subject import canonical\n\ndef test_exec_child():\n    assert canonical() == 7\n"
+        )
     subject_path = project / "subject.py"
     test_text = test_path.read_text()
     raw = None
-    if args.arm == 'declared':
+    if args.arm == "declared":
         declaration = {
             "schema_version": 1,
             "mode": "cooperative-prefix",
@@ -80,18 +78,22 @@ def main():
                 "mutate_only_covered_lines": False,
                 "process_isolation": "fork",
             },
-            "tests": [{
-                "nodeid": "tests/test_exec_child.py::test_exec_child",
-                "role": "target",
-                "test_source": "tests/test_exec_child.py",
-                "test_sha256": sha(test_path),
-                "request_id": "request-legacy-direct",
-                "target_source": "subject.py",
-                "target_sha256": sha(subject_path),
-                "import_alias": "skill_evolution_mutants",
-                "value_oracle_line": line_number(test_text, '        assert completion["value"] == 7'),
-                "expected_fail_line": line_number(test_text, "        assert value == 7"),
-            }],
+            "tests": [
+                {
+                    "nodeid": "tests/test_exec_child.py::test_exec_child",
+                    "role": "target",
+                    "test_source": "tests/test_exec_child.py",
+                    "test_sha256": sha(test_path),
+                    "request_id": "request-legacy-direct",
+                    "target_source": "subject.py",
+                    "target_sha256": sha(subject_path),
+                    "import_alias": "skill_evolution_mutants",
+                    "value_oracle_line": line_number(
+                        test_text, '        assert completion["value"] == 7'
+                    ),
+                    "expected_fail_line": line_number(test_text, "        assert value == 7"),
+                }
+            ],
         }
         raw = json.dumps(declaration, sort_keys=True)
         (run_root / "declaration.json").write_text(raw + "\n")
@@ -111,13 +113,14 @@ def main():
     }
     (run_root / "COMMAND.json").write_text(json.dumps(command_record, indent=2, sort_keys=True) + "\n")
 
-
     import ast
     import subprocess
     from code_forge.mutation import launch_detached_mutation
     from code_forge._mutation_native_compat import (
-        canonicalize_native_exec_declaration, validate_native_exec_declaration,
+        canonicalize_native_exec_declaration,
+        validate_native_exec_declaration,
     )
+
     name = "FORGE_MUTMUT_NATIVE_EXEC"
     if raw is None:
         os.environ.pop(name, None)
@@ -127,8 +130,14 @@ def main():
     os.environ["FORGE_ASSERTION_LOG"] = "/workspace/observations/scheduled-call-phase.json"
     original = subprocess.Popen
     seen = []
+
     def intercept(argv, *args, **kw):
-        if isinstance(argv, list) and len(argv) == 3 and argv[1] == "-c" and "native_exec_raw =" in argv[2]:
+        if (
+            isinstance(argv, list)
+            and len(argv) == 3
+            and argv[1] == "-c"
+            and "native_exec_raw =" in argv[2]
+        ):
             assert not seen and "env" not in kw
             tree = ast.parse(argv[2])
             literals = {}
@@ -141,66 +150,103 @@ def main():
             if raw is None:
                 assert all(v is None for v in literals.values())
             else:
-                assert literals["native_exec_expected_raw_sha256"] == hashlib.sha256(raw.encode()).hexdigest()
+                assert (
+                    literals["native_exec_expected_raw_sha256"]
+                    == hashlib.sha256(raw.encode()).hexdigest()
+                )
                 canonical = canonicalize_native_exec_declaration(validate_native_exec_declaration(raw))
-                assert literals["native_exec_expected_canonical_sha256"] == hashlib.sha256(canonical).hexdigest()
+                assert (
+                    literals["native_exec_expected_canonical_sha256"]
+                    == hashlib.sha256(canonical).hexdigest()
+                )
             # The child receives this different value from its inherited environment.
             os.environ[name] = "{this is not a declaration"
-            seen.append({"expected_hashes": {k:v for k,v in literals.items() if k!="native_exec_raw"},
-                         "ambient_value_at_subprocess_launch": os.environ[name]})
-        return original(argv,*args,**kw)
+            seen.append(
+                {
+                    "expected_hashes": {k: v for k, v in literals.items() if k != "native_exec_raw"},
+                    "ambient_value_at_subprocess_launch": os.environ[name],
+                }
+            )
+        return original(argv, *args, **kw)
+
     subprocess.Popen = intercept
     try:
-        started = launch_detached_mutation(["subject.py"], baseline_cmd, project, result_path,
-                baseline_timeout=60, also_copy=["tests/"], max_children=1, timeout=180)
+        started = launch_detached_mutation(
+            ["subject.py"],
+            baseline_cmd,
+            project,
+            result_path,
+            baseline_timeout=60,
+            also_copy=["tests/"],
+            max_children=1,
+            timeout=180,
+        )
     finally:
         subprocess.Popen = original
-    assert started and len(seen)==1
-    (run_root/"LX-launch-observation.json").write_text(json.dumps(seen[0],indent=2)+"\n")
-    deadline=time.monotonic()+270
-    pid_id=None
+    assert started and len(seen) == 1
+    (run_root / "LX-launch-observation.json").write_text(json.dumps(seen[0], indent=2) + "\n")
+    deadline = time.monotonic() + 270
+    pid_id = None
+
     def identity(pid):
         try:
-            fields=Path(f"/proc/{pid}/stat").read_text().rsplit(")",1)[1].split()
+            fields = Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()
             return (int(fields[19]), fields[0])
         except FileNotFoundError:
             return None
-    while time.monotonic()<deadline:
+
+    while time.monotonic() < deadline:
         try:
-            current=json.loads(result_path.read_bytes())
+            current = json.loads(result_path.read_bytes())
         except (FileNotFoundError, ValueError):
-            current={}
+            current = {}
         if current.get("pid") and pid_id is None:
-            record=identity(current["pid"])
+            record = identity(current["pid"])
             if record:
-                pid_id=(current["pid"],record[0])
-        if current.get("status") in ("done","error","failed"):
+                pid_id = (current["pid"], record[0])
+        if current.get("status") in ("done", "error", "failed"):
             break
-        time.sleep(.1)
+        time.sleep(0.1)
     else:
         raise RuntimeError("did not observe terminal worker result")
-    print(json.dumps(current,sort_keys=True),flush=True)
-    assert current["status"]=="done" and current["baseline_passed"] and current["completed_measurement"]
-    assert current["infra_errors"]==[] and current["inventory"]=={"subject.x_canonical__mutmut_1":"killed"}
+    print(json.dumps(current, sort_keys=True), flush=True)
+    assert (
+        current["status"] == "done" and current["baseline_passed"] and current["completed_measurement"]
+    )
+    assert current["infra_errors"] == [] and current["inventory"] == {
+        "subject.x_canonical__mutmut_1": "killed"
+    }
     assert pid_id is not None
-    residual=None
+    residual = None
     for _ in range(50):
-        residual=identity(pid_id[0])
-        if residual is None or residual[0]!=pid_id[1]:
+        residual = identity(pid_id[0])
+        if residual is None or residual[0] != pid_id[1]:
             break
-        time.sleep(.1)
-    (run_root/"LX-exit-observation.json").write_text(json.dumps({
-        "worker_pid":pid_id[0],"worker_start_ticks":pid_id[1],
-        "identity_remaining":residual is not None and residual[0]==pid_id[1],"final_process_state":residual,
-    },indent=2)+"\n")
-    if args.arm=="declared":
-        (descriptor_path,) = project.glob(".forge-native-evidence-*/descriptor-native-legacy-detached.json")
-        descriptor=json.loads(descriptor_path.read_bytes())
-        assert descriptor["launcher"]=="legacy-detached"
-        call=json.loads((observations/"scheduled-call-phase.json").read_bytes())
-        assert call["longrepr"]=="assert 8 == 7"
+        time.sleep(0.1)
+    (run_root / "LX-exit-observation.json").write_text(
+        json.dumps(
+            {
+                "worker_pid": pid_id[0],
+                "worker_start_ticks": pid_id[1],
+                "identity_remaining": residual is not None and residual[0] == pid_id[1],
+                "final_process_state": residual,
+            },
+            indent=2,
+        )
+        + "\n"
+    )
+    if args.arm == "declared":
+        (descriptor_path,) = project.glob(
+            ".forge-native-evidence-*/descriptor-native-legacy-detached.json"
+        )
+        descriptor = json.loads(descriptor_path.read_bytes())
+        assert descriptor["launcher"] == "legacy-detached"
+        call = json.loads((observations / "scheduled-call-phase.json").read_bytes())
+        assert call["longrepr"] == "assert 8 == 7"
     else:
         assert not list(project.rglob("descriptor-*.json"))
-    print("LX diagnostic passed",args.arm,flush=True)
+    print("LX diagnostic passed", args.arm, flush=True)
+
+
 if __name__ == "__main__":
     main()

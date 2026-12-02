@@ -46,7 +46,9 @@ def test_no_target():
     assert 3 + 4 == 7
 """
 if order == "unconsumed":
-    anchor = b"        completion = complete_child(request_id, process=process, receipt_path=receipt_path)"
+    anchor = (
+        b"        completion = complete_child(request_id, process=process, receipt_path=receipt_path)"
+    )
     assert test.count(anchor) == 1
     test = test.replace(
         anchor,
@@ -59,8 +61,7 @@ if order == "missing-file":
     assert test.count(anchor) == 1
     test = test.replace(
         anchor,
-        b'    value = receipt["value"]\n'
-        b'    Path("fixture-input-not-present.txt").read_text()\n    try:',
+        b'    value = receipt["value"]\n    Path("fixture-input-not-present.txt").read_text()\n    try:',
     )
 if config_case is not None:
     anchor = b'    if selector == "stats":\n'
@@ -147,11 +148,7 @@ if config_case is not None:
         "incompatible-source": "false",
         "absent-table": None,
     }[config_case]
-    source_path = (
-        "tests/test_exec_child.py"
-        if config_case == "incompatible-source"
-        else "subject.py"
-    )
+    source_path = "tests/test_exec_child.py" if config_case == "incompatible-source" else "subject.py"
     test_slot = (
         "/input/tests/test_exec_child.py::test_no_target"
         if config_case == "incompatible-tests"
@@ -269,12 +266,10 @@ MutmutAdapter._run_mutmut = observed
 try:
     result = MutmutAdapter().run(target, selection, snap, context)
     record = dataclasses.asdict(result)
-except Exception as e:
+except Exception as e:  # noqa: BLE001 - keep adapter errors in the diagnostic receipt
     traceback.print_exc()
     record = {"unhandled_error": type(e).__name__, "message": str(e)}
-(root / "result.json").write_text(
-    json.dumps(record, sort_keys=True, indent=2, default=str) + "\n"
-)
+(root / "result.json").write_text(json.dumps(record, sort_keys=True, indent=2, default=str) + "\n")
 print(
     {
         k: record[k]

@@ -1,4 +1,5 @@
 """Controlled-input preparation for explicitly declared legacy native runs."""
+
 from __future__ import annotations
 
 import hashlib
@@ -30,14 +31,15 @@ def controlled_environment(run_env: dict) -> dict:
     return env
 
 
-def prepare_controlled_input(repo_root: str, run_env: dict, declaration: str, phase: str, *, evidence_dir: Path
+def prepare_controlled_input(
+    repo_root: str, run_env: dict, declaration: str, phase: str, *, evidence_dir: Path
 ) -> dict:
     """Freeze one declared test and an empty cache before the phase starts."""
     from code_forge._mutation_native_compat import declared_assertion_target
 
     target = declared_assertion_target(declaration)
     if not isinstance(target, dict):
-        raise ValueError("legacy-controlled-declaration: exactly one target test is required")
+        raise ValueError("legacy-controlled-declaration: exactly one target test is required")  # noqa: TRY004 - declaration refusal
     test_source = target["test_source"]
     original = Path(repo_root) / test_source
     data = _source_bytes(original)
@@ -100,10 +102,12 @@ def controlled_argv(argv: list[str], controlled: dict, phase: str) -> list[str]:
         argv[0] = "/workspace/" + relative.as_posix()
     if phase == "baseline":
         argv = [
-            "/bin/sh", "-c",
-            'cache=$(mktemp -d /cache/attempt-XXXXXX) || exit 1; '
+            "/bin/sh",
+            "-c",
+            "cache=$(mktemp -d /cache/attempt-XXXXXX) || exit 1; "
             'export PYTHONPYCACHEPREFIX="$cache"; exec "$@"',
-            "legacy-controlled-baseline", *argv,
+            "legacy-controlled-baseline",
+            *argv,
         ]
     spec = isolate.SandboxSpec(
         run_id="legacy-controlled-%s-%d-%d" % (phase, os.getpid(), os.getppid()),

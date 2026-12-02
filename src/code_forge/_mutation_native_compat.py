@@ -83,28 +83,40 @@ def measure_native_installation(python: Path) -> dict:
     return measure_native_artifacts(python, native_root)
 
 
-def registered_owner_limits(run_id: str, *, memory_mb: int, pids: int,
-                            workspace_mb: int, process_headroom_mb: int, timeout: int) -> bytes:
+def registered_owner_limits(
+    run_id: str, *, memory_mb: int, pids: int, workspace_mb: int, process_headroom_mb: int, timeout: int
+) -> bytes:
     """Encode the owner values used for the registered supervisor."""
-    return _json_bytes({
-        "run_id": run_id,
-        "memory_mb": memory_mb,
-        "pids": pids,
-        "workspace_mb": workspace_mb,
-        "process_headroom_mb": process_headroom_mb,
-        "timeout_seconds": timeout,
-    }) + b"\n"
+    return (
+        _json_bytes(
+            {
+                "run_id": run_id,
+                "memory_mb": memory_mb,
+                "pids": pids,
+                "workspace_mb": workspace_mb,
+                "process_headroom_mb": process_headroom_mb,
+                "timeout_seconds": timeout,
+            }
+        )
+        + b"\n"
+    )
 
 
-def legacy_owner_limits(run_id: str, *, address_space_bytes: int,
-                        max_children: int, timeout: int) -> bytes:
+def legacy_owner_limits(
+    run_id: str, *, address_space_bytes: int, max_children: int, timeout: int
+) -> bytes:
     """Record the actual legacy owner budget without inventing cgroup limits."""
-    return _json_bytes({
-        "run_id": run_id,
-        "address_space_bytes": address_space_bytes,
-        "max_children": max_children,
-        "timeout_seconds": timeout,
-    }) + b"\n"
+    return (
+        _json_bytes(
+            {
+                "run_id": run_id,
+                "address_space_bytes": address_space_bytes,
+                "max_children": max_children,
+                "timeout_seconds": timeout,
+            }
+        )
+        + b"\n"
+    )
 
 
 def publish_native_owner_limits(evidence: Path, payload: bytes) -> dict:
@@ -138,7 +150,11 @@ def verify_native_launch_artifacts(descriptor: Mapping, evidence: Path) -> None:
         expected.update(("memory_mb", "pids", "workspace_mb", "process_headroom_mb"))
     else:
         expected.update(("address_space_bytes", "max_children"))
-    if not isinstance(record, dict) or set(record) != expected or record["run_id"] != descriptor["run_id"]:
+    if (
+        not isinstance(record, dict)
+        or set(record) != expected
+        or record["run_id"] != descriptor["run_id"]
+    ):
         _refuse("artifact-mismatch", "owner limits run identity or fields")
     for key in expected - {"run_id"}:
         minimum = 0 if key == "process_headroom_mb" else 1
@@ -858,6 +874,7 @@ def _guess_source_paths() -> list[str] | None:
 
 def _expected_native_fields(selector: str, options: Mapping, vendor) -> dict:
     """Recompute every Config field a captured option set pins, defaults included."""
+
     def value(name: str) -> Any:
         if name in values:
             return copy.deepcopy(values[name])
@@ -956,14 +973,10 @@ def _path_tag(path: Path, root: Path, reason: str) -> dict:
         _refuse(reason, "native path array contains a non-Path value")
     if path.is_absolute():
         try:
-            suffix = Path(os.path.realpath(path)).relative_to(
-                Path(os.path.realpath(root))
-            ).as_posix()
+            suffix = Path(os.path.realpath(path)).relative_to(Path(os.path.realpath(root))).as_posix()
         except (ValueError, OSError, RuntimeError) as exc:
             raise ValueError(
-                compatibility_diagnostic(
-                    reason, context={"detail": "native path is outside project"}
-                )
+                compatibility_diagnostic(reason, context={"detail": "native path is outside project"})
             ) from exc
         form = "absolute"
     else:
@@ -1024,11 +1037,12 @@ def _project_config(config: object, vendor, root: Path, reason: str) -> dict:
     canonical_root = Path(os.path.realpath(root))
     if any(source.is_absolute() for source in config.source_paths):
         _refuse(reason, "native source paths must stay relative to the project")
-    expected = [Path(os.path.realpath(canonical_root / "mutants" / source)) for source in config.source_paths]
+    expected = [
+        Path(os.path.realpath(canonical_root / "mutants" / source)) for source in config.source_paths
+    ]
     if (
         any(not path.is_absolute() for path in config.resolved_mutated_source_paths)
-            or [Path(os.path.realpath(path)) for path in config.resolved_mutated_source_paths]
-            != expected
+        or [Path(os.path.realpath(path)) for path in config.resolved_mutated_source_paths] != expected
     ):
         _refuse(reason, "resolved native source paths do not match the project mutant roots")
     mutants_root = canonical_root / "mutants"
@@ -1190,9 +1204,7 @@ def _selected_snapshot(value: object, vendor, descriptor: Mapping) -> Mapping:
     return value
 
 
-def verify_effective_native_config(
-    effective: object, *, selected: object, binding: Mapping
-) -> Mapping:
+def verify_effective_native_config(effective: object, *, selected: object, binding: Mapping) -> Mapping:
     """Read the retained genuine cache; never reload or repair a mismatched one."""
     reason = "protocol-invalid"
     if not isinstance(binding, Mapping):
@@ -1236,7 +1248,11 @@ def verify_effective_native_config(
 def record_child_hit(function_name: str, *, runtime: Mapping) -> None:
     """Record one function the child actually reached. Nothing is inferred."""
     if type(function_name) is not str or not function_name:
-        raise ValueError(compatibility_diagnostic("invalid-hit", context={"detail": "hit name must be a non-empty string"}))
+        raise ValueError(
+            compatibility_diagnostic(
+                "invalid-hit", context={"detail": "hit name must be a non-empty string"}
+            )
+        )
     hits = runtime.setdefault("hits", [])
     if function_name not in hits:
         hits.append(function_name)
@@ -1268,7 +1284,6 @@ def _config_identity() -> int:
     return id(_native_configuration().config())
 
 
-
 def _field_readback_differs(live_value, frozen_value):
     """Compare one live field with the frozen snapshot. Digest is separate."""
     return live_value != frozen_value
@@ -1277,18 +1292,28 @@ def _field_readback_differs(live_value, frozen_value):
 def verify_config_chain(*, stage: str, snapshot: Mapping) -> Mapping:
     """Reread config() and check identity, digest and all 27 fields."""
     if stage not in ("preimport", "dispatch", "final"):
-        raise ValueError(compatibility_diagnostic("protocol-invalid", context={"detail": "unknown stage"}))
+        raise ValueError(
+            compatibility_diagnostic("protocol-invalid", context={"detail": "unknown stage"})
+        )
     live = _readback_config()
     if _config_identity() != snapshot.get("identity"):
-        raise ValueError(compatibility_diagnostic("config-mismatch", context={"stage": stage, "check": "identity"}))
+        raise ValueError(
+            compatibility_diagnostic("config-mismatch", context={"stage": stage, "check": "identity"})
+        )
     if hashlib.sha256(_json_bytes(live)).hexdigest() != snapshot.get("digest"):
-        raise ValueError(compatibility_diagnostic("config-mismatch", context={"stage": stage, "check": "digest"}))
+        raise ValueError(
+            compatibility_diagnostic("config-mismatch", context={"stage": stage, "check": "digest"})
+        )
     fields = snapshot.get("fields", {})
     if set(live) != set(fields) or len(live) != 27:
-        raise ValueError(compatibility_diagnostic("config-mismatch", context={"stage": stage, "check": "fields"}))
+        raise ValueError(
+            compatibility_diagnostic("config-mismatch", context={"stage": stage, "check": "fields"})
+        )
     for name in live:
         if _field_readback_differs(live[name], fields[name]):
-            raise ValueError(compatibility_diagnostic("config-mismatch", context={"stage": stage, "field": name}))
+            raise ValueError(
+                compatibility_diagnostic("config-mismatch", context={"stage": stage, "field": name})
+            )
     return {"stage": stage, "fields": len(live)}
 
 
@@ -1305,39 +1330,49 @@ def _child_native_hits(namespace):
 def finalize_child_record(*, runtime: Mapping, outcome: Mapping) -> Mapping:
     """Reread the real getter and config, then publish within the byte limit."""
     from mutmut.mutation.trampoline import get_mutant_under_test
+
     request = runtime.get("request")
     if request is None:
-        record = _serializable({
-            "observed_selector": get_mutant_under_test(),
-            "config_readback": _readback_config(),
-            "hits": list(runtime.get("hits", [])),
-            "returncode": outcome.get("returncode"),
-        })
+        record = _serializable(
+            {
+                "observed_selector": get_mutant_under_test(),
+                "config_readback": _readback_config(),
+                "hits": list(runtime.get("hits", [])),
+                "returncode": outcome.get("returncode"),
+            }
+        )
         payload = json.dumps(record, sort_keys=True, ensure_ascii=False).encode()
     else:
-        record = _serializable({
-            "version": 1,
-            "kind": "child-complete",
-            "run_id": request["run_id"],
-            "invocation_slot": request["invocation_slot"],
-            "request_id": request["request_id"],
-            "nodeid": request["nodeid"],
-            "producer_id": request["child_producer_id"],
-            "producer_pid": runtime["producer_pid"],
-            "producer_ppid": runtime["producer_ppid"],
-            "request_descriptor_ref": runtime["request_descriptor_ref"],
-            "observed_selector": get_mutant_under_test(),
-            "config_readback": _readback_config(),
-            "hits": sorted(set(runtime.get("hits", []))),
-            "value": runtime.get("value"),
-            "outcome": runtime.get("outcome"),
-            "exception_type": runtime.get("exception_type"),
-            "returncode": outcome.get("returncode"),
-        })
+        record = _serializable(
+            {
+                "version": 1,
+                "kind": "child-complete",
+                "run_id": request["run_id"],
+                "invocation_slot": request["invocation_slot"],
+                "request_id": request["request_id"],
+                "nodeid": request["nodeid"],
+                "producer_id": request["child_producer_id"],
+                "producer_pid": runtime["producer_pid"],
+                "producer_ppid": runtime["producer_ppid"],
+                "request_descriptor_ref": runtime["request_descriptor_ref"],
+                "observed_selector": get_mutant_under_test(),
+                "config_readback": _readback_config(),
+                "hits": sorted(set(runtime.get("hits", []))),
+                "value": runtime.get("value"),
+                "outcome": runtime.get("outcome"),
+                "exception_type": runtime.get("exception_type"),
+                "returncode": outcome.get("returncode"),
+            }
+        )
         payload = _json_bytes(record) + b"\n"
     if len(payload) > _RECORD_LIMIT:
-        raise ValueError(compatibility_diagnostic("record-too-large", context={"limit": _RECORD_LIMIT, "size": len(payload)}))
+        raise ValueError(
+            compatibility_diagnostic(
+                "record-too-large", context={"limit": _RECORD_LIMIT, "size": len(payload)}
+            )
+        )
     from code_forge._mutation_native_bootstrap import _check_preimport
+
     if not _check_preimport(outcome.get("effective_ref")):
         raise ValueError(compatibility_diagnostic("config-mismatch", context={"stage": "final"}))
     runtime["record"] = record
@@ -1435,7 +1470,9 @@ def _classify_call(evidence, sequence):
     kinds = [seen[node] for node in declared]
     if all(item == "passed" for item in kinds):
         return "passed"
-    if any(item == "assertion" for item in kinds) and all(item in ("passed", "assertion") for item in kinds):
+    if any(item == "assertion" for item in kinds) and all(
+        item in ("passed", "assertion") for item in kinds
+    ):
         return "failed"
     return "unfinished"
 
@@ -1468,7 +1505,7 @@ def _native_call_facts(evidence, *, run_id, key, exit_code, target=None):
     submit_ref = body.get("submit_ref")
     if not isinstance(submit_ref, str) or not submit_ref.startswith("native-submit-child-"):
         return None
-    sequence_text = submit_ref[len("native-submit-child-"):-len(".json")]
+    sequence_text = submit_ref[len("native-submit-child-") : -len(".json")]
     if not sequence_text.isdigit():
         return None
     sequence = int(sequence_text)
@@ -1505,7 +1542,11 @@ def _native_call_facts(evidence, *, run_id, key, exit_code, target=None):
     expected_node = target.get("nodeid")
     expected_file = target.get("test_source")
     expected_line = target.get("expected_fail_line")
-    if expected_node != declared[0] or not isinstance(expected_file, str) or type(expected_line) is not int:
+    if (
+        expected_node != declared[0]
+        or not isinstance(expected_file, str)
+        or type(expected_line) is not int
+    ):
         return None
     slot = lease.get("slot")
     if type(slot) is not int:
@@ -1553,35 +1594,75 @@ def _controlled_proof(facts, *, run_id, target, prefix, version):
         start = json.loads(start_raw, object_pairs_hook=_unique_members, parse_constant=_nonfinite_json)
     except ValueError:
         return False
-    start_keys = {"contract_version", "kind", "run_id", "lease_ref", "source_copy", "input_mount", "cache", "selected_node", "pytest_argv", "native_submit_ref"}
+    start_keys = {
+        "contract_version",
+        "kind",
+        "run_id",
+        "lease_ref",
+        "source_copy",
+        "input_mount",
+        "cache",
+        "selected_node",
+        "pytest_argv",
+        "native_submit_ref",
+    }
     if not isinstance(start, dict) or set(start) != start_keys:
         return False
     if start.get("contract_version") != version or start.get("kind") != prefix + "-start":
         return False
-    if start.get("run_id") != run_id or start.get("lease_ref") != facts["lease_ref"] or start.get("native_submit_ref") != facts["submit_ref"]:
+    if (
+        start.get("run_id") != run_id
+        or start.get("lease_ref") != facts["lease_ref"]
+        or start.get("native_submit_ref") != facts["submit_ref"]
+    ):
         return False
     source_copy = start.get("source_copy")
     input_mount = start.get("input_mount")
     cache = start.get("cache")
     if not isinstance(source_copy, dict) or set(source_copy) != {"file", "bytes", "sha256"}:
         return False
-    if source_copy.get("file") != expected_file or source_copy.get("sha256") != target.get("test_sha256") or type(source_copy.get("bytes")) is not int or source_copy["bytes"] < 0:
+    if (
+        source_copy.get("file") != expected_file
+        or source_copy.get("sha256") != target.get("test_sha256")
+        or type(source_copy.get("bytes")) is not int
+        or source_copy["bytes"] < 0
+    ):
         return False
-    if not isinstance(input_mount, dict) or set(input_mount) != {"source", "destination", "readonly_required"}:
+    if not isinstance(input_mount, dict) or set(input_mount) != {
+        "source",
+        "destination",
+        "readonly_required",
+    }:
         return False
-    if input_mount.get("readonly_required") is not True or not isinstance(input_mount.get("source"), str) or not input_mount["source"].startswith("/"):
+    if (
+        input_mount.get("readonly_required") is not True
+        or not isinstance(input_mount.get("source"), str)
+        or not input_mount["source"].startswith("/")
+    ):
         return False
     input_destination = input_mount.get("destination")
     if not isinstance(input_destination, str) or not input_destination.startswith("/"):
         return False
     if not isinstance(cache, dict) or set(cache) != {"path", "destination", "empty_before_start"}:
         return False
-    if cache.get("empty_before_start") is not True or not isinstance(cache.get("path"), str) or not cache["path"].startswith("/"):
+    if (
+        cache.get("empty_before_start") is not True
+        or not isinstance(cache.get("path"), str)
+        or not cache["path"].startswith("/")
+    ):
         return False
     cache_destination = cache.get("destination")
-    if not isinstance(cache_destination, str) or not cache_destination.startswith("/") or cache_destination == input_destination:
+    if (
+        not isinstance(cache_destination, str)
+        or not cache_destination.startswith("/")
+        or cache_destination == input_destination
+    ):
         return False
-    if start.get("selected_node") != facts["declared"][0] or not isinstance(start.get("pytest_argv"), list) or not all(isinstance(item, str) for item in start["pytest_argv"]):
+    if (
+        start.get("selected_node") != facts["declared"][0]
+        or not isinstance(start.get("pytest_argv"), list)
+        or not all(isinstance(item, str) for item in start["pytest_argv"])
+    ):
         return False
 
     finish_path = root / f"{prefix}-finish-child-{slot:06d}.json"
@@ -1591,10 +1672,25 @@ def _controlled_proof(facts, *, run_id, target, prefix, version):
     if finish_raw is None:
         return False
     try:
-        finish = json.loads(finish_raw, object_pairs_hook=_unique_members, parse_constant=_nonfinite_json)
+        finish = json.loads(
+            finish_raw, object_pairs_hook=_unique_members, parse_constant=_nonfinite_json
+        )
     except ValueError:
         return False
-    finish_keys = {"contract_version", "kind", "run_id", "start_ref", "lease", "lease_sha256", "slot", "module_file", "nodeid", "input_mount", "cache_mount", "session_exitstatus"}
+    finish_keys = {
+        "contract_version",
+        "kind",
+        "run_id",
+        "start_ref",
+        "lease",
+        "lease_sha256",
+        "slot",
+        "module_file",
+        "nodeid",
+        "input_mount",
+        "cache_mount",
+        "session_exitstatus",
+    }
     if not isinstance(finish, dict) or set(finish) != finish_keys:
         return False
     if finish.get("contract_version") != version or finish.get("kind") != prefix + "-finish":
@@ -1602,7 +1698,11 @@ def _controlled_proof(facts, *, run_id, target, prefix, version):
     if finish.get("run_id") != run_id or finish.get("start_ref") != _file_ref(start_name, start_raw):
         return False
     lease_ref = facts["lease_ref"]
-    if finish.get("lease") != lease_ref["name"] or finish.get("lease_sha256") != lease_ref["sha256"] or finish.get("slot") != slot:
+    if (
+        finish.get("lease") != lease_ref["name"]
+        or finish.get("lease_sha256") != lease_ref["sha256"]
+        or finish.get("slot") != slot
+    ):
         return False
     expected_module = input_destination.rstrip("/") + "/" + expected_file
     if finish.get("module_file") != expected_module or finish.get("nodeid") != facts["declared"][0]:
@@ -1633,7 +1733,9 @@ def verified_kill(evidence, *, run_id, key, exit_code, target=None):
         if not isinstance(loaded, dict) or set(loaded) != {"file", "sha256"}:
             return False
         return loaded == {"file": target.get("test_source"), "sha256": target.get("test_sha256")}
-    return _controlled_proof(facts, run_id=run_id, target=target, prefix="controlled-input", version="1.1")
+    return _controlled_proof(
+        facts, run_id=run_id, target=target, prefix="controlled-input", version="1.1"
+    )
 
 
 def verified_legacy_controlled_kill(evidence, *, run_id, key, exit_code, target):
@@ -1642,8 +1744,11 @@ def verified_legacy_controlled_kill(evidence, *, run_id, key, exit_code, target)
     if facts is None or facts.get("untyped"):
         return False
     return _controlled_proof(
-        facts, run_id=run_id, target=target,
-        prefix="legacy-controlled-input", version="legacy-controlled-1.0",
+        facts,
+        run_id=run_id,
+        target=target,
+        prefix="legacy-controlled-input",
+        version="legacy-controlled-1.0",
     )
 
 
@@ -1663,13 +1768,12 @@ def _publish_record(evidence: Path, payload: bytes, outcome: Mapping) -> None:
         os.close(fd)
     try:
         os.link(staging, final)
-    except FileExistsError:
+    except FileExistsError as exc:
         os.unlink(staging)
-        raise ValueError(compatibility_diagnostic("record-exists", context={"final": final.name}))
+        raise ValueError(
+            compatibility_diagnostic("record-exists", context={"final": final.name})
+        ) from exc
     os.unlink(staging)
-
-
-
 
 
 def _file_ref(name, payload):
@@ -1679,9 +1783,15 @@ def _file_ref(name, payload):
 
 def _lease_bytes(run_id, *, role, slot, producer_id, owner_id, kinds, events, size):
     lease = {
-        "version": 1, "run_id": run_id, "producer_id": producer_id,
-        "role": role, "slot": slot, "owner_producer_id": owner_id,
-        "allowed_kinds": kinds, "max_events": events, "max_bytes": size,
+        "version": 1,
+        "run_id": run_id,
+        "producer_id": producer_id,
+        "role": role,
+        "slot": slot,
+        "owner_producer_id": owner_id,
+        "allowed_kinds": kinds,
+        "max_events": events,
+        "max_bytes": size,
         "max_staging_bytes": 16384,
     }
     return json.dumps(lease, sort_keys=True).encode() + b"\n"
@@ -1700,13 +1810,26 @@ def issue_baseline(evidence, *, slot, run_dir=None):
         refs = []
         rows = [("outer", None, "outer", None, ["course-verdict"], 256, 262144)]
         rows.append(("native", None, "native", "outer", ["config-admitted"], 256, 262144))
-        for index in range(32):
-            rows.append(("pytest", index, f"pytest-{index:02d}", "outer", ["pytest-start"], 96, 131072))
-        for index in range(32):
-            rows.append(("child", index, f"child-{index:02d}", f"pytest-{index:02d}", ["child-complete"], 1, 16384))
+        rows.extend(
+            ("pytest", index, f"pytest-{index:02d}", "outer", ["pytest-start"], 96, 131072)
+            for index in range(32)
+        )
+        rows.extend(
+            ("child", index, f"child-{index:02d}", f"pytest-{index:02d}", ["child-complete"], 1, 16384)
+            for index in range(32)
+        )
         for role, index, producer, owner, kinds, events, size in rows:
             name = f"lease-{producer}.json"
-            payload = _lease_bytes(run_id, role=role, slot=index, producer_id=producer, owner_id=owner, kinds=kinds, events=events, size=size)
+            payload = _lease_bytes(
+                run_id,
+                role=role,
+                slot=index,
+                producer_id=producer,
+                owner_id=owner,
+                kinds=kinds,
+                events=events,
+                size=size,
+            )
             _publish_record(evidence, payload, {"owner_id": f"lease-{producer}", "sequence": 0})
             published = evidence / f"lease-{producer}-child-000000.json"
             published.rename(evidence / name)
@@ -1720,21 +1843,29 @@ def issue_baseline(evidence, *, slot, run_dir=None):
     lease_name = f"lease-pytest-{slot:02d}.json"
     lease_bytes = (evidence / lease_name).read_bytes()
     descriptor = {
-        "version": 1, "run_id": registry["run_id"], "launcher": "legacy-direct",
-        "phase_kind": "baseline", "run_dir": run_dir if run_dir is not None else str(evidence),
+        "version": 1,
+        "run_id": registry["run_id"],
+        "launcher": "legacy-direct",
+        "phase_kind": "baseline",
+        "run_dir": run_dir if run_dir is not None else str(evidence),
         "producer_registry_ref": _file_ref(registry_name, registry_bytes),
         "baseline_pytest_producer_lease_ref": _file_ref(lease_name, lease_bytes),
         "attempt": slot,
     }
     issued = {"run_id": registry["run_id"], "phase_kind": "baseline", "slot": slot}
     issued_bytes = json.dumps(issued, sort_keys=True).encode() + b"\n"
-    issued_name = f"issued-pytest-{slot:02d}.json"
     _publish_record(evidence, issued_bytes, {"owner_id": f"issued-pytest-{slot:02d}", "sequence": 0})
     digest = hashlib.sha256(issued_bytes).hexdigest()
-    _publish_record(evidence, (digest + "\n").encode(), {"owner_id": f"issued-pytest-{slot:02d}-digest", "sequence": 0})
+    _publish_record(
+        evidence,
+        (digest + "\n").encode(),
+        {"owner_id": f"issued-pytest-{slot:02d}-digest", "sequence": 0},
+    )
     return {
-        "lease": json.loads(lease_bytes), "registry_name": registry_name,
-        "registry_bytes": registry_bytes, "descriptor": json.dumps(descriptor, sort_keys=True),
+        "lease": json.loads(lease_bytes),
+        "registry_name": registry_name,
+        "registry_bytes": registry_bytes,
+        "descriptor": json.dumps(descriptor, sort_keys=True),
     }
 
 
@@ -1747,22 +1878,42 @@ def issue_native(evidence, launcher="legacy-direct", descriptor_bytes=None, run_
     lease_bytes = (evidence / lease_name).read_bytes()
     issued_name = f"issued-native-{launcher}.json"
     if not (evidence / issued_name).exists():
-        issued = {"run_id": registry["run_id"], "phase_kind": "native", "lease": lease_name, "launcher": launcher}
+        issued = {
+            "run_id": registry["run_id"],
+            "phase_kind": "native",
+            "lease": lease_name,
+            "launcher": launcher,
+        }
         issued_bytes = json.dumps(issued, sort_keys=True).encode() + b"\n"
         _publish_record(evidence, issued_bytes, {"owner_id": f"issued-native-{launcher}", "sequence": 0})
         (evidence / f"issued-native-{launcher}-child-000000.json").rename(evidence / issued_name)
         digest = hashlib.sha256(issued_bytes).hexdigest()
-        _publish_record(evidence, (digest + "\n").encode(), {"owner_id": f"issued-native-{launcher}-digest", "sequence": 0})
+        _publish_record(
+            evidence,
+            (digest + "\n").encode(),
+            {"owner_id": f"issued-native-{launcher}-digest", "sequence": 0},
+        )
     if descriptor_bytes is not None:
         descriptor_name = f"descriptor-native-{launcher}.json"
         if not (evidence / descriptor_name).exists():
-            _publish_record(evidence, descriptor_bytes, {"owner_id": f"descriptor-native-{launcher}", "sequence": 0})
-            (evidence / f"descriptor-native-{launcher}-child-000000.json").rename(evidence / descriptor_name)
+            _publish_record(
+                evidence, descriptor_bytes, {"owner_id": f"descriptor-native-{launcher}", "sequence": 0}
+            )
+            (evidence / f"descriptor-native-{launcher}-child-000000.json").rename(
+                evidence / descriptor_name
+            )
             descriptor_digest = hashlib.sha256(descriptor_bytes).hexdigest()
-            _publish_record(evidence, (descriptor_digest + "\n").encode(), {"owner_id": f"descriptor-native-{launcher}-digest", "sequence": 0})
+            _publish_record(
+                evidence,
+                (descriptor_digest + "\n").encode(),
+                {"owner_id": f"descriptor-native-{launcher}-digest", "sequence": 0},
+            )
     descriptor = {
-        "version": 1, "run_id": registry["run_id"], "launcher": launcher,
-        "phase_kind": "native", "run_dir": run_dir if run_dir is not None else str(evidence),
+        "version": 1,
+        "run_id": registry["run_id"],
+        "launcher": launcher,
+        "phase_kind": "native",
+        "run_dir": run_dir if run_dir is not None else str(evidence),
         "producer_registry_ref": _file_ref("registry.json", registry_bytes),
         "native_producer_lease_ref": _file_ref(lease_name, lease_bytes),
     }
@@ -1773,12 +1924,16 @@ def bind_generated_inventory(binding: Mapping, *, native_root: Path) -> Mapping:
     """Read the generated mutant files and their meta. Never import the target."""
     mutants = Path(native_root) / "mutants"
     if not mutants.is_dir():
-        raise ValueError(compatibility_diagnostic("no-inventory", context={"detail": "mutants directory is missing"}))
+        raise ValueError(
+            compatibility_diagnostic("no-inventory", context={"detail": "mutants directory is missing"})
+        )
     inventory = {}
     for meta_path in sorted(mutants.glob("*.meta")):
         source = meta_path.with_suffix("")
         if not source.is_file():
-            raise ValueError(compatibility_diagnostic("no-inventory", context={"detail": "meta without source"}))
+            raise ValueError(
+                compatibility_diagnostic("no-inventory", context={"detail": "meta without source"})
+            )
         meta = json.loads(meta_path.read_text())
         inventory[source.name] = {
             "source": str(source),
@@ -1786,14 +1941,23 @@ def bind_generated_inventory(binding: Mapping, *, native_root: Path) -> Mapping:
             "functions": sorted(meta.get("hash_by_function_name", {})),
         }
     if not inventory:
-        raise ValueError(compatibility_diagnostic("no-inventory", context={"detail": "no generated mutants"}))
+        raise ValueError(
+            compatibility_diagnostic("no-inventory", context={"detail": "no generated mutants"})
+        )
     binding = dict(binding)
     binding["inventory"] = inventory
     return binding
 
 
-def validate_child_record(record_ref: Mapping, *, request: Mapping, binding: Mapping,
-                          wait_returncode: int, waited_child_pid: int, wait_owner_pid: int) -> Mapping:
+def validate_child_record(
+    record_ref: Mapping,
+    *,
+    request: Mapping,
+    binding: Mapping,
+    wait_returncode: int,
+    waited_child_pid: int,
+    wait_owner_pid: int,
+) -> Mapping:
     """Check the record against the request before anything is merged."""
     reason = "protocol-invalid"
     if record_ref.get("observed_selector") != request.get("selector"):
@@ -1801,13 +1965,23 @@ def validate_child_record(record_ref: Mapping, *, request: Mapping, binding: Map
     if record_ref.get("returncode") != wait_returncode:
         raise ValueError(compatibility_diagnostic(reason, context={"detail": "returncode mismatch"}))
     if type(waited_child_pid) is not int or waited_child_pid <= 0:
-        raise ValueError(compatibility_diagnostic(reason, context={"detail": "child pid is not a positive int"}))
+        raise ValueError(
+            compatibility_diagnostic(reason, context={"detail": "child pid is not a positive int"})
+        )
     if type(wait_owner_pid) is not int or wait_owner_pid <= 0:
-        raise ValueError(compatibility_diagnostic(reason, context={"detail": "owner pid is not a positive int"}))
+        raise ValueError(
+            compatibility_diagnostic(reason, context={"detail": "owner pid is not a positive int"})
+        )
     if waited_child_pid == wait_owner_pid:
-        raise ValueError(compatibility_diagnostic(reason, context={"detail": "child and owner pid are the same"}))
-    return {"selector": record_ref["observed_selector"], "returncode": wait_returncode,
-            "child_pid": waited_child_pid, "owner_pid": wait_owner_pid}
+        raise ValueError(
+            compatibility_diagnostic(reason, context={"detail": "child and owner pid are the same"})
+        )
+    return {
+        "selector": record_ref["observed_selector"],
+        "returncode": wait_returncode,
+        "child_pid": waited_child_pid,
+        "owner_pid": wait_owner_pid,
+    }
 
 
 def resolve_function_identity(function, *, inventory: Mapping) -> str:
@@ -1824,35 +1998,52 @@ def resolve_function_identity(function, *, inventory: Mapping) -> str:
 def install_child_runtime(*, binding: Mapping, request: Mapping) -> Mapping:
     """Install the verified config. The descriptor never decides the mode."""
     if "selector" not in request:
-        raise ValueError(compatibility_diagnostic("protocol-invalid", context={"detail": "request has no selector"}))
+        raise ValueError(
+            compatibility_diagnostic("protocol-invalid", context={"detail": "request has no selector"})
+        )
     return {"selector": request["selector"], "config": _readback_config(), "mode": "child"}
 
 
 def compat_wrap_in_trampoline(mutants_dict, is_classmethod=False):
     """Admit only ordinary synchronous functions. Reject the rest before the body."""
     if is_classmethod:
-        raise ValueError(compatibility_diagnostic("unsupported", context={"detail": "classmethod is not admitted"}))
+        raise ValueError(
+            compatibility_diagnostic("unsupported", context={"detail": "classmethod is not admitted"})
+        )
 
     def decorator(function):
         if not inspect.isfunction(function) or inspect.iscoroutinefunction(function):
-            raise ValueError(compatibility_diagnostic("unsupported", context={"detail": "not an ordinary function"}))
+            raise ValueError(
+                compatibility_diagnostic("unsupported", context={"detail": "not an ordinary function"})
+            )
         mutants_dict[function.__name__] = function
 
         def wrapper(*args, **kwargs):
             from code_forge._mutation_native_bootstrap import _check_preimport
+
             if not _check_preimport(mutants_dict.get("_effective_ref")):
-                raise ValueError(compatibility_diagnostic("config-mismatch", context={"stage": "dispatch"}))
+                raise ValueError(
+                    compatibility_diagnostic("config-mismatch", context={"stage": "dispatch"})
+                )
             return function(*args, **kwargs)
+
         return wrapper
+
     return decorator
 
 
-def verify_complete_native_course(*, binding: Mapping, evidence_root: Path, native_result: Mapping, cleanup: Mapping) -> Mapping:
+def verify_complete_native_course(
+    *, binding: Mapping, evidence_root: Path, native_result: Mapping, cleanup: Mapping
+) -> Mapping:
     """A course is complete only when the result and the cleanup both say so."""
     if native_result.get("status") != "complete":
-        raise ValueError(compatibility_diagnostic("incomplete", context={"detail": "native result is not complete"}))
+        raise ValueError(
+            compatibility_diagnostic("incomplete", context={"detail": "native result is not complete"})
+        )
     if cleanup.get("status") != "done":
-        raise ValueError(compatibility_diagnostic("incomplete", context={"detail": "cleanup is not done"}))
+        raise ValueError(
+            compatibility_diagnostic("incomplete", context={"detail": "cleanup is not done"})
+        )
     return {"status": "complete", "evidence_root": str(evidence_root)}
 
 
@@ -1870,18 +2061,21 @@ class _ObservedRunner:
         self._done = set()
 
     def submit(self, mutant_name, tests, cpu_time_limit, estimated_time):
-        global _dispatch
+        global _dispatch  # noqa: PLW0603 - shared with the process-wide pytest hook
         copied_tests = tuple(tests)
         if mutant_name in self._submitted:
             raise ValueError(compatibility_diagnostic("duplicate-submit", context={}))
         claimed = None
         lease = None
         descriptor = self.binding.get("run_descriptor") if isinstance(self.binding, Mapping) else None
-        has_registry = isinstance(descriptor, Mapping) and isinstance(descriptor.get("producer_registry_ref"), Mapping)
+        has_registry = isinstance(descriptor, Mapping) and isinstance(
+            descriptor.get("producer_registry_ref"), Mapping
+        )
         if self.evidence is not None and copied_tests:
             if not has_registry:
                 raise ValueError(compatibility_diagnostic("missing-registry", context={}))
             import mutmut.configuration as vendor
+
             if vendor.config().process_isolation != vendor.ProcessIsolation.FORK:
                 raise ValueError(compatibility_diagnostic("not-fork", context={}))
             claimed = _claim_pytest_lease(self.evidence, self.binding)
@@ -1890,11 +2084,21 @@ class _ObservedRunner:
         controlled = None
         per_call_cache = False
         previous_cache_env = None
-        controlled_spec = self.binding.get("controlled_input") if isinstance(self.binding, Mapping) else None
+        controlled_spec = (
+            self.binding.get("controlled_input") if isinstance(self.binding, Mapping) else None
+        )
         if controlled_spec is not None:
             if claimed is None or len(copied_tests) != 1 or not isinstance(controlled_spec, Mapping):
                 raise ValueError(compatibility_diagnostic("controlled-input-invalid", context={}))
-            required = {"source_root", "test_source", "test_sha256", "input_destination", "cache_path", "cache_destination", "pytest_argv"}
+            required = {
+                "source_root",
+                "test_source",
+                "test_sha256",
+                "input_destination",
+                "cache_path",
+                "cache_destination",
+                "pytest_argv",
+            }
             legacy_controlled = controlled_spec.get("proof_class") == "legacy-controlled-1.0"
             valid_keys = set(controlled_spec) == required or (
                 legacy_controlled and set(controlled_spec) == required | {"proof_class"}
@@ -1910,48 +2114,87 @@ class _ObservedRunner:
             cache_destination = controlled_spec["cache_destination"]
             if not source_root.is_absolute() or not cache_path.is_absolute():
                 raise ValueError(compatibility_diagnostic("controlled-input-invalid", context={}))
-            if not isinstance(test_source, str) or Path(test_source).is_absolute() or ".." in Path(test_source).parts:
+            if (
+                not isinstance(test_source, str)
+                or Path(test_source).is_absolute()
+                or ".." in Path(test_source).parts
+            ):
                 raise ValueError(compatibility_diagnostic("controlled-input-invalid", context={}))
             if not isinstance(input_destination, str) or not input_destination.startswith("/"):
                 raise ValueError(compatibility_diagnostic("controlled-input-invalid", context={}))
-            if not isinstance(cache_destination, str) or not cache_destination.startswith("/") or cache_destination == input_destination:
+            if (
+                not isinstance(cache_destination, str)
+                or not cache_destination.startswith("/")
+                or cache_destination == input_destination
+            ):
                 raise ValueError(compatibility_diagnostic("controlled-input-invalid", context={}))
-            if not isinstance(controlled_spec["pytest_argv"], (list, tuple)) or not all(isinstance(item, str) for item in controlled_spec["pytest_argv"]):
+            if not isinstance(controlled_spec["pytest_argv"], (list, tuple)) or not all(
+                isinstance(item, str) for item in controlled_spec["pytest_argv"]
+            ):
                 raise ValueError(compatibility_diagnostic("controlled-input-invalid", context={}))
             source_path = source_root / test_source
             try:
                 source_path.resolve().relative_to(source_root.resolve())
             except (OSError, ValueError):
-                raise ValueError(compatibility_diagnostic("controlled-input-invalid", context={})) from None
+                raise ValueError(
+                    compatibility_diagnostic("controlled-input-invalid", context={})
+                ) from None
             with source_path.open("rb") as stream:
                 source_bytes = stream.read(262145)
-            if len(source_bytes) > 262144 or hashlib.sha256(source_bytes).hexdigest() != controlled_spec["test_sha256"]:
-                raise ValueError(compatibility_diagnostic("controlled-input-source-mismatch", context={}))
+            if (
+                len(source_bytes) > 262144
+                or hashlib.sha256(source_bytes).hexdigest() != controlled_spec["test_sha256"]
+            ):
+                raise ValueError(
+                    compatibility_diagnostic("controlled-input-source-mismatch", context={})
+                )
             if per_call_cache:
                 if not cache_root.is_dir() or cache_path.exists():
-                    raise ValueError(compatibility_diagnostic("controlled-input-cache-not-empty", context={}))
+                    raise ValueError(
+                        compatibility_diagnostic("controlled-input-cache-not-empty", context={})
+                    )
                 cache_path.mkdir()
             elif not cache_path.is_dir() or any(cache_path.iterdir()):
-                raise ValueError(compatibility_diagnostic("controlled-input-cache-not-empty", context={}))
+                raise ValueError(
+                    compatibility_diagnostic("controlled-input-cache-not-empty", context={})
+                )
             selected_node = copied_tests[0]
             if not isinstance(selected_node, str) or selected_node.split("::", 1)[0] != test_source:
                 raise ValueError(compatibility_diagnostic("controlled-input-node-mismatch", context={}))
             start = {
                 "contract_version": "legacy-controlled-1.0" if legacy_controlled else "1.1",
-                "kind": "legacy-controlled-input-start" if legacy_controlled else "controlled-input-start",
+                "kind": "legacy-controlled-input-start"
+                if legacy_controlled
+                else "controlled-input-start",
                 "run_id": claimed["run_id"],
                 "lease_ref": lease,
-                "source_copy": {"file": test_source, "bytes": len(source_bytes), "sha256": hashlib.sha256(source_bytes).hexdigest()},
-                "input_mount": {"source": str(source_root.resolve()), "destination": input_destination, "readonly_required": True},
-                "cache": {"path": str(cache_path.resolve()), "destination": cache_destination, "empty_before_start": True},
+                "source_copy": {
+                    "file": test_source,
+                    "bytes": len(source_bytes),
+                    "sha256": hashlib.sha256(source_bytes).hexdigest(),
+                },
+                "input_mount": {
+                    "source": str(source_root.resolve()),
+                    "destination": input_destination,
+                    "readonly_required": True,
+                },
+                "cache": {
+                    "path": str(cache_path.resolve()),
+                    "destination": cache_destination,
+                    "empty_before_start": True,
+                },
                 "selected_node": selected_node,
                 "pytest_argv": list(controlled_spec["pytest_argv"]),
                 "native_submit_ref": f"native-submit-child-{self._sequence:06d}.json",
             }
             start_payload = json.dumps(start, sort_keys=True).encode() + b"\n"
-            start_owner = "legacy-controlled-input-start" if legacy_controlled else "controlled-input-start"
+            start_owner = (
+                "legacy-controlled-input-start" if legacy_controlled else "controlled-input-start"
+            )
             start_name = f"{start_owner}-child-{self._sequence:06d}.json"
-            _publish_record(Path(self.evidence), start_payload, {"owner_id": start_owner, "sequence": self._sequence})
+            _publish_record(
+                Path(self.evidence), start_payload, {"owner_id": start_owner, "sequence": self._sequence}
+            )
             controlled = {
                 "start_ref": _file_ref(start_name, start_payload),
                 "input_destination": input_destination,
@@ -1962,7 +2205,9 @@ class _ObservedRunner:
             if legacy_controlled:
                 controlled["proof_class"] = "legacy-controlled-1.0"
         if claimed is not None:
-            requests, invocation_contexts, request_registrations = _registered_request_mappings(self.evidence, self.binding, claimed)
+            requests, invocation_contexts, request_registrations = _registered_request_mappings(
+                self.evidence, self.binding, claimed
+            )
             _dispatch = dict(
                 claimed,
                 evidence=self.evidence,
@@ -1993,16 +2238,20 @@ class _ObservedRunner:
             self._submitted[mutant_name] = None
             return returned
         record = {
-            "mutant_name": mutant_name, "tests": list(copied_tests),
-            "cpu_time_limit": cpu_time_limit, "estimated_time": estimated_time,
+            "mutant_name": mutant_name,
+            "tests": list(copied_tests),
+            "cpu_time_limit": cpu_time_limit,
+            "estimated_time": estimated_time,
             "pytest_producer_lease_ref": lease,
         }
         payload = json.dumps(record, sort_keys=True).encode() + b"\n"
         try:
-            _publish_record(Path(self.evidence), payload, {"owner_id": "native-submit", "sequence": self._sequence})
-        except OSError:
+            _publish_record(
+                Path(self.evidence), payload, {"owner_id": "native-submit", "sequence": self._sequence}
+            )
+        except OSError as exc:
             self._submitted[mutant_name] = "unpublished"
-            raise ValueError(compatibility_diagnostic("unpublished", context={}))
+            raise ValueError(compatibility_diagnostic("unpublished", context={})) from exc
         self._submitted[mutant_name] = self._sequence
         self._sequence += 1
         return returned
@@ -2030,11 +2279,13 @@ class _ObservedRunner:
             "verdict": verdict,
         }
         payload = json.dumps(record, sort_keys=True).encode() + b"\n"
-        _publish_record(Path(self.evidence), payload, {"owner_id": "native-result", "sequence": sequence})
+        _publish_record(
+            Path(self.evidence), payload, {"owner_id": "native-result", "sequence": sequence}
+        )
         return result
 
     def collect_stats(self, tests):
-        global _dispatch
+        global _dispatch  # noqa: PLW0603 - shared with the process-wide pytest hook
         if self.evidence is None:
             result = self._runner.collect_stats(tests)
         else:
@@ -2089,7 +2340,7 @@ def _claim_pytest_lease(evidence, binding):
     descriptor = binding.get("run_descriptor") if isinstance(binding, Mapping) else None
     registry_ref = descriptor.get("producer_registry_ref") if isinstance(descriptor, Mapping) else None
     if not isinstance(registry_ref, Mapping):
-        raise ValueError(compatibility_diagnostic("missing-registry", context={}))
+        raise ValueError(compatibility_diagnostic("missing-registry", context={}))  # noqa: TRY004 - protocol refusal
     root = Path(evidence)
     registry_bytes = (root / registry_ref["name"]).read_bytes()
     if hashlib.sha256(registry_bytes).hexdigest() != registry_ref["sha256"]:
@@ -2106,7 +2357,13 @@ def _claim_pytest_lease(evidence, binding):
             continue
         if (lease["run_id"], ref["name"]) in _spent:
             continue
-        return {"run_id": registry["run_id"], "slot": lease["slot"], "name": ref["name"], "bytes": ref["bytes"], "sha256": ref["sha256"]}
+        return {
+            "run_id": registry["run_id"],
+            "slot": lease["slot"],
+            "name": ref["name"],
+            "bytes": ref["bytes"],
+            "sha256": ref["sha256"],
+        }
     raise ValueError(compatibility_diagnostic("no-pytest-lease", context={}))
 
 
@@ -2122,11 +2379,17 @@ def _registered_request_mappings(evidence, binding, claimed):
     registry_ref = descriptor.get("producer_registry_ref")
     root = Path(evidence)
     registry_bytes = (root / registry_ref["name"]).read_bytes()
-    if len(registry_bytes) != registry_ref["bytes"] or hashlib.sha256(registry_bytes).hexdigest() != registry_ref["sha256"]:
+    if (
+        len(registry_bytes) != registry_ref["bytes"]
+        or hashlib.sha256(registry_bytes).hexdigest() != registry_ref["sha256"]
+    ):
         raise ValueError(compatibility_diagnostic("registry-mismatch", context={}))
     registry = json.loads(registry_bytes)
     pytest_lease_bytes = (root / claimed["name"]).read_bytes()
-    if len(pytest_lease_bytes) != claimed["bytes"] or hashlib.sha256(pytest_lease_bytes).hexdigest() != claimed["sha256"]:
+    if (
+        len(pytest_lease_bytes) != claimed["bytes"]
+        or hashlib.sha256(pytest_lease_bytes).hexdigest() != claimed["sha256"]
+    ):
         raise ValueError(compatibility_diagnostic("lease-mismatch", context={}))
     pytest_lease = json.loads(pytest_lease_bytes)
     if pytest_lease.get("run_id") != claimed["run_id"] or pytest_lease.get("slot") != claimed["slot"]:
@@ -2153,7 +2416,9 @@ def _registered_request_mappings(evidence, binding, claimed):
     lease, child_ref = child
     snapshot = {"fields": copy.deepcopy(dict(_readback_config()))}
     if len(snapshot["fields"]) != 27:
-        raise ValueError(compatibility_diagnostic("config-mismatch", context={"stage": "parent-snapshot"}))
+        raise ValueError(
+            compatibility_diagnostic("config-mismatch", context={"stage": "parent-snapshot"})
+        )
     effective_ref = {
         "snapshot": snapshot,
         "digest": hashlib.sha256(_json_bytes(snapshot) + b"\n").hexdigest(),
@@ -2176,8 +2441,16 @@ def _registered_request_mappings(evidence, binding, claimed):
             "expected_parent_producer_id": pytest_producer_id,
             "child_producer_id": lease["producer_id"],
             "producer_registry_ref": copy.deepcopy(dict(registry_ref)),
-            "pytest_producer_lease_ref": {"name": claimed["name"], "bytes": claimed["bytes"], "sha256": claimed["sha256"]},
-            "child_producer_lease_ref": {"name": child_ref["name"], "bytes": child_ref["bytes"], "sha256": child_ref["sha256"]},
+            "pytest_producer_lease_ref": {
+                "name": claimed["name"],
+                "bytes": claimed["bytes"],
+                "sha256": claimed["sha256"],
+            },
+            "child_producer_lease_ref": {
+                "name": child_ref["name"],
+                "bytes": child_ref["bytes"],
+                "sha256": child_ref["sha256"],
+            },
             "run_dir": str(root),
             "effective_ref": copy.deepcopy(effective_ref),
         }
@@ -2186,7 +2459,11 @@ def _registered_request_mappings(evidence, binding, claimed):
             "invocation": {
                 "slot": claimed["slot"],
                 "producer_id": pytest_producer_id,
-                "lease_ref": {"name": claimed["name"], "bytes": claimed["bytes"], "sha256": claimed["sha256"]},
+                "lease_ref": {
+                    "name": claimed["name"],
+                    "bytes": claimed["bytes"],
+                    "sha256": claimed["sha256"],
+                },
             },
             "nodeid": nodeid,
             "request_id": entry["request_id"],
@@ -2194,7 +2471,11 @@ def _registered_request_mappings(evidence, binding, claimed):
                 "slot": lease["slot"],
                 "producer_id": lease["producer_id"],
                 "owner_producer_id": lease["owner_producer_id"],
-                "lease_ref": {"name": child_ref["name"], "bytes": child_ref["bytes"], "sha256": child_ref["sha256"]},
+                "lease_ref": {
+                    "name": child_ref["name"],
+                    "bytes": child_ref["bytes"],
+                    "sha256": child_ref["sha256"],
+                },
             },
         }
     return requests, contexts, registrations
@@ -2205,8 +2486,9 @@ _pytest_original = None
 
 def _arm_pytest_hook():
     """Wrap the signed environment's real pytest.main. Restore it afterwards."""
-    global _pytest_original
+    global _pytest_original  # noqa: PLW0603 - restore the process-wide pytest hook
     import pytest
+
     if _pytest_original is not None:
         raise RuntimeError("pytest hook already armed")
     original = pytest.main
@@ -2228,15 +2510,21 @@ def _arm_pytest_hook():
             controlled_argv = controlled["pytest_argv"]
             if len(matches) != 1 or not controlled_argv:
                 raise RuntimeError("controlled pytest selection mismatch")
-            supplied_args[matches[0]:matches[0] + 1] = list(controlled_argv)
+            supplied_args[matches[0] : matches[0] + 1] = list(controlled_argv)
             args = supplied_args
         marker = Path(current["evidence"]) / (current["name"] + ".consumed")
         if marker.exists():
             raise RuntimeError("pytest lease consumed twice")
-        marker.write_text(json.dumps({
-            "run_id": current["run_id"], "slot": current["slot"],
-            "pid": os.getpid(), "pytest": pytest.__file__,
-        }))
+        marker.write_text(
+            json.dumps(
+                {
+                    "run_id": current["run_id"],
+                    "slot": current["slot"],
+                    "pid": os.getpid(),
+                    "pytest": pytest.__file__,
+                }
+            )
+        )
         supplied = [] if plugins is None else list(plugins)
         supplied.append(OrderedCallReportPlugin(current))
         return original(args, supplied)
@@ -2247,10 +2535,11 @@ def _arm_pytest_hook():
 
 def _disarm_pytest_hook():
     """Put the real pytest.main back, even when the dispatch raised."""
-    global _pytest_original
+    global _pytest_original  # noqa: PLW0603 - restore the process-wide pytest hook
     if _pytest_original is None:
         return
     import pytest
+
     pytest.main = _pytest_original
     _pytest_original = None
 
@@ -2276,10 +2565,12 @@ class _CallReportPlugin:
         native_pytest._set_active_owner(None)
         registration = self.dispatch.get("request_registrations_by_node", {}).get(item.nodeid)
         if registration is not None:
-            native_pytest._set_active_owner(native_pytest.NativeChildFixture(
-                registration=registration,
-                evidence=self.dispatch.get("evidence"),
-            ))
+            native_pytest._set_active_owner(
+                native_pytest.NativeChildFixture(
+                    registration=registration,
+                    evidence=self.dispatch.get("evidence"),
+                )
+            )
         request_context = self.dispatch.get("invocation_contexts_by_node", {}).get(item.nodeid)
         if request_context is not None:
             item.forge_native_invocation = request_context
@@ -2298,11 +2589,15 @@ class _CallReportPlugin:
         self.controlled_observation = {
             "module_file": str(Path(item.module.__file__).resolve()),
             "nodeid": item.nodeid,
-            "input_mount": None if input_options is None else {
+            "input_mount": None
+            if input_options is None
+            else {
                 "destination": input_destination,
                 "readonly": "ro" in input_options and "rw" not in input_options,
             },
-            "cache_mount": None if cache_options is None else {
+            "cache_mount": None
+            if cache_options is None
+            else {
                 "destination": cache_destination,
                 "writable": "rw" in cache_options and "ro" not in cache_options,
             },
@@ -2331,7 +2626,9 @@ class _CallReportPlugin:
                 controlled = self.dispatch.get("controlled_input")
                 try:
                     if isinstance(controlled, Mapping):
-                        relative = Path(filename).resolve().relative_to(Path(controlled["input_destination"]))
+                        relative = (
+                            Path(filename).resolve().relative_to(Path(controlled["input_destination"]))
+                        )
                     else:
                         relative = Path(filename).resolve().relative_to(Path.cwd().resolve())
                 except (OSError, ValueError):
@@ -2364,16 +2661,23 @@ class _CallReportPlugin:
             if isinstance(raised, dict):
                 row["raise_file"] = raised["file"]
                 row["raise_line"] = raised["line"]
-        payload = json.dumps({
-            "run_id": self.dispatch["run_id"],
-            "lease": self.dispatch["name"],
-            "lease_sha256": self.dispatch["sha256"],
-            "slot": self.dispatch["slot"],
-            "reports": self.rows,
-            "teardown_failed": self.teardown_failed,
-        }, sort_keys=True).encode() + b"\n"
+        payload = (
+            json.dumps(
+                {
+                    "run_id": self.dispatch["run_id"],
+                    "lease": self.dispatch["name"],
+                    "lease_sha256": self.dispatch["sha256"],
+                    "slot": self.dispatch["slot"],
+                    "reports": self.rows,
+                    "teardown_failed": self.teardown_failed,
+                },
+                sort_keys=True,
+            ).encode()
+            + b"\n"
+        )
         _publish_record(
-            Path(self.dispatch["evidence"]), payload,
+            Path(self.dispatch["evidence"]),
+            payload,
             {"owner_id": "native-call", "sequence": self.dispatch["slot"]},
         )
         controlled = self.dispatch.get("controlled_input")
@@ -2382,7 +2686,9 @@ class _CallReportPlugin:
             observation = self.controlled_observation or {}
             finish = {
                 "contract_version": "legacy-controlled-1.0" if legacy_controlled else "1.1",
-                "kind": "legacy-controlled-input-finish" if legacy_controlled else "controlled-input-finish",
+                "kind": "legacy-controlled-input-finish"
+                if legacy_controlled
+                else "controlled-input-finish",
                 "run_id": self.dispatch["run_id"],
                 "start_ref": controlled["start_ref"],
                 "lease": self.dispatch["name"],
@@ -2395,9 +2701,12 @@ class _CallReportPlugin:
                 "session_exitstatus": int(exitstatus),
             }
             finish_payload = json.dumps(finish, sort_keys=True).encode() + b"\n"
-            finish_owner = "legacy-controlled-input-finish" if legacy_controlled else "controlled-input-finish"
+            finish_owner = (
+                "legacy-controlled-input-finish" if legacy_controlled else "controlled-input-finish"
+            )
             _publish_record(
-                Path(self.dispatch["evidence"]), finish_payload,
+                Path(self.dispatch["evidence"]),
+                finish_payload,
                 {"owner_id": finish_owner, "sequence": self.dispatch["slot"]},
             )
 
@@ -2409,13 +2718,18 @@ def observe_native_runner(runner, *, binding: Mapping, evidence=None):
 
 def observe_pytest_invocation(execute_pytest, *, binding: Mapping, invocation: Mapping):
     """Append one plugin while retaining every plugin the caller supplied."""
+
     def wrapper(params, **kwargs):
         if "plugins" not in kwargs or kwargs["plugins"] is None:
             supplied = []
         elif isinstance(kwargs["plugins"], (list, tuple)):
             supplied = list(kwargs["plugins"])
         else:
-            raise ValueError(compatibility_diagnostic("unsupported-plugins", context={"shape": type(kwargs["plugins"]).__name__}))
+            raise ValueError(
+                compatibility_diagnostic(
+                    "unsupported-plugins", context={"shape": type(kwargs["plugins"]).__name__}
+                )
+            )
         if any(getattr(plugin, "_forge_native_plugin", False) for plugin in supplied):
             raise ValueError(compatibility_diagnostic("duplicate-plugin", context={}))
         copied = dict(kwargs)
@@ -2423,6 +2737,7 @@ def observe_pytest_invocation(execute_pytest, *, binding: Mapping, invocation: M
         plugin_invocation["stats"] = any(_is_native_stats_collector(plugin) for plugin in supplied)
         copied["plugins"] = [*supplied, _NativePytestPlugin(binding, plugin_invocation)]
         return execute_pytest(params, **copied)
+
     return wrapper
 
 
@@ -2444,6 +2759,7 @@ class _NativePytestPlugin:
         if not self.invocation.get("stats"):
             return
         import code_forge._mutation_native_pytest as native_pytest
+
         label = self.invocation["requests_by_node"].get(item.nodeid)
         if label is None:
             return

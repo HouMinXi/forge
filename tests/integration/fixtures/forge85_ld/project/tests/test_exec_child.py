@@ -11,7 +11,9 @@ def _project_root():
 
 
 def _child_code():
-    return "import sys\nsys.path.insert(0, 'mutants')\nfrom subject import canonical\nvalue = canonical()\n"
+    return (
+        "import sys\nsys.path.insert(0, 'mutants')\nfrom subject import canonical\nvalue = canonical()\n"
+    )
 
 
 def _launch(request_id):
@@ -61,7 +63,7 @@ def test_exec_child():
         assert original.stdout.strip() == "7"
         return
     if selector == "fail":
-        assert False, "forced-fail setup control"
+        raise AssertionError("forced-fail setup control")
 
     request_id = "request-legacy-direct"
     argv, process, receipt_path = _launch(request_id)
@@ -69,24 +71,30 @@ def test_exec_child():
         from code_forge._mutation_native_pytest import complete_child
 
         completion = complete_child(request_id, process=process, receipt_path=receipt_path)
-        _write_observation("stats-observation.json", {
-            "selector": selector,
-            "process_pid": process.pid,
-            "process_returncode": process.returncode,
-            "receipt_path": str(receipt_path),
-            "completion": completion,
-        })
+        _write_observation(
+            "stats-observation.json",
+            {
+                "selector": selector,
+                "process_pid": process.pid,
+                "process_returncode": process.returncode,
+                "receipt_path": str(receipt_path),
+                "completion": completion,
+            },
+        )
         assert completion["value"] == 7
         return
 
     receipt = json.loads(receipt_path.read_text())
-    _write_observation("scheduled-observation.json", {
-        "selector": selector,
-        "process_pid": process.pid,
-        "process_returncode": process.returncode,
-        "receipt_path": str(receipt_path),
-        "receipt": receipt,
-    })
+    _write_observation(
+        "scheduled-observation.json",
+        {
+            "selector": selector,
+            "process_pid": process.pid,
+            "process_returncode": process.returncode,
+            "receipt_path": str(receipt_path),
+            "receipt": receipt,
+        },
+    )
     _require(process.returncode == 0, "child process failed before the arithmetic comparison")
     _require(receipt.get("outcome") == "returned", "child did not return normally")
     _require(receipt.get("exception_type") is None, "child raised before the arithmetic comparison")
@@ -97,12 +105,15 @@ def test_exec_child():
     try:
         assert value == 7
     except AssertionError as exc:
-        _write_observation("scheduled-call-phase.json", {
-            "nodeid": "tests/test_exec_child.py::test_exec_child",
-            "when": "call",
-            "selector": selector,
-            "exception_type": type(exc).__name__,
-            "longrepr": str(exc),
-            "value": value,
-        })
+        _write_observation(
+            "scheduled-call-phase.json",
+            {
+                "nodeid": "tests/test_exec_child.py::test_exec_child",
+                "when": "call",
+                "selector": selector,
+                "exception_type": type(exc).__name__,
+                "longrepr": str(exc),
+                "value": value,
+            },
+        )
         raise

@@ -369,7 +369,9 @@ class MutmutAdapter:
         for path, digest_name in ((target_source, "target_sha256"), (test_source, "test_sha256")):
             entry = entries.get(path)
             if entry is None or entry.digest != declared[digest_name]:
-                raise ValueError("snapshot-mismatch: declared artifact is absent from the input snapshot")
+                raise ValueError(
+                    "snapshot-mismatch: declared artifact is absent from the input snapshot"
+                )
         canonical = canonicalize_native_exec_declaration(declaration)
         evidence_dir = run_directory / "native-evidence"
         if evidence_dir.exists():
@@ -419,7 +421,9 @@ class MutmutAdapter:
         for path_key, digest_key in (("target_source", "target_sha256"), ("test_source", "test_sha256")):
             path = workspace / declared[path_key]
             if path.is_symlink() or not path.is_file() or _sha256_file(path) != declared[digest_key]:
-                raise ValueError("materialized-source-mismatch: declared artifact differs after materialization")
+                raise ValueError(
+                    "materialized-source-mismatch: declared artifact differs after materialization"
+                )
         if declared["target_source"] not in {str(source) for source in sources}:
             raise ValueError("target-mismatch: materialized source is not selected")
 
@@ -463,7 +467,9 @@ class MutmutAdapter:
                 self._verify_registered_materialized(registered, workspace, sources)
             self._write_mutmut_config(target, workspace, sources)
 
-            baseline_control = self._prepare_registered_control(workspace, context, "baseline", registered)
+            baseline_control = self._prepare_registered_control(
+                workspace, context, "baseline", registered
+            )
             baseline, baseline_receipt = self._run_baseline(
                 target, selection, workspace, events_dir, context, baseline_control
             )
@@ -510,7 +516,9 @@ class MutmutAdapter:
                     ),
                 )
 
-            mutmut_receipt = self._run_mutmut(workspace, events_dir, context, target, snapshot, registered)
+            mutmut_receipt = self._run_mutmut(
+                workspace, events_dir, context, target, snapshot, registered
+            )
             receipts.append(mutmut_receipt)
             if (workspace / "native-command.log").is_file():
                 shutil.copy2(workspace / "native-command.log", run_directory / "native-command.log")
@@ -519,7 +527,10 @@ class MutmutAdapter:
                     workspace / "native-evidence", run_directory / "native-evidence", dirs_exist_ok=True
                 )
 
-            if registered is not None and not (workspace / "native-evidence" / "native-result-child-000000.json").is_file():
+            if (
+                registered is not None
+                and not (workspace / "native-evidence" / "native-result-child-000000.json").is_file()
+            ):
                 diagnosis = _artifact(
                     run_directory,
                     "native-incomplete.json",
@@ -616,8 +627,14 @@ class MutmutAdapter:
                 adapter_id=ADAPTER_ID,
                 adapter_version=ADAPTER_VERSION,
                 tool_version=SUPPORTED_MUTMUT_VERSION,
-                run_state=RunState.INCOMPLETE if missing_meta or native_incomplete else RunState.COMPLETE,
-                reason_code="missing-completion" if missing_meta else "native-evidence-incomplete" if native_incomplete else "complete",
+                run_state=RunState.INCOMPLETE
+                if missing_meta or native_incomplete
+                else RunState.COMPLETE,
+                reason_code="missing-completion"
+                if missing_meta
+                else "native-evidence-incomplete"
+                if native_incomplete
+                else "complete",
                 baseline=baseline_record,
                 generation=Generation(
                     inventory_artifact=meta_bundle,
@@ -689,19 +706,29 @@ class MutmutAdapter:
         # The current controlled input binds one immutable source file.
         # Admit its exact declared nodes; never fall back to ordinary argv
         # for a declaration that cannot be represented by this mount.
-        if not isinstance(tests, list) or not tests or not all(isinstance(entry, dict) for entry in tests):
+        if (
+            not isinstance(tests, list)
+            or not tests
+            or not all(isinstance(entry, dict) for entry in tests)
+        ):
             raise ValueError("controlled-input-invalid: registered test list is invalid")
         [declared] = [entry for entry in tests if entry.get("role") == "target"]
         test_source = declared["test_source"]
         nodeid = declared["nodeid"]
         relative = Path(test_source)
-        if relative.is_absolute() or ".." in relative.parts or any(
-            entry["nodeid"].split("::", 1)[0] != test_source
-            or entry["test_source"] != test_source
-            or entry["test_sha256"] != declared["test_sha256"]
-            for entry in tests
+        if (
+            relative.is_absolute()
+            or ".." in relative.parts
+            or any(
+                entry["nodeid"].split("::", 1)[0] != test_source
+                or entry["test_source"] != test_source
+                or entry["test_sha256"] != declared["test_sha256"]
+                for entry in tests
+            )
         ):
-            raise ValueError("controlled-input-invalid: registered nodes must bind one immutable test file")
+            raise ValueError(
+                "controlled-input-invalid: registered nodes must bind one immutable test file"
+            )
         collection_argv = tuple("/input/" + entry["nodeid"] for entry in tests)
         original = workspace / relative
         if not original.is_file():
@@ -709,7 +736,9 @@ class MutmutAdapter:
         source_bytes = original.read_bytes()
         digest = hashlib.sha256(source_bytes).hexdigest()
         if digest != declared.get("test_sha256"):
-            raise ValueError("controlled-input-source-mismatch: registered test digest differs from its declaration")
+            raise ValueError(
+                "controlled-input-source-mismatch: registered test digest differs from its declaration"
+            )
         source_root = workspace / ".forge-controlled-input"
         copied = source_root / relative
         copied.parent.mkdir(parents=True, exist_ok=True)
@@ -721,34 +750,54 @@ class MutmutAdapter:
         python = Path(shutil.which(context.approved_python) or context.approved_python)
         real_prefix = python.resolve().parents[1]
         alias_prefix = Path(os.readlink(python)).parents[1] if python.is_symlink() else real_prefix
-        ro_binds = [(str(source_root), "/input"), (str(python.parents[1]), str(python.parents[1])), (str(real_prefix), str(real_prefix))]
+        ro_binds = [
+            (str(source_root), "/input"),
+            (str(python.parents[1]), str(python.parents[1])),
+            (str(real_prefix), str(real_prefix)),
+        ]
         if str(alias_prefix) != str(real_prefix):
             ro_binds.append((str(real_prefix), str(alias_prefix)))
         return {
             "binding": {
-                "source_root": "/input", "test_source": test_source, "test_sha256": digest,
-                "input_destination": "/input", "cache_path": "/cache", "cache_destination": "/cache",
+                "source_root": "/input",
+                "test_source": test_source,
+                "test_sha256": digest,
+                "input_destination": "/input",
+                "cache_path": "/cache",
+                "cache_destination": "/cache",
                 "pytest_argv": ["/input/" + nodeid],
             },
             "selected_node": nodeid,
             "collection_argv": collection_argv,
             "ro_binds": tuple(ro_binds),
             "rw_binds": ((str(cache), "/cache"),),
-            "host": {"source_root": str(source_root), "cache": str(cache), "bytes": len(source_bytes), "sha256": digest},
+            "host": {
+                "source_root": str(source_root),
+                "cache": str(cache),
+                "bytes": len(source_bytes),
+                "sha256": digest,
+            },
             "evidence_dir": registered["evidence_dir"],
         }
 
     def _write_mutmut_config(
-        self, target: TargetDeclaration, workspace: Path, sources: list[Path], control: dict | None = None
+        self,
+        target: TargetDeclaration,
+        workspace: Path,
+        sources: list[Path],
+        control: dict | None = None,
     ) -> None:
         source_args = ",".join(str(s) for s in sources)
-        test_selection = "\n ".join(control["collection_argv"]) if control is not None else " ".join(target.tests)
+        test_selection = (
+            "\n ".join(control["collection_argv"]) if control is not None else " ".join(target.tests)
+        )
         rootdir = "\n --rootdir=/input" if control is not None else ""
         (workspace / "setup.cfg").write_text(
             "[mutmut]\n"
             "source_paths=%s\n"
             "pytest_add_cli_args=-p %s%s\n"
-            "pytest_add_cli_args_test_selection=%s\n" % (source_args, _PLUGIN_MODULE, rootdir, test_selection),
+            "pytest_add_cli_args_test_selection=%s\n"
+            % (source_args, _PLUGIN_MODULE, rootdir, test_selection),
             encoding="utf-8",
         )
 
@@ -896,18 +945,31 @@ class MutmutAdapter:
         selection_argv = control["collection_argv"] if control is not None else tuple(target.tests)
         rootdir = ("--rootdir=/input",) if control is not None else ()
         argv = (
-            context.approved_python,
-            "-m",
-            "pytest",
-            "-p",
-            _PLUGIN_MODULE,
-            "-q",
-            "-p",
-            "no:cacheprovider",
-        ) + rootdir + selection_argv
+            (
+                context.approved_python,
+                "-m",
+                "pytest",
+                "-p",
+                _PLUGIN_MODULE,
+                "-q",
+                "-p",
+                "no:cacheprovider",
+            )
+            + rootdir
+            + selection_argv
+        )
         if control is not None:
             (control["evidence_dir"] / "registered-controlled-input-baseline.json").write_text(
-                json.dumps({"host": control["host"], "ro_binds": control["ro_binds"], "rw_binds": control["rw_binds"], "binding": control["binding"]}, sort_keys=True) + "\n"
+                json.dumps(
+                    {
+                        "host": control["host"],
+                        "ro_binds": control["ro_binds"],
+                        "rw_binds": control["rw_binds"],
+                        "binding": control["binding"],
+                    },
+                    sort_keys=True,
+                )
+                + "\n"
             )
         code, timed_out, receipt = self._run_sandboxed(
             context,
@@ -968,6 +1030,7 @@ class MutmutAdapter:
             _native_binding_limits,
             _native_binding_roots,
         )
+
         evidence_dir = registered["evidence_dir"]
         issue_native(evidence_dir, "registered", run_dir="/workspace/native-evidence")
         registry_bytes = (evidence_dir / "registry.json").read_bytes()
@@ -993,7 +1056,8 @@ class MutmutAdapter:
             execution_policy_digest=context.execution_policy_digest,
             target_id=target.id,
             producer_registry_ref={
-                "name": "registry.json", "bytes": len(registry_bytes),
+                "name": "registry.json",
+                "bytes": len(registry_bytes),
                 "sha256": hashlib.sha256(registry_bytes).hexdigest(),
             },
         )
@@ -1001,8 +1065,11 @@ class MutmutAdapter:
         roots["project"]["namespace"] = "sandbox"
         roots["project"]["absolute_path"] = "/workspace"
         bound = prepare_native_binding(
-            raw=registered["raw"], launcher="registered", phase_kind="native",
-            context=binding_context, roots=roots,
+            raw=registered["raw"],
+            launcher="registered",
+            phase_kind="native",
+            context=binding_context,
+            roots=roots,
             limits=limits,
         )
         descriptor_bytes = json.dumps(bound["run_descriptor"], sort_keys=True).encode() + b"\n"
@@ -1010,7 +1077,9 @@ class MutmutAdapter:
         if control is not None:
             bound["controlled_input"] = control["binding"]
         issued = issue_native(
-            evidence_dir, "registered", descriptor_bytes=descriptor_bytes,
+            evidence_dir,
+            "registered",
+            descriptor_bytes=descriptor_bytes,
             run_dir="/workspace/native-evidence",
         )
         carried = json.loads(issued["descriptor"])
@@ -1038,33 +1107,62 @@ class MutmutAdapter:
                     target, workspace, self._selected_sources(target, snapshot, workspace), control
                 )
                 (registered["evidence_dir"] / "registered-controlled-input.json").write_text(
-                    json.dumps({"host": control["host"], "ro_binds": control["ro_binds"], "rw_binds": control["rw_binds"], "binding": control["binding"]}, sort_keys=True) + "\n"
+                    json.dumps(
+                        {
+                            "host": control["host"],
+                            "ro_binds": control["ro_binds"],
+                            "rw_binds": control["rw_binds"],
+                            "binding": control["binding"],
+                        },
+                        sort_keys=True,
+                    )
+                    + "\n"
                 )
             self._admit_native(workspace, context, target, snapshot, registered, control)
             projected = workspace / "native-evidence"
             projected.mkdir()
             names = {
-                "registry.json", "lease-native.json",
+                "registry.json",
+                "lease-native.json",
                 "owner-limits-child-000000.json",
                 "issued-native-registered.json",
                 "issued-native-registered-digest-child-000000.json",
                 "descriptor-native-registered.json",
             }
             registry = json.loads((registered["evidence_dir"] / "registry.json").read_text())
-            names.update(ref["name"] for ref in registry.get("leases", []) if isinstance(ref, dict) and isinstance(ref.get("name"), str))
+            names.update(
+                ref["name"]
+                for ref in registry.get("leases", [])
+                if isinstance(ref, dict) and isinstance(ref.get("name"), str)
+            )
             for name in sorted(names):
                 source = (registered["evidence_dir"] / name).read_bytes()
                 (projected / name).write_bytes(source)
-                if hashlib.sha256((projected / name).read_bytes()).hexdigest() != hashlib.sha256(source).hexdigest():
+                if (
+                    hashlib.sha256((projected / name).read_bytes()).hexdigest()
+                    != hashlib.sha256(source).hexdigest()
+                ):
                     raise ValueError("descriptor-mismatch: projected bytes differ")
             descriptor = registered["descriptor"]
-            argv = (context.approved_python, "-m", "code_forge._mutation_native_bootstrap", "native", "--descriptor", descriptor, "--", "run")
+            argv = (
+                context.approved_python,
+                "-m",
+                "code_forge._mutation_native_bootstrap",
+                "native",
+                "--descriptor",
+                descriptor,
+                "--",
+                "run",
+            )
         else:
             argv = (context.approved_python, "-m", "mutmut", "run")
         if control is not None:
             argv = (
-                "/bin/sh", "-c", 'exec "$@" > /workspace/native-command.log 2>&1',
-                "registered-native", *argv,
+                "/bin/sh",
+                "-c",
+                'exec "$@" > /workspace/native-command.log 2>&1',
+                "registered-native",
+                *argv,
             )
         _code, _timed_out, receipt = self._run_sandboxed(
             context,
@@ -1116,7 +1214,8 @@ class MutmutAdapter:
         if registered_run:
             declared_tests = registered["declaration"].get("tests", [])
             targets = [
-                entry for entry in declared_tests
+                entry
+                for entry in declared_tests
                 if isinstance(entry, dict) and entry.get("role") == "target"
             ]
             if len(targets) == 1:
@@ -1140,11 +1239,15 @@ class MutmutAdapter:
                     event_ref = (ref,)
                 if registered_run and exit_code == 1:
                     from code_forge._mutation_native_compat import verified_kill
+
                     normalized = (
                         NormalizedStatus.KILLED
                         if verified_kill(
-                            workspace / "native-evidence", run_id=registered["run_id"],
-                            key=key, exit_code=exit_code, target=declared_target,
+                            workspace / "native-evidence",
+                            run_id=registered["run_id"],
+                            key=key,
+                            exit_code=exit_code,
+                            target=declared_target,
                         )
                         else NormalizedStatus.UNKNOWN
                     )

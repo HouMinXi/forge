@@ -4,6 +4,7 @@ The fixture does not launch or wait itself. The owning test creates the Popen,
 waits for it, and passes that same object back. complete_child reads the
 receipt the child wrote. It does not accept a caller-supplied hit list.
 """
+
 import contextvars
 import copy
 import json
@@ -61,10 +62,16 @@ class NativeChildFixture:
 
     def publish_request(self, path, request_label, *, process, receipt_path):
         """Write the waited child so the stats process can read the same request."""
-        path.write_text(json.dumps({
-            "request": request_label, "pid": process.pid,
-            "returncode": process.returncode, "receipt": str(receipt_path),
-        }))
+        path.write_text(
+            json.dumps(
+                {
+                    "request": request_label,
+                    "pid": process.pid,
+                    "returncode": process.returncode,
+                    "receipt": str(receipt_path),
+                }
+            )
+        )
 
     def load_request(self, path):
         """Read one published request. A second label is a different request."""
@@ -118,7 +125,7 @@ class NativeChildFixture:
 
     def complete_child(self, request_label, *, process, receipt_path=None):
         if not isinstance(process, subprocess.Popen):
-            raise ValueError("wait evidence must be the actual Popen")
+            raise ValueError("wait evidence must be the actual Popen")  # noqa: TRY004 - invalid wait evidence
         if process.poll() is None or not isinstance(process.returncode, int):
             raise ValueError("child has not been waited")
         if not isinstance(process.pid, int) or process.pid <= 0:
@@ -155,12 +162,29 @@ class NativeChildFixture:
         except (ValueError, TypeError) as exc:
             raise ValueError("receipt-mismatch") from exc
         expected_keys = {
-            "version", "kind", "run_id", "invocation_slot", "request_id", "nodeid",
-            "producer_id", "producer_pid", "producer_ppid", "request_descriptor_ref",
-            "observed_selector", "config_readback", "hits", "value", "outcome",
-            "exception_type", "returncode",
+            "version",
+            "kind",
+            "run_id",
+            "invocation_slot",
+            "request_id",
+            "nodeid",
+            "producer_id",
+            "producer_pid",
+            "producer_ppid",
+            "request_descriptor_ref",
+            "observed_selector",
+            "config_readback",
+            "hits",
+            "value",
+            "outcome",
+            "exception_type",
+            "returncode",
         }
-        if set(receipt) != expected_keys or receipt.get("version") != 1 or receipt.get("kind") != "child-complete":
+        if (
+            set(receipt) != expected_keys
+            or receipt.get("version") != 1
+            or receipt.get("kind") != "child-complete"
+        ):
             raise ValueError("receipt-mismatch")
         request = dict(self._registration)
         from mutmut.mutation.trampoline import get_mutant_under_test
@@ -184,7 +208,8 @@ class NativeChildFixture:
             or receipt.get("producer_pid") != process.pid
             or receipt.get("producer_ppid") != os.getpid()
             or receipt.get("request_descriptor_ref") != self._descriptor_ref
-            or receipt.get("config_readback") != self._registration["effective_ref"]["snapshot"]["fields"]
+            or receipt.get("config_readback")
+            != self._registration["effective_ref"]["snapshot"]["fields"]
             or receipt.get("outcome") != "returned"
             or receipt.get("exception_type") is not None
             or type(receipt.get("value")) is not int

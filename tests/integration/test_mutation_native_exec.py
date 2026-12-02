@@ -21,10 +21,7 @@ class TestNativeExecCourse:
         assert native.is_absolute() and native.is_file()
         assert sys.version_info[:2] == (3, 14)
         assert native.resolve() != Path(sys.executable).resolve()
-        assert (
-            hashlib.sha256(native.read_bytes()).hexdigest()
-            == os.environ["FORGE85_LD_NATIVE_SHA256"]
-        )
+        assert hashlib.sha256(native.read_bytes()).hexdigest() == os.environ["FORGE85_LD_NATIVE_SHA256"]
         assert (
             hashlib.sha256(Path(sys.executable).read_bytes()).hexdigest()
             == os.environ["FORGE85_LD_OUTER_SHA256"]
@@ -72,9 +69,7 @@ class TestNativeExecCourse:
         root = run / "project"
         obs = root / "observations"
         stats = json.loads((obs / "preserved/mutmut-stats.json").read_bytes())
-        assert stats["tests_by_mangled_function_name"] == {
-            "subject.x_canonical": [node]
-        }
+        assert stats["tests_by_mangled_function_name"] == {"subject.x_canonical": [node]}
         meta = json.loads((obs / "preserved/subject.py.meta").read_bytes())
         assert meta["exit_code_by_key"] == {key: 1}
         scheduled = json.loads((obs / "scheduled-observation.json").read_bytes())
@@ -83,10 +78,7 @@ class TestNativeExecCourse:
         assert scheduled["receipt"]["value"] == 8
         call = json.loads((obs / "scheduled-call-phase.json").read_bytes())
         assert (call["nodeid"], call["when"], call["selector"]) == (node, "call", key)
-        assert (
-            call["exception_type"] == "AssertionError"
-            and call["longrepr"] == "assert 8 == 7"
-        )
+        assert call["exception_type"] == "AssertionError" and call["longrepr"] == "assert 8 == 7"
         recovered = subprocess.run(
             [str(native), "-B", "-m", "pytest", "-q", "-p", "no:cacheprovider", node],
             env=env,
@@ -101,9 +93,7 @@ class TestNativeExecCourse:
 
         # Same target, node, and engine, with one benign failure at call time.
         template = tmp_path / "missing-data-template"
-        shutil.copytree(
-            assets / "project", template, ignore=shutil.ignore_patterns("__pycache__")
-        )
+        shutil.copytree(assets / "project", template, ignore=shutil.ignore_patterns("__pycache__"))
         test_file = template / "tests/test_exec_child.py"
         test_text = test_file.read_text()
         anchor = '    value = receipt["value"]\n    try:'
@@ -115,9 +105,7 @@ class TestNativeExecCourse:
                 '    Path("fixture-input-not-present.txt").read_text()\n    try:',
             )
         )
-        assert (template / "subject.py").read_bytes() == (
-            root / "subject.py"
-        ).read_bytes()
+        assert (template / "subject.py").read_bytes() == (root / "subject.py").read_bytes()
         missing = tmp_path / "missing-data"
         missing_result = tmp_path / "missing-result.json"
         subprocess.run(
@@ -150,9 +138,7 @@ class TestNativeExecCourse:
         missing_stats = json.loads(
             (missing_project / "observations/preserved/mutmut-stats.json").read_bytes()
         )
-        assert missing_stats["tests_by_mangled_function_name"] == {
-            "subject.x_canonical": [node]
-        }
+        assert missing_stats["tests_by_mangled_function_name"] == {"subject.x_canonical": [node]}
         assert not (missing_project / "observations/scheduled-call-phase.json").exists()
         for project, exception, kind in (
             (root, "AssertionError", "assertion"),
@@ -173,10 +159,7 @@ class TestNativeExecCourse:
             )
         assert not missing_report["evidence"]["completed_measurement"]
         assert missing_report["evidence"]["inventory"] == {}
-        assert any(
-            "mutation kill is not verified" in err
-            for err in missing_report["infra_errors"]
-        )
+        assert any("mutation kill is not verified" in err for err in missing_report["infra_errors"])
 
     def test_lx(self, tmp_path):
         native, env, assets = _route_inputs()
@@ -206,27 +189,21 @@ class TestNativeExecCourse:
             assert result["inventory"] == {_KEY: "killed"}
             assert not _read(root / "LX-exit-observation.json")["identity_remaining"]
             launch = _read(root / "LX-launch-observation.json")
-            assert (
-                launch["ambient_value_at_subprocess_launch"]
-                == "{this is not a declaration"
-            )
+            assert launch["ambient_value_at_subprocess_launch"] == "{this is not a declaration"
             observed = launch["expected_hashes"]
             if arm == "absent":
                 assert observed and all(value is None for value in observed.values())
                 assert not list((root / "project").rglob("descriptor-*.json"))
                 continue
             raw = (root / "declaration.json").read_bytes().removesuffix(b"\n")
-            assert (
-                observed["native_exec_expected_raw_sha256"]
-                == hashlib.sha256(raw).hexdigest()
-            )
+            assert observed["native_exec_expected_raw_sha256"] == hashlib.sha256(raw).hexdigest()
             project = root / "project"
-            (descriptor_path,) = project.glob(".forge-native-evidence-*/descriptor-native-legacy-detached.json")
+            (descriptor_path,) = project.glob(
+                ".forge-native-evidence-*/descriptor-native-legacy-detached.json"
+            )
             descriptor = _read(descriptor_path)
             assert descriptor["launcher"] == "legacy-detached"
-            _assert_value_failure(
-                _read(project / "observations/scheduled-call-phase.json")
-            )
+            _assert_value_failure(_read(project / "observations/scheduled-call-phase.json"))
 
     def test_ra(self, tmp_path):
         native, env, assets = _route_inputs()
@@ -234,24 +211,17 @@ class TestNativeExecCourse:
         for arm, script in (("value", "ra.py"), ("missing-file", "ra_missing.py")):
             root = tmp_path / arm
             root.mkdir()
-            _run_route(
-                assets / "routes" / script, env, tmp_path, arm, root, fixture, native
-            )
+            _run_route(assets / "routes" / script, env, tmp_path, arm, root, fixture, native)
             result = _read(root / "result.json")
             assert result["baseline"]["state"] == "passed"
             assert result["baseline"]["test_count"] == 1
-            assert (
-                result["cleanup"]["owned_group_empty"]
-                and result["cleanup"]["owned_mounts_removed"]
-            )
+            assert result["cleanup"]["owned_group_empty"] and result["cleanup"]["owned_mounts_removed"]
             assert not result["cleanup"]["errors"]
             [mutant] = result["outcomes"]
             assert mutant["mutant_id"] == _KEY and mutant["native_status"] == "killed"
             observed = root / "preserved"
             stats = _read(observed / "mutmut-stats.json")
-            assert stats["tests_by_mangled_function_name"] == {
-                "subject.x_canonical": [_NODE]
-            }
+            assert stats["tests_by_mangled_function_name"] == {"subject.x_canonical": [_NODE]}
             assert _read(observed / "subject.py.meta")["exit_code_by_key"] == {_KEY: 1}
             child = _read(observed / "scheduled-observation.json")
             assert child["selector"] == _KEY and child["process_returncode"] == 0
@@ -263,8 +233,7 @@ class TestNativeExecCourse:
                 )
                 assert mutant["normalized_status"] == "unknown"
                 event = _read(
-                    root
-                    / "state/runs/ra-arithmetic/native-evidence/native-call-child-000001.json"
+                    root / "state/runs/ra-arithmetic/native-evidence/native-call-child-000001.json"
                 )
                 assert event["reports"] == [
                     {
@@ -276,15 +245,10 @@ class TestNativeExecCourse:
                 ]
                 assert not (observed / "scheduled-call-phase.json").exists()
                 continue
-            assert (
-                result["run_state"] == "complete"
-                and mutant["normalized_status"] == "killed"
-            )
+            assert result["run_state"] == "complete" and mutant["normalized_status"] == "killed"
             assert not result["infrastructure_errors"]
             _assert_value_failure(_read(observed / "scheduled-call-phase.json"))
-            assert (root / "fixture/subject.py").read_bytes() == (
-                fixture / "subject.py"
-            ).read_bytes()
+            assert (root / "fixture/subject.py").read_bytes() == (fixture / "subject.py").read_bytes()
             recovered = subprocess.run(
                 [
                     str(native),
@@ -332,10 +296,7 @@ def _route_inputs():
     assert sys.version_info[:2] == (3, 14)
     assert native.resolve() != Path(sys.executable).resolve()
     for name, path in (("NATIVE", native), ("OUTER", Path(sys.executable))):
-        assert (
-            hashlib.sha256(path.read_bytes()).hexdigest()
-            == os.environ[f"FORGE85_LD_{name}_SHA256"]
-        )
+        assert hashlib.sha256(path.read_bytes()).hexdigest() == os.environ[f"FORGE85_LD_{name}_SHA256"]
     env = dict(os.environ)
     for name in (
         "MUTANT_UNDER_TEST",
@@ -378,9 +339,7 @@ def test_registered_node_attribution(tmp_path, arm, target_first):
     root = tmp_path / arm
     root.mkdir()
     fixture = assets / "forge85_ld/project"
-    _run_route(
-        assets / "routes/ra_nodes.py", env, tmp_path, arm, root, fixture, native, arm
-    )
+    _run_route(assets / "routes/ra_nodes.py", env, tmp_path, arm, root, fixture, native, arm)
     result = _read(root / "result.json")
     assert result["baseline"]["state"] == "passed", result
     assert result["baseline"]["test_count"] == (1 if arm == "single" else 2)
@@ -389,16 +348,10 @@ def test_registered_node_attribution(tmp_path, arm, target_first):
     assert not result["cleanup"]["errors"]
 
     sibling = "tests/test_exec_child.py::test_no_target"
-    nodes = (
-        [_NODE]
-        if arm == "single"
-        else ([_NODE, sibling] if target_first else [sibling, _NODE])
-    )
+    nodes = [_NODE] if arm == "single" else ([_NODE, sibling] if target_first else [sibling, _NODE])
     evidence = root / "state/runs/ra-arithmetic/native-evidence"
     reports = _read(evidence / "native-call-child-000000.json")["reports"]
-    assert [(row["nodeid"], row["outcome"]) for row in reports] == [
-        (node, "passed") for node in nodes
-    ]
+    assert [(row["nodeid"], row["outcome"]) for row in reports] == [(node, "passed") for node in nodes]
     observed = root / "preserved"
     if arm != "single":
         assert _read(observed / "sibling-observation.json") == {"ran": True}
@@ -423,9 +376,7 @@ def test_registered_node_attribution(tmp_path, arm, target_first):
         )
         return
 
-    assert _read(stats)["tests_by_mangled_function_name"] == {
-        "subject.x_canonical": [_NODE]
-    }
+    assert _read(stats)["tests_by_mangled_function_name"] == {"subject.x_canonical": [_NODE]}
     assert meta == {_KEY: 1}
     submit = _read(evidence / "native-submit-child-000000.json")
     assert (submit["mutant_name"], submit["tests"]) == (_KEY, [_NODE])

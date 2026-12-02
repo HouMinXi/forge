@@ -3576,7 +3576,9 @@ def test_legacy_baseline_retry_owns_a_new_slot_and_separate_runs(tmp_path, monke
     monkeypatch.setattr(mutation, "_run_baseline_guard", guard)
     for _ in range(2):
         assert mutation.run_mutation(
-            ["subject.py"], [sys.executable, "-m", "pytest"], cwd=project,
+            ["subject.py"],
+            [sys.executable, "-m", "pytest"],
+            cwd=project,
             _native_exec_declaration=_raw(declaration),
         ) == ([], [])
 
@@ -3586,9 +3588,10 @@ def test_legacy_baseline_retry_owns_a_new_slot_and_separate_runs(tmp_path, monke
         path, admission, registry = first
         assert path == retry[0] and registry == retry[2]
         assert admission["run_id"] == retry[1]["run_id"]
-        assert admission["baseline_pytest_producer_lease_ref"] != retry[1][
-            "baseline_pytest_producer_lease_ref"
-        ]
+        assert (
+            admission["baseline_pytest_producer_lease_ref"]
+            != retry[1]["baseline_pytest_producer_lease_ref"]
+        )
         assert (path / "issued-pytest-00-child-000000.json").is_file()
         assert (path / "issued-pytest-01-child-000000.json").is_file()
     assert attempts[0][1]["run_id"] != attempts[2][1]["run_id"]
