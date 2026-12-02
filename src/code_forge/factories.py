@@ -856,6 +856,18 @@ def build_l1_provider(
                 # which repeat for the same pass across rounds. The report view
                 # reads this list; a reloaded state does not have it, so a
                 # record that only matches by id and fingerprint is not dropped.
+                # Only a transport exception supplies a wire HTTP status.
+                # An exit code, backend output, or log text alone is not provenance.
+                from urllib.error import HTTPError
+
+                cause = pr.__cause__
+                http_status = (
+                    cause.code
+                    if type(cause) is HTTPError
+                    and type(cause.code) is int
+                    and cause.code == pr.exit_code
+                    else None
+                )
                 call.host_captures.append(
                     {
                         "id": all_candidates[-1].id,
@@ -863,6 +875,7 @@ def build_l1_provider(
                         "kind": pr.kind if type(pr.kind) is str else "",
                         "description": all_candidates[-1].description,
                         "is_timeout": all_candidates[-1].is_timeout,
+                        "http_status": http_status,
                     }
                 )
                 if breaker is not None:

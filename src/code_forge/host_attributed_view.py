@@ -16,6 +16,29 @@ _INTERRUPT_FILES = {"<llm-invoke>"}
 _RECEIPT_FILE = "<receipt-evidence>"
 
 
+# Scoped to the three responses exercised through the provider transport.
+_HTTP_INTERRUPTS = frozenset({401, 429, 503})
+
+
+def captured_interrupt_matches(capture: dict, status: str) -> bool:
+    """Match a current host capture to the observed pass completion status."""
+    if type(capture) is not dict or type(capture.get("kind")) is not str:
+        return False
+    if status == "timeout":
+        return capture["kind"] == "" and capture.get("is_timeout") is True
+    if status != "error":
+        return False
+    if capture["kind"] == "no_json":
+        return True
+    code = capture.get("http_status")
+    return (
+        capture["kind"] == ""
+        and capture.get("is_timeout") is False
+        and type(code) is int
+        and code in _HTTP_INTERRUPTS
+    )
+
+
 def _interrupt_shape(finding: StateFinding) -> bool:
     return (
         type(finding.id) is str
@@ -69,14 +92,10 @@ def _captured_indices(findings: list[StateFinding], captured: list[dict]) -> set
     """
     chosen: set[int] = set()
     for capture in captured:
-        if type(capture) is not dict or type(capture.get("kind")) is not str:
-            continue
-        # Only a response with no JSON, or a plain timeout, leaves the
-        # product count. A connect timeout, an HTTP error and an unexpected
-        # host exception stay where they are.
-        kind = capture["kind"]
-        plain_timeout = kind == "" and capture.get("is_timeout") is True
-        if kind != "no_json" and not plain_timeout:
+        if not (
+            captured_interrupt_matches(capture, "error")
+            or captured_interrupt_matches(capture, "timeout")
+        ):
             continue
         hits = [
             index

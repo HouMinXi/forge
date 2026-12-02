@@ -875,3 +875,36 @@ def test_earned_credit_and_live_attribution_agree(
     assert mcp["host_attribution"] == expected
     assert mcp["findings_count"] == legacy_count
     assert mcp["verdict"] == verdict
+
+
+@pytest.mark.parametrize(
+    ("code", "cause_code", "attributed"),
+    [
+        (401, 401, True),
+        (429, 429, True),
+        (503, 503, True),
+        (401, None, False),
+        (401, 429, False),
+        (403, 403, False),
+    ],
+    ids=["401", "429", "503", "exit-code-only", "mismatched-cause", "out-of-scope"],
+)
+def test_ci_http_attribution_requires_matching_transport_status(
+    monkeypatch, code, cause_code, attributed
+):
+    from urllib.error import HTTPError
+
+    from code_forge.llm_invoke import LLMInvokeError
+
+    def fixture_error(_case):
+        error = LLMInvokeError("provider HTTP 401 in the displayed text", exit_code=code)
+        if cause_code is not None:
+            error.__cause__ = HTTPError("http://127.0.0.1/", cause_code, "fixture", None, None)
+        return error
+
+    monkeypatch.setattr(_harness, "_acquisition_error", fixture_error)
+    verdict, report, findings = _ci_round("http-401")
+    assert verdict == "FAIL"
+    assert len(findings) == 2
+    assert report["product_count"] == (0 if attributed else 2)
+    assert len(report["interrupts"]) == len(report["receipt_blocks"]) == int(attributed)
