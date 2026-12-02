@@ -62,7 +62,14 @@ _BEHAVIOURAL_CLAIM_PATTERNS = (
     r"(?:[a-z][\w]*\.[\w.]+|[a-z][a-z0-9_]{2,})"
     r"\b[^.!?\n]{0,60}?"
     r"\b(?:registers|is registered|inherits from|implements|"
-    r"is a subclass|subclasses|coerces|promotes|deprecat\w+)\b",
+    r"is a subclass|subclasses|coerces|promotes|deprecates?|deprecating)\b",
+    # Unlike "deprecates", "deprecated" can qualify a noun anywhere in
+    # a sentence ("the deprecated label"). Require a predicate with an
+    # external-looking subject, not merely a nearby adjective.
+    r"(?<![\w.])(?!this\b|the\b|it\b|self\b|cls\b|_)"
+    r"(?:[a-z][\w]*\.[\w.]+|[a-z][a-z0-9_]{2,})"
+    r"[ \t]+(?:(?:has|have|had|is|are|was|were|will)[ \t]+)?"
+    r"(?:[a-z]{2,}ly[ \t]+)?deprecated\b",
     # Behavioural verbs that are also common in ordinary logic claims.
     # A dotted subject is enough on its own -- "requests.Session returns
     # a new pool" is unambiguously about a library.

@@ -41,6 +41,17 @@ DIFF_CLAIM = (
 )
 
 
+CLICK_TRANSLATION_CLAIM = (
+    "[expert] In format_help_text, when self.deprecated is set but the help text is empty, "
+    "the deprecated label is used unconditionally as the text without being wrapped in _() "
+    "for translation. Previously the label path went through the same f-string; now the "
+    "empty-text branch emits `label` raw. If _format_deprecated_label does not perform its "
+    "own gettext lookup, non-empty help gets a translatable string while empty help emits an "
+    "untranslated label, an i18n inconsistency introduced by this ternary. Verify "
+    "_format_deprecated_label localizes internally or wrap it here as well."
+)
+
+
 def _finding(description: str) -> StateFinding:
     f = StateFinding.__new__(StateFinding)
     f.file = "analyze_matrix.py"
@@ -213,6 +224,31 @@ class TestFalsifierIntegration:
         """
         got = self._run({"verdict": "DISMISSED", "reasoning": "not real"}, NUMPY_CLAIM)
         assert got == Disposition.UNCERTAIN
+
+    def test_click_label_dismissal_does_not_need_a_library_receipt(self):
+        # Click #3509: the old and new code interpolate the same helper result.
+        # The original finding says "the deprecated label", not that a library
+        # deprecates something. The host must not turn this dismissal uncertain.
+        response = {
+            "verdict": "DISMISSED",
+            "reasoning": "Both versions use the same label helper; the diff did not remove label translation.",
+        }
+        assert self._run(response, CLICK_TRANSLATION_CLAIM) is Disposition.DISMISSED
+
+    def test_external_deprecation_claim_still_needs_host_evidence(self):
+        for description in (
+            "aiohttp deprecates the sync client",
+            "aiohttp no longer deprecates the sync client",
+            "boto3 has deprecated the resource interface",
+            "pandas.DataFrame.append is deprecated",
+        ):
+            for verdict in ("CONFIRMED", "DISMISSED"):
+                response = {
+                    "verdict": verdict,
+                    "reasoning": "checked",
+                    "receipt": {"command": "not executed", "output": "model only"},
+                }
+                assert self._run(response, description) is Disposition.UNCERTAIN
 
     def test_ordinary_findings_are_untouched(self):
         got = self._run({"verdict": "CONFIRMED", "reasoning": "real"}, DIFF_CLAIM)
