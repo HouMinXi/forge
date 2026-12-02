@@ -15,7 +15,6 @@ import json
 import math
 import os
 import platform
-import pytest
 import re
 import stat
 import sys
@@ -68,10 +67,10 @@ def measure_native_artifacts(python: Path, native_root: Path) -> dict:
     }
 
 
-def measure_registered_installation(python: Path) -> dict:
+def measure_native_installation(python: Path) -> dict:
     """Find the supported venv layout without executing an interpreter outside its sandbox."""
     if not python.is_absolute() or python.parent.name != "bin":
-        _refuse("artifact-mismatch", "registered interpreter is not an absolute venv entry")
+        _refuse("artifact-mismatch", "interpreter is not an absolute venv entry")
     prefix = python.parent.parent
     candidates = {
         path.resolve()
@@ -79,7 +78,7 @@ def measure_registered_installation(python: Path) -> dict:
         if (path / "__init__.py").is_file()
     }
     if len(candidates) != 1:
-        _refuse("artifact-mismatch", "registered mutmut installation is missing or ambiguous")
+        _refuse("artifact-mismatch", "mutmut installation is missing or ambiguous")
     (native_root,) = candidates
     return measure_native_artifacts(python, native_root)
 
@@ -97,12 +96,23 @@ def registered_owner_limits(run_id: str, *, memory_mb: int, pids: int,
     }) + b"\n"
 
 
-def publish_registered_owner_limits(evidence: Path, payload: bytes) -> dict:
+def legacy_owner_limits(run_id: str, *, address_space_bytes: int,
+                        max_children: int, timeout: int) -> bytes:
+    """Record the actual legacy owner budget without inventing cgroup limits."""
+    return _json_bytes({
+        "run_id": run_id,
+        "address_space_bytes": address_space_bytes,
+        "max_children": max_children,
+        "timeout_seconds": timeout,
+    }) + b"\n"
+
+
+def publish_native_owner_limits(evidence: Path, payload: bytes) -> dict:
     _publish_record(evidence, payload, {"owner_id": "owner-limits", "sequence": 0})
     return _file_ref(_OWNER_LIMITS_NAME, payload)
 
 
-def verify_registered_launch_artifacts(descriptor: Mapping, evidence: Path) -> None:
+def verify_native_launch_artifacts(descriptor: Mapping, evidence: Path) -> None:
     """Re-read installed artifacts inside the real native process before CLI or target work."""
     import importlib.util
 
@@ -122,14 +132,19 @@ def verify_registered_launch_artifacts(descriptor: Mapping, evidence: Path) -> N
     if len(payload) > 1024 or ref != _file_ref(_OWNER_LIMITS_NAME, payload):
         _refuse("artifact-mismatch", "owner limits digest")
     record = json.loads(payload)
-    expected = {"run_id", "memory_mb", "pids", "workspace_mb", "process_headroom_mb", "timeout_seconds"}
+    registered = descriptor["launcher"] == "registered"
+    expected = {"run_id", "timeout_seconds"}
+    if registered:
+        expected.update(("memory_mb", "pids", "workspace_mb", "process_headroom_mb"))
+    else:
+        expected.update(("address_space_bytes", "max_children"))
     if not isinstance(record, dict) or set(record) != expected or record["run_id"] != descriptor["run_id"]:
         _refuse("artifact-mismatch", "owner limits run identity or fields")
     for key in expected - {"run_id"}:
         minimum = 0 if key == "process_headroom_mb" else 1
         if type(record[key]) is not int or record[key] < minimum:
             _refuse("artifact-mismatch", "invalid owner limits value")
-    if record["memory_mb"] < record["workspace_mb"] + record["process_headroom_mb"]:
+    if registered and record["memory_mb"] < record["workspace_mb"] + record["process_headroom_mb"]:
         _refuse("artifact-mismatch", "invalid owner memory headroom")
 
 
@@ -2196,6 +2211,11 @@ def _arm_pytest_hook():
         raise RuntimeError("pytest hook already armed")
     original = pytest.main
 
+    class OrderedCallReportPlugin(_CallReportPlugin):
+        @pytest.hookimpl(trylast=True)
+        def pytest_runtest_teardown(self, item):
+            super().pytest_runtest_teardown(item)
+
     def hooked(args=None, plugins=None):
         current = _dispatch
         if current is None:
@@ -2218,7 +2238,7 @@ def _arm_pytest_hook():
             "pid": os.getpid(), "pytest": pytest.__file__,
         }))
         supplied = [] if plugins is None else list(plugins)
-        supplied.append(_CallReportPlugin(current))
+        supplied.append(OrderedCallReportPlugin(current))
         return original(args, supplied)
 
     _pytest_original = original
@@ -2288,7 +2308,6 @@ class _CallReportPlugin:
             },
         }
 
-    @pytest.hookimpl(trylast=True)
     def pytest_runtest_teardown(self, item):
         import code_forge._mutation_native_pytest as native_pytest
 

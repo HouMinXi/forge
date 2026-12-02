@@ -957,9 +957,9 @@ class MutmutAdapter:
 
         from code_forge._mutation_native_compat import (
             issue_native,
-            measure_registered_installation,
+            measure_native_installation,
             prepare_native_binding,
-            publish_registered_owner_limits,
+            publish_native_owner_limits,
             registered_owner_limits,
             validate_native_binding,
         )
@@ -973,7 +973,7 @@ class MutmutAdapter:
         registry_bytes = (evidence_dir / "registry.json").read_bytes()
         registry = json.loads(registry_bytes)
         binding_context = _native_binding_context("native")
-        binding_context.update(measure_registered_installation(Path(context.approved_python)))
+        binding_context.update(measure_native_installation(Path(context.approved_python)))
         payload = registered_owner_limits(
             registry["run_id"],
             memory_mb=context.memory_mb,
@@ -983,7 +983,7 @@ class MutmutAdapter:
             timeout=target.budget.total_seconds,
         )
         limits = _native_binding_limits()
-        limits["owner_limits_ref"] = publish_registered_owner_limits(evidence_dir, payload)
+        limits["owner_limits_ref"] = publish_native_owner_limits(evidence_dir, payload)
         binding_context.update(
             run_id=registry["run_id"],
             reviewed_source_id=snapshot.reviewed_source_id,

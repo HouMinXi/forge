@@ -252,6 +252,28 @@ def test_host_adapter_import_does_not_require_pytest():
     assert result.returncode == 0, result.stdout + result.stderr
 
 
+def test_legacy_mutation_declaration_can_be_absent_without_pytest():
+    result = subprocess.run(
+        [
+            sys.executable,
+            "-I",
+            "-B",
+            "-c",
+            "import sys; sys.path.insert(0, sys.argv[1]); sys.modules['pytest'] = None; "
+            "from code_forge._mutation_native_compat import validate_native_exec_declaration; "
+            "from code_forge.mutation import _declared_command; "
+            "assert validate_native_exec_declaration(None) is None; "
+            "command = ['python', '-m', 'mutmut', 'run']; "
+            "assert _declared_command(command, None, 'native', 'legacy-direct') is command",
+            SRC,
+        ],
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
 def test_subtest_failure_kind_controls_mutation_outcome(tmp_path):
     from code_forge.mutation_engines.adapters.python_mutmut import _map_outcome
     from code_forge.mutation_engines.schemas import NormalizedStatus

@@ -1449,7 +1449,9 @@ def _declared_interpreter_identity(command, *, cwd, env):
     raise ValueError("interpreter-unmeasurable: declared native interpreter cannot be resolved")
 
 
-def _declared_command(command, declaration, phase, launcher, *, cwd=None, env=None, controlled=None):
+def _declared_command(
+    command, declaration, phase, launcher, *, cwd=None, env=None, controlled=None, owner_budget=None,
+):
     """Keep the old command unless a validated declaration selects bootstrap."""
     if declaration is None:
         return command
@@ -1466,25 +1468,40 @@ def _declared_command(command, declaration, phase, launcher, *, cwd=None, env=No
         from code_forge._mutation_native_compat import issue_baseline
         issued = issue_baseline(_baseline_evidence(), slot=_baseline_slot())["descriptor"]
     elif phase == "native":
-        from code_forge._mutation_native_compat import issue_native, prepare_native_binding
+        from code_forge._mutation_native_compat import (
+            issue_native,
+            legacy_owner_limits,
+            measure_native_installation,
+            prepare_native_binding,
+            publish_native_owner_limits,
+        )
+
+        if owner_budget is None:
+            raise ValueError("artifact-mismatch: legacy native owner budget is unavailable")
         entrypoint, interpreter_digest = _declared_interpreter_identity(command, cwd=cwd, env=env)
-        issued = json.loads(issue_native(_native_evidence(), launcher)["descriptor"])
+        measured = measure_native_installation(Path(entrypoint))
+        if measured["interpreter_digest"] != interpreter_digest:
+            raise ValueError("artifact-mismatch: legacy interpreter changed during measurement")
+        evidence_dir = _native_evidence()
+        issued = json.loads(issue_native(evidence_dir, launcher)["descriptor"])
+        limits = _native_binding_limits()
+        owner_bytes = legacy_owner_limits(issued["run_id"], **owner_budget)
+        limits["owner_limits_ref"] = publish_native_owner_limits(evidence_dir, owner_bytes)
         roots = _native_binding_roots()
         if controlled is not None:
             roots["project"]["namespace"] = "sandbox"
             roots["project"]["absolute_path"] = "/workspace"
             roots["evidence"]["namespace"] = "sandbox"
             roots["evidence"]["absolute_path"] = "/workspace/evidence"
-        binding_context = _native_binding_context(phase, interpreter_digest=interpreter_digest)
-        if controlled is not None:
-            binding_context.update(
-                run_id=issued["run_id"],
-                producer_registry_ref=issued["producer_registry_ref"],
-            )
+        binding_context = _native_binding_context(phase)
+        binding_context.update(
+            measured,
+            run_id=issued["run_id"],
+            producer_registry_ref=issued["producer_registry_ref"],
+        )
         bound = prepare_native_binding(
             raw=declaration, launcher=launcher, phase_kind=phase,
-            context=binding_context, roots=roots,
-            limits=_native_binding_limits(),
+            context=binding_context, roots=roots, limits=limits,
         )
         if controlled is not None:
             bound["controlled_input"] = controlled["binding"]
@@ -1902,6 +1919,11 @@ def _run_mutation(
                     cwd=repo_root,
                     env=run_env,
                     controlled=controlled_native,
+                    owner_budget={
+                        "address_space_bytes": address_space,
+                        "max_children": children,
+                        "timeout": timeout,
+                    },
                 ),
                 capture_output=True,
                 text=True,

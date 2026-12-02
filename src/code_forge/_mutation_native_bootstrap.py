@@ -195,18 +195,17 @@ def _run_native(*, descriptor, tail, publish=None):
     from pathlib import Path
     from code_forge._mutation_native_compat import (
         apply_requested_native_config, select_requested_native_config,
-        verify_registered_launch_artifacts,
+        verify_native_launch_artifacts,
     )
     parsed = json.loads(descriptor)
     binding = parsed["binding"]
     config_binding = {key: binding[key] for key in ("native_exec_raw", "run_descriptor")}
     run_descriptor = binding["run_descriptor"]
-    if run_descriptor["launcher"] == "registered":
-        try:
-            verify_registered_launch_artifacts(run_descriptor, Path(parsed["run_dir"]))
-        except (OSError, ValueError) as exc:
-            print(f"registered artifact admission refused: {exc}", file=sys.stderr)
-            return 3
+    try:
+        verify_native_launch_artifacts(run_descriptor, Path(parsed["run_dir"]))
+    except (OSError, ValueError) as exc:
+        print(f"native artifact admission refused: {exc}", file=sys.stderr)
+        return 3
     root = Path(run_descriptor["roots"]["project"]["absolute_path"])
     selected, _snapshot, _candidates = select_requested_native_config(project_root=root, binding=config_binding)
     if binding["run_descriptor"]["launcher"] == "registered":
