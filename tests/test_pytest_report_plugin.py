@@ -250,3 +250,59 @@ def test_host_adapter_import_does_not_require_pytest():
         timeout=30,
     )
     assert result.returncode == 0, result.stdout + result.stderr
+
+
+def test_subtest_failure_kind_controls_mutation_outcome(tmp_path):
+    from code_forge.mutation_engines.adapters.python_mutmut import _map_outcome
+    from code_forge.mutation_engines.schemas import NormalizedStatus
+
+    key = "x_calc.add__mutmut_2"
+    cases = [
+        (
+            "strict-xpass",
+            "import pytest\n@pytest.mark.xfail(strict=True)\ndef test_value():\n    pass\n",
+            0,
+            1,
+            NormalizedStatus.UNKNOWN,
+        ),
+    ]
+    import pytest
+
+    if hasattr(pytest, "SubtestReport"):
+        cases += [
+            (
+                "assertion",
+                "def test_value(subtests):\n    with subtests.test():\n        assert 7 == 8\n",
+                1,
+                0,
+                NormalizedStatus.KILLED,
+            ),
+            (
+                "missing-file",
+                "def test_value(subtests, tmp_path):\n    with subtests.test():\n"
+                "        (tmp_path / 'missing.txt').read_text()\n",
+                0,
+                1,
+                NormalizedStatus.UNKNOWN,
+            ),
+            (
+                "outer-error-after-subtest",
+                "def test_value(subtests, tmp_path):\n"
+                "    with subtests.test():\n        assert 7 == 8\n"
+                "    (tmp_path / 'missing.txt').read_text()\n",
+                1,
+                1,
+                NormalizedStatus.UNKNOWN,
+            ),
+        ]
+
+    for name, source, assertions, errors, expected in cases:
+        suite = tmp_path / name
+        suite.mkdir()
+        _write(suite, "test_value.py", source)
+        events = suite / "events"
+        result = _run_pytest(suite, events, mutant=key)
+        assert result.returncode == 1, result.stdout + result.stderr
+        event = _read_event(events, mutant=key)
+        assert (event["failed_assertions"], event["call_errors"]) == (assertions, errors), name
+        assert _map_outcome(result.returncode, event, "run-t", key) is expected, name

@@ -44,6 +44,7 @@ class _Recorder:
         self.executed = 0
         self.failed_assertions = 0
         self.call_errors = 0
+        self.failed_subtests_by_node: dict[str, int] = {}
         self.setup_errors = 0
         self.teardown_errors = 0
         self.collection_errors = 0
@@ -127,6 +128,17 @@ class _Hooks:
             return
         if report.when == "call":
             recorder.executed += 1
+            if getattr(report, "_forge_is_subtest", False):
+                if report.failed:
+                    count = recorder.failed_subtests_by_node.get(report.nodeid, 0)
+                    recorder.failed_subtests_by_node[report.nodeid] = count + 1
+            else:
+                count = recorder.failed_subtests_by_node.pop(report.nodeid, 0)
+                if count and report.failed and getattr(report, "_forge_originally_passed", False):
+                    suffix = "s" if count > 1 else ""
+                    if report.longrepr == f"contains {count} failed subtest{suffix}":
+                        # Pytest already reported each failed subtest.
+                        return
             if report.failed:
                 if getattr(report, "_forge_failed_assertion", False):
                     recorder.failed_assertions += 1
@@ -162,11 +174,18 @@ def _install_call_report_hook(config) -> None:
         def pytest_runtest_makereport(self, item, call):
             outcome = yield
             report = outcome.get_result()
+            if report.when == "call":
+                report._forge_originally_passed = report.passed
             if report.when == "call" and report.failed:
                 # Exit 1 also covers I/O and other call errors. Inspect the
                 # original exception, not a name in rendered traceback text.
                 exc = call.excinfo.value if call.excinfo is not None else None
                 report._forge_failed_assertion = isinstance(exc, (AssertionError, pytest.fail.Exception))
+
+        @pytest.hookimpl(tryfirst=True)
+        def pytest_runtest_logreport(self, report):
+            if isinstance(report, getattr(pytest, "SubtestReport", ())):
+                report._forge_is_subtest = True
 
     config.pluginmanager.register(CallReportHook())
 
