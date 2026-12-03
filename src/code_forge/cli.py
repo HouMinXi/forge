@@ -208,14 +208,19 @@ def _load_report_state(state_path: Path, host_attribution: Any) -> tuple[Any, bo
     return load_state_snapshot(state_path, expected_sha256=expected)
 
 
-def _emit_host_attributed_view(host_attribution, state_path: Path) -> None:
-    """Print the optional host-attributed view without modifying the report."""
-    if not isinstance(host_attribution, dict):
+def _emit_host_attributed_view(host_attribution, state_path: Path, *, as_json: bool = False) -> None:
+    """Print an optional live view without modifying the review report."""
+    counts = None
+    if isinstance(host_attribution, dict):
+        state, matches = _load_report_state(state_path, host_attribution)
+        if matches:
+            counts = _host_attributed_counts(state, host_attribution)
+    if as_json:
+        print(
+            "code-forge: host-attribution-json " + json.dumps({"hostAttribution": counts}),
+            file=sys.stderr,
+        )
         return
-    state, matches = _load_report_state(state_path, host_attribution)
-    if not matches:
-        return
-    counts = _host_attributed_counts(state, host_attribution)
     if counts is None:
         return
     print(
@@ -727,6 +732,11 @@ def _build_parser() -> argparse.ArgumentParser:
         "--host-attributed",
         action="store_true",
         help="also print live host-attributed counts to stderr",
+    )
+    review_parser.add_argument(
+        "--local-attribution-json",
+        action="store_true",
+        help="emit one prefixed JSON attribution line on stderr for ordinary LOCAL subprocess reviews",
     )
     review_parser.add_argument(
         "--falsification-engine",
@@ -5469,6 +5479,8 @@ def _run(args, env, cwd: Path, *, audit_diagnostics=None) -> Verdict:
                 )
             elif mode == Mode.LOCAL:
                 emit_local_assertion_report(state_path, assertion_outcome)
+                if getattr(args, "local_attribution_json", False):
+                    _emit_host_attributed_view(host_attribution, state_path, as_json=True)
     except BaseException as exc:  # noqa: BLE001 - retain original primary during cleanup
         primary = exc
         if isinstance(exc, LLMInvokeError) and not audit_diagnostics.contains(exc):
