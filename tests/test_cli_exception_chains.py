@@ -338,3 +338,151 @@ def test_local_attribution_read_failure_preserves_exit(pipeline, monkeypatch, ca
     assert [line for line in stderr.splitlines() if line.startswith(prefix)] == [
         prefix + '{"hostAttribution": null}'
     ]
+
+
+@pytest.mark.parametrize(
+    "case",
+    ["healthy", "interrupted", "mixed", "stale", "wrong-verdict", "denied", "existing", "hold"],
+)
+def test_versioned_local_report_at_review_exit(pipeline, monkeypatch, capsys, case):
+    import json
+
+    from code_forge.state import Mode, save_state
+    from tests.test_host_attributed_view import (
+        _booked,
+        _captured,
+        _interrupt,
+        _product,
+        _receipt,
+        _state,
+    )
+
+    root, _args = pipeline
+    report = root / "report.json"
+    interrupt = _interrupt("adversarial", kind="no_json")
+    receipt = _receipt("pass did not complete: c1p3 status=error")
+    verdict = {"healthy": Verdict.PASS, "existing": Verdict.PASS, "hold": Verdict.PENDING}.get(
+        case, Verdict.FAIL
+    )
+    findings = [] if verdict is Verdict.PASS else [interrupt, receipt]
+    if case == "mixed":
+        findings.append(_product())
+
+    def settle(*, l1_provider, state_path, **kwargs):
+        assert kwargs["mode"] is Mode.LOCAL
+        state = _state(findings, mode=Mode.LOCAL)
+        state.verdict = Verdict.PASS if case == "wrong-verdict" else verdict
+        digest = save_state(state, state_path, capture_sha256=True)
+        if findings:
+            l1_provider.last_host_attribution = {
+                "state_sha256": "0" * 64 if case == "stale" else digest,
+                "captured": [_captured(interrupt, kind="no_json")],
+                "booked": [_booked(receipt)],
+            }
+        return verdict
+
+    monkeypatch.setattr(cli, "_run_hold_loop", settle)
+    if case == "denied":
+        monkeypatch.setattr(cli, "_load_report_state", Mock(side_effect=PermissionError))
+    if case == "existing":
+        report.write_bytes(b"keep\n")
+
+    # Deliberately use the environment so an implicit CI switch fails this test.
+    monkeypatch.setenv("FORGE_MODE", "local")
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "code-forge",
+            "review",
+            "--allow-main",
+            "--backend",
+            "test",
+            "--registry",
+            "custom.yaml",
+            "--falsification-engine",
+            "stub",
+            "--report-version",
+            "local-v1",
+            "--json-report-file",
+            str(report),
+            "a.py",
+        ],
+    )
+    assert cli.main() == {"PASS": 0, "FAIL": 1, "PENDING": 3}[verdict.value]
+    output = capsys.readouterr()
+    assert "host-attribution-json " not in output.err
+    assert '"reportVersion"' not in output.out + output.err
+    assert not list(root.glob(".forge-local-report-*"))
+    if case == "existing":
+        assert report.read_bytes() == b"keep\n"
+        assert "LOCAL JSON report not published; review result unchanged" in output.err
+    elif case == "hold":
+        assert not report.exists()
+    else:
+        expected = None
+        if case in {"interrupted", "mixed"}:
+            expected = {
+                "version": 1,
+                "remainingProductPathCount": int(case == "mixed"),
+                "attributedInterruptCount": 1,
+                "attributedReceiptBlockCount": 1,
+            }
+        assert json.loads(report.read_bytes()) == {
+            "reportVersion": "local-v1",
+            "mode": "local",
+            "verdict": verdict.value,
+            "hostAttribution": expected,
+        }
+
+
+@pytest.mark.parametrize(
+    ("options", "expected"),
+    [
+        (["--mode", "ci"], "requires ordinary single-repository LOCAL"),
+        (["--canary"], "requires ordinary single-repository LOCAL"),
+        (["--whole-file", "a.py"], "requires ordinary single-repository LOCAL"),
+        (["--outlet", "inline"], "requires ordinary single-repository LOCAL"),
+        (["--scope-ticket-dir", "scope"], "requires ordinary single-repository LOCAL"),
+        (["--diagnostic-ticket-dir", "diagnostic"], "requires ordinary single-repository LOCAL"),
+    ],
+)
+def test_versioned_local_report_rejects_other_routes_before_review(
+    tmp_path, monkeypatch, options, expected
+):
+    path = tmp_path / "unused.json"
+    args = cli._build_parser().parse_args(
+        ["review", "--report-version", "local-v1", "--json-report-file", str(path), *options]
+    )
+    probe = Mock(side_effect=AssertionError("repository probe reached"))
+    monkeypatch.setattr(cli, "is_git_repo", probe)
+    with pytest.raises(CliError, match=expected):
+        cli._run(args, {"FORGE_MODE": "local"}, tmp_path)
+    probe.assert_not_called()
+    assert not path.exists()
+
+
+@pytest.mark.parametrize(
+    "options", [["--report-version", "local-v1"], ["--json-report-file", "unused.json"]]
+)
+def test_versioned_local_report_requires_both_options(tmp_path, options):
+    args = cli._build_parser().parse_args(["review", *options])
+    with pytest.raises(CliError, match="must be used together"):
+        cli._run(args, {"FORGE_MODE": "local"}, tmp_path)
+
+
+def test_versioned_local_report_does_not_replace_symlink(tmp_path):
+    from code_forge.local_review_report import publish_local_review_report
+
+    target = tmp_path / "existing"
+    target.write_bytes(b"keep\n")
+    link = tmp_path / "report.json"
+    try:
+        link.symlink_to(target)
+    except (NotImplementedError, OSError) as exc:
+        pytest.skip(f"symlinks unavailable: {type(exc).__name__}")
+    with pytest.raises(FileExistsError):
+        publish_local_review_report(link, Verdict.PASS, None)
+    assert link.is_symlink()
+    assert target.read_bytes() == b"keep\n"
+    assert not list(tmp_path.glob(".forge-local-report-*"))

@@ -239,6 +239,25 @@ def _emit_host_attributed_view(host_attribution, state_path: Path, *, as_json: b
     )
 
 
+def _emit_local_review_report(
+    path: Path, state_path: Path, verdict: Verdict, host_attribution: Any
+) -> None:
+    from .local_review_report import publish_local_review_report
+
+    counts = None
+    if isinstance(host_attribution, dict):
+        try:
+            state, matches = _load_report_state(state_path, host_attribution)
+            if matches and state is not None and state.mode is Mode.LOCAL and state.verdict is verdict:
+                counts = _host_attributed_counts(state, host_attribution)
+        except Exception:  # noqa: BLE001 -- An optional attribution read cannot gate a review.
+            counts = None
+    try:
+        publish_local_review_report(path, verdict, counts)
+    except OSError:
+        print("code-forge: LOCAL JSON report not published; review result unchanged", file=sys.stderr)
+
+
 def _emit_ci_output(
     state_path: Path,
     registry: dict[str, "ToolConfig"],
@@ -729,9 +748,15 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     review_parser.add_argument(
         "--report-version",
-        choices=["v1", "v2"],
+        choices=["v1", "v2", "local-v1"],
         default="v1",
-        help="report presentation version (v2: ordinary single-repository CI subprocess only)",
+        help="report presentation version (v2: ordinary single-repository CI subprocess only; "
+        "local-v1: ordinary LOCAL subprocess JSON file)",
+    )
+    review_parser.add_argument(
+        "--json-report-file",
+        type=Path,
+        help="new destination for an explicit --report-version local-v1 report",
     )
     review_parser.add_argument(
         "--host-attributed",
@@ -4500,8 +4525,22 @@ def _run(args, env, cwd: Path, *, audit_diagnostics=None) -> Verdict:
     from .invocation_review import ReviewAuditDiagnostics
 
     report_version = getattr(args, "report_version", "v1")
-    if report_version not in ("v1", "v2"):
+    if report_version not in ("v1", "v2", "local-v1"):
         raise CliError("unsupported report version")
+    local_report_path = getattr(args, "json_report_file", None)
+    if (report_version == "local-v1") != isinstance(local_report_path, Path):
+        raise CliError("--report-version local-v1 and --json-report-file must be used together")
+    if report_version == "local-v1" and (
+        resolve_mode(args.mode, env, sys.stdout.isatty()) != Mode.LOCAL
+        or getattr(args, "whole_file", None)
+        or getattr(args, "canary", False)
+        or getattr(args, "outlet", None) not in (None, "subprocess", "cli")
+        or getattr(args, "scope_ticket_dir", None) is not None
+        or getattr(args, "diagnostic_ticket_dir", None) is not None
+    ):
+        raise CliError(
+            "--report-version local-v1 requires ordinary single-repository LOCAL subprocess review"
+        )
     if report_version == "v2" and (
         resolve_mode(args.mode, env, sys.stdout.isatty()) != Mode.CI
         or getattr(args, "whole_file", None)
@@ -4620,7 +4659,7 @@ def _run(args, env, cwd: Path, *, audit_diagnostics=None) -> Verdict:
     # gate.yaml raw for BACKEND consumption; the review_focus read below is
     # gated separately by is_trusted_focus, independent of backend trust.
     cfgs, gate_data = _load_gate_backends(gate_yaml_path)
-    if report_version == "v2":
+    if report_version in ("v2", "local-v1"):
         # Cross-repository dispatch reads siblings independently of backend trust.
         _, report_siblings = _load_gate_siblings(gate_yaml_path)
         if (
@@ -4632,7 +4671,7 @@ def _run(args, env, cwd: Path, *, audit_diagnostics=None) -> Verdict:
             )
         ):
             raise CliError(
-                "--report-version v2 does not support cross-repository, canary or kernel review"
+                f"--report-version {report_version} does not support cross-repository, canary or kernel review"
             )
     if scope_ticket_directory is not None and not gate_data.get("siblings"):
         raise CliError("--scope-ticket-dir requires cross-repository review")
@@ -4724,8 +4763,8 @@ def _run(args, env, cwd: Path, *, audit_diagnostics=None) -> Verdict:
         has_explicit_backend=has_explicit_backend,
         reachability_fn=_reachability,
     )
-    if report_version == "v2" and outlet != "subprocess":
-        raise CliError("--report-version v2 requires subprocess review")
+    if report_version in ("v2", "local-v1") and outlet != "subprocess":
+        raise CliError(f"--report-version {report_version} requires subprocess review")
     if scope_ticket_directory is not None and (outlet != "subprocess" or kernel_cfg.enabled):
         raise CliError("--scope-ticket-dir supports only subprocess cross-repository review")
     if diagnostic_ticket_directory is not None and (outlet != "subprocess" or kernel_cfg.enabled):
@@ -5496,6 +5535,8 @@ def _run(args, env, cwd: Path, *, audit_diagnostics=None) -> Verdict:
         if ordinary_audit is not None:
             ordinary_audit.finalize(primary)
 
+    if report_version == "local-v1" and verdict is not Verdict.PENDING:
+        _emit_local_review_report(local_report_path, state_path, verdict, host_attribution)
     return verdict
 
 
