@@ -276,3 +276,25 @@ def test_downgrade_preparation_failure_precedes_both_streams(tmp_path, capsys, m
     output = capsys.readouterr()
     assert output.out == output.err == ""
     assert hooks == []
+
+
+@pytest.mark.parametrize("mode", ["implicit", "ci"])
+def test_v2_does_not_override_cli_mode(tmp_path, monkeypatch, mode):
+    """A report selector must not replace an environment-selected LOCAL mode."""
+    flags = [] if mode == "implicit" else ["--mode", "ci"]
+    args = cli._build_parser().parse_args(["review", "--report-version", "v2", *flags])
+    env = {"FORGE_MODE": "local"}
+
+    class RepositoryProbe(Exception):
+        pass
+
+    def probe(*args):
+        raise RepositoryProbe
+
+    monkeypatch.setattr(cli, "is_git_repo", probe)
+    if mode == "implicit":
+        with pytest.raises(cli.CliError, match="requires ordinary single-repository CI"):
+            cli._run(args, env, tmp_path)
+    else:
+        with pytest.raises(RepositoryProbe):
+            cli._run(args, env, tmp_path)
