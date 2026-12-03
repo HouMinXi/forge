@@ -239,22 +239,32 @@ def _emit_host_attributed_view(host_attribution, state_path: Path, *, as_json: b
     )
 
 
+def _local_review_report_counts(
+    state_path: Path, verdict: Verdict, host_attribution: Any
+) -> dict[str, int] | None:
+    if not isinstance(host_attribution, dict):
+        return None
+    try:
+        state, matches = _load_report_state(state_path, host_attribution)
+        if matches and state is not None and state.mode is Mode.LOCAL and state.verdict is verdict:
+            return _host_attributed_counts(state, host_attribution)
+    except Exception:  # noqa: BLE001 -- An optional attribution read cannot gate a review.
+        return None
+    return None
+
+
 def _emit_local_review_report(
-    path: Path, state_path: Path, verdict: Verdict, host_attribution: Any
+    path: Path, lock_path: Path, verdict: Verdict, counts: dict[str, int] | None
 ) -> None:
     from .local_review_report import publish_local_review_report
 
-    counts = None
-    if isinstance(host_attribution, dict):
-        try:
-            state, matches = _load_report_state(state_path, host_attribution)
-            if matches and state is not None and state.mode is Mode.LOCAL and state.verdict is verdict:
-                counts = _host_attributed_counts(state, host_attribution)
-        except Exception:  # noqa: BLE001 -- An optional attribution read cannot gate a review.
-            counts = None
     try:
+        # The lock file itself is absent here. Do not let the report become
+        # stale-lock content that the next review would reclaim.
+        if path.resolve() == lock_path.resolve():
+            raise FileExistsError("reserved review lock destination")
         publish_local_review_report(path, verdict, counts)
-    except OSError:
+    except (OSError, RuntimeError):
         print("code-forge: LOCAL JSON report not published; review result unchanged", file=sys.stderr)
 
 
@@ -5457,6 +5467,7 @@ def _run(args, env, cwd: Path, *, audit_diagnostics=None) -> Verdict:
 
     # Step 7: lock + run. One audit lifecycle spans all rounds/HOLD cycles.
     primary = None
+    local_report_counts = None
     try:
         with ForgeLock(lock_path):
             if mode == Mode.LOCAL:
@@ -5525,6 +5536,12 @@ def _run(args, env, cwd: Path, *, audit_diagnostics=None) -> Verdict:
                 emit_local_assertion_report(state_path, assertion_outcome)
                 if getattr(args, "local_attribution_json", False):
                     _emit_host_attributed_view(host_attribution, state_path, as_json=True)
+                if report_version == "local-v1" and verdict is not Verdict.PENDING:
+                    # Detach counts before another review can replace state.
+                    # Publication still waits for successful audit finalization.
+                    local_report_counts = _local_review_report_counts(
+                        state_path, verdict, host_attribution
+                    )
     except BaseException as exc:  # noqa: BLE001 - retain original primary during cleanup
         primary = exc
         if isinstance(exc, LLMInvokeError) and not audit_diagnostics.contains(exc):
@@ -5536,7 +5553,7 @@ def _run(args, env, cwd: Path, *, audit_diagnostics=None) -> Verdict:
             ordinary_audit.finalize(primary)
 
     if report_version == "local-v1" and verdict is not Verdict.PENDING:
-        _emit_local_review_report(local_report_path, state_path, verdict, host_attribution)
+        _emit_local_review_report(local_report_path, lock_path, verdict, local_report_counts)
     return verdict
 
 

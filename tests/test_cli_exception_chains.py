@@ -342,7 +342,18 @@ def test_local_attribution_read_failure_preserves_exit(pipeline, monkeypatch, ca
 
 @pytest.mark.parametrize(
     "case",
-    ["healthy", "interrupted", "mixed", "stale", "wrong-verdict", "denied", "existing", "hold"],
+    [
+        "healthy",
+        "interrupted",
+        "mixed",
+        "stale",
+        "wrong-verdict",
+        "denied",
+        "existing",
+        "hold",
+        "overlap",
+        "lock-destination",
+    ],
 )
 def test_versioned_local_report_at_review_exit(pipeline, monkeypatch, capsys, case):
     import json
@@ -358,12 +369,16 @@ def test_versioned_local_report_at_review_exit(pipeline, monkeypatch, capsys, ca
     )
 
     root, _args = pipeline
-    report = root / "report.json"
+    lock_path = root / ".code-forge" / "code-forge.lock"
+    report = lock_path if case == "lock-destination" else root / "report.json"
     interrupt = _interrupt("adversarial", kind="no_json")
     receipt = _receipt("pass did not complete: c1p3 status=error")
-    verdict = {"healthy": Verdict.PASS, "existing": Verdict.PASS, "hold": Verdict.PENDING}.get(
-        case, Verdict.FAIL
-    )
+    verdict = {
+        "healthy": Verdict.PASS,
+        "existing": Verdict.PASS,
+        "hold": Verdict.PENDING,
+        "lock-destination": Verdict.PASS,
+    }.get(case, Verdict.FAIL)
     findings = [] if verdict is Verdict.PASS else [interrupt, receipt]
     if case == "mixed":
         findings.append(_product())
@@ -386,6 +401,19 @@ def test_versioned_local_report_at_review_exit(pipeline, monkeypatch, capsys, ca
         monkeypatch.setattr(cli, "_load_report_state", Mock(side_effect=PermissionError))
     if case == "existing":
         report.write_bytes(b"keep\n")
+
+    if case == "overlap":
+        original_exit = cli.ForgeLock.__exit__
+
+        def replace_after_unlock(lock, *exc):
+            result = original_exit(lock, *exc)
+            assert not lock_path.exists()
+            replacement = _state([_product()], mode=Mode.LOCAL)
+            replacement.verdict = Verdict.PASS
+            save_state(replacement, root / ".code-forge" / "state.json")
+            return result
+
+        monkeypatch.setattr(cli.ForgeLock, "__exit__", replace_after_unlock)
 
     # Deliberately use the environment so an implicit CI switch fails this test.
     monkeypatch.setenv("FORGE_MODE", "local")
@@ -419,9 +447,12 @@ def test_versioned_local_report_at_review_exit(pipeline, monkeypatch, capsys, ca
         assert "LOCAL JSON report not published; review result unchanged" in output.err
     elif case == "hold":
         assert not report.exists()
+    elif case == "lock-destination":
+        assert not report.exists()
+        assert "LOCAL JSON report not published; review result unchanged" in output.err
     else:
         expected = None
-        if case in {"interrupted", "mixed"}:
+        if case in {"interrupted", "mixed", "overlap"}:
             expected = {
                 "version": 1,
                 "remainingProductPathCount": int(case == "mixed"),

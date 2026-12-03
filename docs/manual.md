@@ -317,7 +317,8 @@ subprocess review settles. It contains `reportVersion: "local-v1"`,
 described above, or `null` when unavailable). The remaining product-path count
 is not a confirmed-defect count. No report is published for rejected, early-exit
 (including no-diff), or unresolved HOLD runs. An existing destination is never
-overwritten. Failure to write the optional report produces a diagnostic, not a
+overwritten, and the workspace review lock path is reserved. Failure to write
+the optional report produces a diagnostic, not a
 different review exit code; callers should check for a fresh file as well as
 the actual process exit code. This selector does not switch execution mode or
 change the old streams, state, receipts, gates, or explicit v1/v2 behavior.
