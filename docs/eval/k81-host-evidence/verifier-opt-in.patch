@@ -1,0 +1,31 @@
+diff --git a/src/code_forge/falsify_real.py b/src/code_forge/falsify_real.py
+index 4127916..ca3d867 100644
+--- a/src/code_forge/falsify_real.py
++++ b/src/code_forge/falsify_real.py
+@@ -231,7 +231,7 @@ class RealFalsifier(Falsifier):
+         # prompt byte-for-byte so that number can be re-run.
+         self._diff_text = diff_text
+
+-    def falsify(self, finding: StateFinding, *, host_audit=None) -> Disposition:
++    def falsify(self, finding: StateFinding, *, host_audit=None, fish_trial=None) -> Disposition:
+         prompt = (
+             _PROMPT_PREFIX
+             + "File: "
+@@ -304,6 +304,17 @@ class RealFalsifier(Falsifier):
+                 raw=response,
+             ) from err
+
++        # Offline K81 experiment. Default review supplies no trial.
++        if fish_trial is not None:
++            if fish_trial.proves(finding, self._diff_text, verdict_str):
++                finding.falsify_reasoning = (
++                    "K81 host replay verified: expected completion names/descriptions "
++                    "are present on base and absent on candidate"
++                )
++                return Disposition.CONFIRMED
++            finding.falsify_reasoning = "K81 trial: no matching host proof or conflicting reply"
++            return Disposition.UNCERTAIN
++
+         # #369: API signatures/symbol availability need independently checked
+         # evidence. This LLM-only path has no host-verified evidence channel;
+         # a model-authored receipt or citation cannot supply that provenance.
