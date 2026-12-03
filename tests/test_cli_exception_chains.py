@@ -273,3 +273,68 @@ def test_opt_in_local_host_attribution_json(pipeline, monkeypatch, capsys, case)
             "attributedReceiptBlockCount": 1,
         }
     assert json.loads(row) == {"hostAttribution": expected}
+
+
+@pytest.mark.parametrize("fault", ["denied", "bad-json", "old-schema", "bad-shape", "bad-encoding"])
+def test_local_attribution_read_failure_preserves_exit(pipeline, monkeypatch, capsys, fault):
+    from pathlib import Path
+
+    from code_forge.state import Mode, State, save_state
+
+    _, _args = pipeline
+    read_bytes = Path.read_bytes
+    reads = []
+
+    def complete_review(*, l1_provider, state_path, **kwargs):
+        assert kwargs["mode"] is Mode.LOCAL
+        digest = save_state(
+            State(mode=Mode.LOCAL, verdict=Verdict.PASS), state_path, capture_sha256=True
+        )
+
+        def read_report_state(path):
+            if path != state_path:
+                return read_bytes(path)
+            reads.append(path)
+            if fault == "denied":
+                raise PermissionError("fixture: state read denied")
+            return {
+                "bad-json": b"{",
+                "old-schema": b'{"schema_version": -1}',
+                "bad-shape": b"[]",
+                "bad-encoding": b"\xff",
+            }[fault]
+
+        monkeypatch.setattr(Path, "read_bytes", read_report_state)
+        l1_provider.last_host_attribution = {"state_sha256": digest}
+        return Verdict.PASS
+
+    monkeypatch.setattr(cli, "_run_hold_loop", complete_review)
+    argv = [
+        "code-forge",
+        "review",
+        "--mode",
+        "local",
+        "--allow-main",
+        "--backend",
+        "test",
+        "--registry",
+        "custom.yaml",
+        "--falsification-engine",
+        "stub",
+        "a.py",
+    ]
+    prefix = "code-forge: host-attribution-json "
+    monkeypatch.setattr(sys, "argv", argv[:])
+    assert cli.main() == 0
+    assert reads == []
+    assert prefix not in capsys.readouterr().err
+
+    monkeypatch.setattr(sys, "argv", [*argv, "--local-attribution-json"])
+    exit_code = cli.main()
+    stderr = capsys.readouterr().err
+    assert len(reads) == 1
+    assert exit_code == 0, stderr
+    assert "Traceback" not in stderr
+    assert [line for line in stderr.splitlines() if line.startswith(prefix)] == [
+        prefix + '{"hostAttribution": null}'
+    ]

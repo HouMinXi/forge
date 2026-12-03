@@ -212,9 +212,14 @@ def _emit_host_attributed_view(host_attribution, state_path: Path, *, as_json: b
     """Print an optional live view without modifying the review report."""
     counts = None
     if isinstance(host_attribution, dict):
-        state, matches = _load_report_state(state_path, host_attribution)
-        if matches:
-            counts = _host_attributed_counts(state, host_attribution)
+        try:
+            state, matches = _load_report_state(state_path, host_attribution)
+        except Exception:  # noqa: BLE001 -- The optional LOCAL snapshot read is non-gating.
+            if not as_json:
+                raise
+        else:
+            if matches:
+                counts = _host_attributed_counts(state, host_attribution)
     if as_json:
         print(
             "code-forge: host-attribution-json " + json.dumps({"hostAttribution": counts}),
