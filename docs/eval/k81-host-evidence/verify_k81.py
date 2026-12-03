@@ -134,7 +134,11 @@ def observe(repo, fish):
 
 
 def supports(receipt, observed):
-    if type(receipt) is not dict or receipt != observed:
+    if type(receipt) is not dict:
+        return False
+    # Python's container equality treats false and 0 (and 0.0 and 0) as equal.
+    # A matching JSON receipt must preserve both the values and their types.
+    if json.dumps(receipt, sort_keys=True) != json.dumps(observed, sort_keys=True):
         return False
     if any(observed[role]["exit"] != 0 for role in ("base", "candidate", "fixed")):
         return False

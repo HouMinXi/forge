@@ -33,8 +33,13 @@ In the separate Forge checkout, set `EVAL` to the absolute path of this PR's
 git apply "$EVAL/verifier-opt-in.patch"
 export CLICK_REPO=/absolute/path/to/click
 export FISH_BINARY=/absolute/path/to/fish
-PYTHONPATH="$PWD/src:$EVAL" python -m pytest -q "$EVAL/test_k81_trial.py"
+PYTHONPATH="$PWD/src:$EVAL" python -m pytest -q \
+    -c "$PWD/pyproject.toml" --noconftest "$EVAL/test_k81_trial.py"
 ```
+
+The explicit config and disabled conftest discovery keep pytest from adding
+the PR checkout's source tree ahead of the patched verifier. The tests also
+check the verifier's import location.
 
 For a different Fish 4.9.3 binary, capture and independently verify a new
 receipt without overwriting the published reference:
