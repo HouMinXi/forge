@@ -209,3 +209,132 @@ def test_ci_publishes_live_attribution_without_opt_in(pipeline, monkeypatch, cap
     }
     assert "code-forge: FAIL findings=1 " in output.err
     assert "code-forge: host-attributed " not in output.err
+
+
+@pytest.mark.parametrize("case", ["normal", "interrupted", "mixed", "stale", "disabled", "ci"])
+def test_opt_in_local_host_attribution_json(pipeline, monkeypatch, capsys, case):
+    import json
+
+    from code_forge.state import Mode, save_state
+    from tests.test_host_attributed_view import (
+        _booked,
+        _captured,
+        _interrupt,
+        _product,
+        _receipt,
+        _state,
+    )
+
+    root, args = pipeline
+    options = [] if case == "disabled" else ["--local-attribution-json"]
+    args.local_attribution_json = (
+        cli._build_parser().parse_args(["review", *options]).local_attribution_json
+    )
+    args.mode = "ci" if case == "ci" else "local"
+    mode = Mode.CI if case == "ci" else Mode.LOCAL
+    verdict = Verdict.PASS if case == "normal" else Verdict.FAIL
+    interrupt = _interrupt("adversarial", kind="no_json")
+    receipt = _receipt("pass did not complete: c1p3 status=error")
+    findings = [] if case == "normal" else [interrupt, receipt]
+    if case == "mixed":
+        findings.append(_product())
+
+    def complete_review(*, l1_provider, state_path, **kwargs):
+        assert kwargs["mode"] is mode
+        state = _state(findings, mode=mode)
+        state.verdict = verdict
+        digest = save_state(state, state_path, capture_sha256=True)
+        if findings:
+            l1_provider.last_host_attribution = {
+                "state_sha256": "0" * 64 if case == "stale" else digest,
+                "captured": [_captured(interrupt, kind="no_json")],
+                "booked": [_booked(receipt)],
+            }
+        return verdict
+
+    monkeypatch.setattr(cli, "_run_hold_loop", complete_review)
+    assert cli._run(args, {"FORGE_PROJECT_DIR": str(root)}, root) is verdict
+    output = capsys.readouterr()
+    prefix = "code-forge: host-attribution-json "
+    rows = [line.removeprefix(prefix) for line in output.err.splitlines() if line.startswith(prefix)]
+    if case in {"disabled", "ci"}:
+        assert rows == []
+        if case == "ci":
+            assert len(json.loads(output.out)["runs"][0]["results"]) == 2
+        return
+    assert prefix not in output.out
+    (row,) = rows
+    expected = None
+    if case in {"interrupted", "mixed"}:
+        expected = {
+            "version": 1,
+            "remainingProductPathCount": int(case == "mixed"),
+            "attributedInterruptCount": 1,
+            "attributedReceiptBlockCount": 1,
+        }
+    assert json.loads(row) == {"hostAttribution": expected}
+
+
+@pytest.mark.parametrize("fault", ["denied", "bad-json", "old-schema", "bad-shape", "bad-encoding"])
+def test_local_attribution_read_failure_preserves_exit(pipeline, monkeypatch, capsys, fault):
+    from pathlib import Path
+
+    from code_forge.state import Mode, State, save_state
+
+    _, _args = pipeline
+    read_bytes = Path.read_bytes
+    reads = []
+
+    def complete_review(*, l1_provider, state_path, **kwargs):
+        assert kwargs["mode"] is Mode.LOCAL
+        digest = save_state(
+            State(mode=Mode.LOCAL, verdict=Verdict.PASS), state_path, capture_sha256=True
+        )
+
+        def read_report_state(path):
+            if path != state_path:
+                return read_bytes(path)
+            reads.append(path)
+            if fault == "denied":
+                raise PermissionError("fixture: state read denied")
+            return {
+                "bad-json": b"{",
+                "old-schema": b'{"schema_version": -1}',
+                "bad-shape": b"[]",
+                "bad-encoding": b"\xff",
+            }[fault]
+
+        monkeypatch.setattr(Path, "read_bytes", read_report_state)
+        l1_provider.last_host_attribution = {"state_sha256": digest}
+        return Verdict.PASS
+
+    monkeypatch.setattr(cli, "_run_hold_loop", complete_review)
+    argv = [
+        "code-forge",
+        "review",
+        "--mode",
+        "local",
+        "--allow-main",
+        "--backend",
+        "test",
+        "--registry",
+        "custom.yaml",
+        "--falsification-engine",
+        "stub",
+        "a.py",
+    ]
+    prefix = "code-forge: host-attribution-json "
+    monkeypatch.setattr(sys, "argv", argv[:])
+    assert cli.main() == 0
+    assert reads == []
+    assert prefix not in capsys.readouterr().err
+
+    monkeypatch.setattr(sys, "argv", [*argv, "--local-attribution-json"])
+    exit_code = cli.main()
+    stderr = capsys.readouterr().err
+    assert len(reads) == 1
+    assert exit_code == 0, stderr
+    assert "Traceback" not in stderr
+    assert [line for line in stderr.splitlines() if line.startswith(prefix)] == [
+        prefix + '{"hostAttribution": null}'
+    ]

@@ -278,7 +278,7 @@ honest about being un-enforced).
 **Live host attribution (default CI SARIF v1):** when a review has live
 attribution, its SARIF may include `runs[0].properties.hostAttribution`.
 Version `1` contains `attributedInterruptCount` (uniquely matched no-JSON
-responses or plain timeouts), `attributedReceiptBlockCount` (uniquely matched
+responses, plain timeouts, or trusted HTTP 401/429/503 failures), `attributedReceiptBlockCount` (uniquely matched
 receipt blocks attributable only to such interruptions), and
 `remainingProductPathCount` (records still on the legacy product path after
 separating those records, including ambiguous or otherwise unclassified
@@ -297,6 +297,16 @@ not a count of confirmed code defects. If the SARIF companion is not available,
 the line says `host-attribution unavailable` rather than reporting zero.
 `--host-attributed` still selects the existing explicit view instead of adding
 a second line (and continues to work for LOCAL reviews).
+
+For scripts running an ordinary single-repository LOCAL subprocess review, use
+`code-forge review --mode local --local-attribution-json`. After the review reaches
+the report step, stderr contains one line prefixed with
+`code-forge: host-attribution-json `. Strip the prefix and parse the JSON object:
+its `hostAttribution` field has the same version and counts as the CI v1 property,
+or is `null` if no live attribution is available (including typical healthy runs).
+Treat a missing or duplicate line as unavailable. This option does not emit JSON
+for CI, delegated, or early-exit reviews and does not change stdout or the legacy
+human view. Continue to use the process exit code for gating.
 
 **LOCAL assertion advice:** ordinary single-repository LOCAL subprocess reviews
 write `local-assertion-report.json` beside the state file (normally
