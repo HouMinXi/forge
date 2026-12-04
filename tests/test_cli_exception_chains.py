@@ -524,6 +524,8 @@ def test_versioned_local_report_does_not_replace_symlink(tmp_path):
     [
         "healthy",
         "interruption",
+        "oversize-sarif",
+        "oversize-sarif-stale",
         "mixed-with-independent-receipt",
         "stale",
         "wrong-mode",
@@ -552,6 +554,15 @@ def test_versioned_ci_report_preserves_legacy_streams(pipeline, monkeypatch, cap
     report = lock_path if case == "lock-destination" else root / "report.json"
     if case == "existing-destination":
         report.write_text("keep\n", encoding="utf-8")
+    if case.startswith("oversize-sarif"):
+        build_sarif_log = cli.build_sarif_log
+
+        def build_oversize(*args, **kwargs):
+            log = build_sarif_log(*args, **kwargs)
+            log["runs"][0].setdefault("properties", {})["fixturePadding"] = "x" * (1024 * 1024)
+            return log
+
+        monkeypatch.setattr(cli, "build_sarif_log", build_oversize)
     interrupt = _interrupt("adversarial", kind="no_json")
     receipt = _receipt("pass did not complete: c1p3 status=error")
     findings = [] if case == "healthy" else [interrupt, receipt]
@@ -568,7 +579,7 @@ def test_versioned_ci_report_preserves_legacy_streams(pipeline, monkeypatch, cap
         digest = save_state(state, state_path, capture_sha256=True)
         if findings:
             l1_provider.last_host_attribution = {
-                "state_sha256": "0" * 64 if case == "stale" else digest,
+                "state_sha256": "0" * 64 if case.endswith("stale") else digest,
                 "captured": [_captured(interrupt, kind="no_json")],
                 "booked": [_booked(receipt)],
             }
@@ -599,6 +610,10 @@ def test_versioned_ci_report_preserves_legacy_streams(pipeline, monkeypatch, cap
     new = capsys.readouterr()
     assert reload.call_count == 1
     assert old.out == new.out
+    if case.startswith("oversize-sarif"):
+        assert len(old.out.encode("utf-8")) > 1024 * 1024
+        assert "hostAttribution" not in json.loads(new.out)["runs"][0]["properties"]
+        assert "code-forge: host-attribution unavailable" in new.err
     diagnostic = "code-forge: CI JSON report not published; review result unchanged\n"
     if case in {"existing-destination", "lock-destination"}:
         assert new.err == old.err + diagnostic
@@ -612,7 +627,7 @@ def test_versioned_ci_report_preserves_legacy_streams(pipeline, monkeypatch, cap
             assert not report.exists()
         else:
             counts = None
-            if case not in {"healthy", "stale"}:
+            if case != "healthy" and not case.endswith("stale"):
                 counts = {
                     "version": 1,
                     "remainingProductPathCount": 2 if case == "mixed-with-independent-receipt" else 0,

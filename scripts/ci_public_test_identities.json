@@ -5666,6 +5666,8 @@
     "tests/test_cli_exception_chains.py::test_versioned_ci_report_preserves_legacy_streams[lock-destination]",
     "tests/test_cli_exception_chains.py::test_versioned_ci_report_preserves_legacy_streams[missing]",
     "tests/test_cli_exception_chains.py::test_versioned_ci_report_preserves_legacy_streams[mixed-with-independent-receipt]",
+    "tests/test_cli_exception_chains.py::test_versioned_ci_report_preserves_legacy_streams[oversize-sarif-stale]",
+    "tests/test_cli_exception_chains.py::test_versioned_ci_report_preserves_legacy_streams[oversize-sarif]",
     "tests/test_cli_exception_chains.py::test_versioned_ci_report_preserves_legacy_streams[replaced-after-unlock]",
     "tests/test_cli_exception_chains.py::test_versioned_ci_report_preserves_legacy_streams[stale]",
     "tests/test_cli_exception_chains.py::test_versioned_ci_report_preserves_legacy_streams[wrong-mode]",

@@ -308,8 +308,8 @@ def _emit_ci_output(
     If load_state returns None -> silent return (no log warning).
     SARIF is best-effort output, NOT canonical artifact; state.json is
     canonical. Silent return matches "skip SARIF when state absent" semantics.
-    A requested sidecar detaches from this same reload, without depending on
-    whether the attribution property fits in SARIF. The tuple distinguishes
+    A requested sidecar detaches from this same reload, independently of
+    SARIF admission and its property budget. The tuple distinguishes
     null attribution from no report.
     """
     if report_version not in ("v1", "v2"):
@@ -375,11 +375,11 @@ def _emit_ci_output(
     if report_version == "v1":
         stdout = prepared.stdout
         published_counts = None
-        if attribution_matches and substrate.sarif_document is not None:
+        if attribution_matches and (detach or substrate.sarif_document is not None):
             counts = _host_attributed_counts(final_state, host_attribution)
             if detach:
                 detached_counts = counts
-            if counts is not None:
+            if counts is not None and substrate.sarif_document is not None:
                 stdout = add_host_attribution_counts(stdout, counts)
                 if stdout != prepared.stdout:
                     published_counts = counts
