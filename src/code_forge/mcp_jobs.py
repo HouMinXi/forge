@@ -20,7 +20,7 @@ import signal
 import time
 import uuid
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from pydantic import BaseModel, model_serializer
 
@@ -29,6 +29,9 @@ from code_forge.proc import (
     kill_group_or_child,
     terminate_group_or_child,
 )
+
+if TYPE_CHECKING:
+    from code_forge.local_review_report import LocalReportCapture
 
 log = logging.getLogger(__name__)
 
@@ -113,6 +116,9 @@ class ForgeResult(BaseModel):
     # Opt-in reader evidence; absent (not null) on the legacy wire contract.
     report_reader: dict[str, Any] | None = None
 
+    # A usable LOCAL report may itself contain null attribution.
+    local_report: dict[str, Any] | None = None
+
     @model_serializer(mode="wrap")
     def _serialize(self, handler):
         result = handler(self)
@@ -120,6 +126,8 @@ class ForgeResult(BaseModel):
             result.pop("host_attribution", None)
         if self.report_reader is None:
             result.pop("report_reader", None)
+        if self.local_report is None:
+            result.pop("local_report", None)
         return result
 
 
@@ -151,6 +159,7 @@ def start_job(
     deadline: float | None = None,
     idle_timeout_s: float | None = None,
     report_version: str = "v1",
+    local_capture: LocalReportCapture | None = None,
 ) -> str:
     """Register a background job. Returns job_id (UUID4).
 
@@ -165,11 +174,14 @@ def start_job(
     long. A multi-round review can run for hours while making progress, so
     a total cap is applied only when explicitly configured.
     """
-    if type(report_version) is not str or report_version not in {"v1", "v2"}:
+    if type(report_version) is not str or report_version not in {"v1", "v2", "local-v1"}:
         raise ValueError("unsupported report version")
+    if local_capture is not None and report_version != "local-v1":
+        raise ValueError("LOCAL report capture requires local-v1")
     job_id = str(uuid.uuid4())
     _jobs[job_id] = {
         "report_version": report_version,
+        "local_capture": local_capture,
         "comm_task": comm_task,
         "proc": proc,
         "wait_task": None,
@@ -183,7 +195,13 @@ def start_job(
         "deadline": deadline,
         "idle_timeout_s": idle_timeout_s,
     }
-    _jobs[job_id]["wait_task"] = asyncio.create_task(_wait_for_job(job_id))
+    waiter = _wait_for_job(job_id)
+    try:
+        _jobs[job_id]["wait_task"] = asyncio.create_task(waiter)
+    except BaseException:
+        waiter.close()
+        _jobs.pop(job_id, None)
+        raise
     return job_id
 
 
@@ -271,6 +289,8 @@ async def cleanup_all() -> None:
         term_tasks.append(_terminate_and_reap(proc))
     if term_tasks:
         await asyncio.gather(*term_tasks)
+    for entry in _jobs.values():
+        _close_local_capture(entry)
     _jobs.clear()
 
 
@@ -353,6 +373,12 @@ async def _await_with_watchdog(entry: dict[str, Any], cap: float | None):
         raise asyncio.TimeoutError
 
 
+def _close_local_capture(entry: dict[str, Any]) -> None:
+    capture = entry.pop("local_capture", None)
+    if capture is not None:
+        capture.close()
+
+
 async def _wait_for_job(job_id: str) -> None:
     """Await the comm_task and update job state on completion.
 
@@ -399,6 +425,8 @@ async def _wait_for_job(job_id: str) -> None:
             from code_forge.report_runtime_v2 import select_report_bytes
 
             selection = select_report_bytes(stdout_bytes)
+        capture = entry.get("local_capture")
+        local_report = await asyncio.to_thread(capture.read, verdict) if capture is not None else None
         entry["status"] = "completed"
         entry["result"] = {
             "stdout": stdout_bytes.decode(errors="replace"),
@@ -409,6 +437,8 @@ async def _wait_for_job(job_id: str) -> None:
         }
         if entry.get("report_version") == "v2":
             entry["result"]["report_selection"] = selection
+        if local_report is not None:
+            entry["result"]["local_report"] = local_report
     except asyncio.TimeoutError:
         elapsed = time.monotonic() - entry["created_at"]
         proc = entry["proc"]
@@ -460,6 +490,7 @@ async def _wait_for_job(job_id: str) -> None:
     except BaseException as exc:  # noqa: BLE001 -- cancellation also owns child teardown
         await _record_job_failure(entry, exc)
     finally:
+        _close_local_capture(entry)
         for key in ("tempfile_path", "focus_tempfile_path", "stderr_log_path"):
             p = entry.get(key)
             if p:
