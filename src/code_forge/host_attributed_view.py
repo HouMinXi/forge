@@ -250,22 +250,40 @@ def ci_summary_counts(state, *, captured: list[dict] | None, booked: list[dict])
     }
 
 
-def has_independent_receipt_evidence(rows, captured) -> bool:
-    """A verified extra unresolved row must be distinguishable from the interruption."""
+def has_independent_receipt_evidence(rows, captured, *, cycle, diff_hash, pass_numbers) -> bool:
+    """Require an exact acquisition row for each matched interruption before counting extras."""
     import json
 
     from .verify import _basis_kind
 
-    if type(rows) is not tuple or type(captured) is not tuple or len(captured) != 1:
+    if type(rows) is not tuple or type(captured) is not tuple:
         return False
-    original = captured[0]
-    if original not in rows:
+    matched = set(pass_numbers)
+    if len(captured) != len(matched) or not matched:
         return False
+    for row in captured:
+        if (
+            type(row) is not tuple
+            or len(row) != 4
+            or row[0] != cycle
+            or type(row[1]) is not int
+            or row[1] not in matched
+            or row[2] != diff_hash
+            or type(row[3]) is not str
+            or rows.count(row) != 1
+        ):
+            return False
+        matched.remove(row[1])
     for row in rows:
-        if type(row) is not tuple or len(row) != 4 or row == original:
+        if type(row) is not tuple or len(row) != 4 or row in captured:
             continue
-        cycle, number, diff_hash, body = row
-        if cycle != original[0] or diff_hash != original[2] or type(body) is not str:
+        row_cycle, number, row_diff_hash, body = row
+        if (
+            row_cycle != cycle
+            or type(number) is not int
+            or row_diff_hash != diff_hash
+            or type(body) is not str
+        ):
             continue
         try:
             finding = json.loads(body)
@@ -276,7 +294,7 @@ def has_independent_receipt_evidence(rows, captured) -> bool:
             and type(finding.get("file")) is str
             and type(finding.get("description")) is str
             and _basis_kind(finding) not in {None, "verified"}
-            and (number != original[1] or finding.get("channel") == "product")
+            and (number not in pass_numbers or finding.get("channel") == "product")
         ):
             return True
     return False

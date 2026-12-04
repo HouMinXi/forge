@@ -917,12 +917,17 @@ def test_ci_http_attribution_requires_matching_transport_status(
         ("confirmed", (1, 1, 0, 1, 0)),
         ("same-receipt", (0, 1, 1, 0, 1)),
         ("stale", (0, None, 0, 0, 3)),
+        ("double-pure", (0, 2, 0, 0, 1)),
+        ("double-mixed", (0, 2, 1, 0, 1)),
+        ("double-unmatched", (0, 2, 0, 0, 2)),
     ],
 )
 def test_ci_summary_from_real_receipt_booking(offline_workspace, monkeypatch, case, expected):
     import io
+    import json
     from contextlib import redirect_stderr, redirect_stdout
 
+    from code_forge import llm_invoke
     from code_forge.cli import _emit_ci_output
     from code_forge.llm_invoke import LLMInvokeError
     from code_forge.state import Mode, Verdict
@@ -936,10 +941,31 @@ def test_ci_summary_from_real_receipt_booking(offline_workspace, monkeypatch, ca
         mixed_product=case == "confirmed",
         falsifier_reply=(
             LLMInvokeError("constructed verification interruption")
-            if case in {"same-receipt", "stale"}
+            if case in {"same-receipt", "stale", "double-mixed", "double-unmatched"}
             else None
         ),
     )
+    if case.startswith("double-"):
+        transport = llm_invoke._invoke_api
+
+        def two_interruptions(prompt, *args, **kwargs):
+            if _harness._reviewer_role(prompt) == "expert":
+                raise _harness._acquisition_error("no-json")
+            return transport(prompt, *args, **kwargs)
+
+        monkeypatch.setattr(llm_invoke, "_invoke_api", two_interruptions)
+
+    if case == "double-unmatched":
+        book = machine._record_receipt_gate_failure
+
+        def with_missing_acquisition(error, **kwargs):
+            # Leave verifier and live attribution intact, but remove one of
+            # the exact rows required to separate the evidence safely.
+            monkeypatch.setattr(machine, "_acquisition_receipts", machine._acquisition_receipts[:1])
+            return book(error, **kwargs)
+
+        monkeypatch.setattr(machine, "_record_receipt_gate_failure", with_missing_acquisition)
+
     assert machine.run() is Verdict.FAIL
     capture = {
         **machine.host_attribution,
@@ -956,6 +982,11 @@ def test_ci_summary_from_real_receipt_booking(offline_workspace, monkeypatch, ca
         _, summary = _emit_ci_output(
             state_path, {}, host_attribution=capture, detached_for=Verdict.FAIL, with_summary=True
         )
+    if case.startswith("double-"):
+        # The legacy attribution never books a multi-pass receipt as pure.
+        legacy = json.loads(old_stdout)["runs"][0]["properties"]["hostAttribution"]
+        assert legacy["attributedInterruptCount"] == 2
+        assert legacy["attributedReceiptBlockCount"] == 0
     assert tuple(summary.values()) == expected, summary
     assert out.getvalue() == old_stdout
     assert err.getvalue().startswith(old_stderr + "code-forge: CI review summary ")
