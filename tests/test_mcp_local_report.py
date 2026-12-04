@@ -156,27 +156,50 @@ async def test_failed_launch_cleans_report_directory(tmp_path, monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_handoff_failure_reaps_before_cleaning(tmp_path, monkeypatch):
+@pytest.mark.parametrize("capture_available", [True, False], ids=["capture", "no-capture"])
+async def test_handoff_failure_reaps_before_cleaning(tmp_path, monkeypatch, capture_available):
+    from code_forge import local_review_report as reports
+
     paths = []
+    child = object()
+    communicate = object()
+    registration_error = RuntimeError("registration failed")
+    stderr_path = tmp_path / "child.stderr"
+    stderr_path.touch()
+
+    def no_space():
+        raise OSError("scratch unavailable")
+
+    if not capture_available:
+        monkeypatch.setattr(reports, "LocalReportCapture", no_space)
 
     async def run(*args, **_kwargs):
-        paths.append(Path(args[-1]))
-        return object(), object(), None
+        if capture_available:
+            paths.append(Path(args[args.index("--json-report-file") + 1]))
+        else:
+            assert "--json-report-file" not in args
+        return communicate, child, str(stderr_path)
 
     def reject(*_args, **_kwargs):
-        raise RuntimeError("registration failed")
+        raise registration_error
 
-    async def reap(*_args):
-        assert paths[0].parent.exists()
+    async def reap(proc, task):
+        assert proc is child and task is communicate
+        assert stderr_path.exists()
+        if capture_available:
+            assert paths[0].parent.exists()
 
     monkeypatch.setattr(server, "_run_cli_budgeted", run)
     monkeypatch.setattr(server, "start_job", reject)
     reap_mock = AsyncMock(side_effect=reap)
     monkeypatch.setattr(server, "_kill_and_reap", reap_mock)
-    with pytest.raises(RuntimeError, match="registration failed"):
+    with pytest.raises(RuntimeError, match="registration failed") as caught:
         await server._dispatch_cli(["review"], tmp_path, None, report_version="local-v1")
-    reap_mock.assert_awaited_once()
-    assert not paths[0].parent.exists()
+    assert caught.value is registration_error
+    reap_mock.assert_awaited_once_with(child, communicate)
+    assert not stderr_path.exists()
+    if capture_available:
+        assert not paths[0].parent.exists()
 
 
 @pytest.mark.asyncio

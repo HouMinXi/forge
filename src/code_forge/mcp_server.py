@@ -1460,7 +1460,7 @@ async def _dispatch_cli(
                 **({"idle_timeout_s": idle_s} if deadline is None and idle_s is not None else {}),
             )
         except BaseException:
-            if local_capture is not None:
+            if report_version == "local-v1":
                 cleanup = asyncio.create_task(_kill_and_reap(proc, inner_task))
                 try:
                     await _wait_for_shielded_task(cleanup)
