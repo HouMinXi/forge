@@ -334,6 +334,20 @@ code. On failure a report-publication diagnostic can appear in both the text
 content and structured output. The omitted selector and explicit v1/v2
 keep their existing behavior; `forge_gate_check` is unchanged.
 
+**Versioned CI JSON file (opt-in):**
+`code-forge review --mode ci --report-version ci-v1 --json-report-file /path/to/new.json`.
+This separate file contains `reportVersion: "ci-v1"`, `mode: "ci"`, the
+existing verdict, and the same live `hostAttribution` view (or `null`).
+CI uses the same state read as the existing v1 SARIF and stderr summary;
+requesting the file does not change execution mode or select SARIF v2.
+Only an ordinary single-repository CI subprocess review can publish it.
+A missing state snapshot or a mode/verdict mismatch with the settled
+review yields no file. As for LOCAL, a destination must be fresh, and
+publication happens after audit finalization. If publication fails, CI
+keeps its verdict and exit code and reports the optional write failure on
+stderr. This does not change either published SARIF version or add a CI
+file selector to MCP. It is not a confirmed code-finding count.
+
 **LOCAL assertion advice:** ordinary single-repository LOCAL subprocess reviews
 write `local-assertion-report.json` beside the state file (normally
 `.code-forge/local-assertion-report.json`) and a `code-forge: test_assertion=...`
