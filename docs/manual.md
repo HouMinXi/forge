@@ -308,6 +308,22 @@ Treat a missing or duplicate line as unavailable. This option does not emit JSON
 for CI, delegated, or early-exit reviews and does not change stdout or the legacy
 human view. Continue to use the process exit code for gating.
 
+**Versioned LOCAL JSON file (opt-in):**
+`code-forge review --mode local --report-version local-v1 --json-report-file /path/to/new.json`.
+Use a fresh filename in a caller-owned directory on a filesystem that supports hard links.
+This writes a separate JSON object after an ordinary single-repository LOCAL
+subprocess review settles. It contains `reportVersion: "local-v1"`,
+`mode: "local"`, the review `verdict`, and `hostAttribution` (the same counts
+described above, or `null` when unavailable). The remaining product-path count
+is not a confirmed-defect count. No report is published for rejected, early-exit
+(including no-diff), or unresolved HOLD runs. An existing destination is never
+overwritten, and the workspace review lock path is reserved. Failure to write
+the optional report produces a diagnostic, not a
+different review exit code; callers should check for a fresh file as well as
+the actual process exit code. This selector does not switch execution mode or
+change the old streams, state, receipts, gates, or explicit v1/v2 behavior.
+It is not yet exposed through MCP.
+
 **LOCAL assertion advice:** ordinary single-repository LOCAL subprocess reviews
 write `local-assertion-report.json` beside the state file (normally
 `.code-forge/local-assertion-report.json`) and a `code-forge: test_assertion=...`
