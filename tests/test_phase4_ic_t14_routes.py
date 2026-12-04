@@ -237,28 +237,45 @@ class TestDeferredNoClassificationLine:
     def test_emit_ci_output_gated_only_by_mode_ci(self):
         """Dispatch coverage for the CI gate: only Mode.CI may call emit."""
         cli_path = Path(__file__).resolve().parents[1] / "src" / "code_forge" / "cli.py"
-        source = cli_path.read_text(encoding="utf-8")
-        tree = ast.parse(source)
-        call_gates: list[str] = []
-        for node in ast.walk(tree):
-            if not isinstance(node, ast.Call):
-                continue
-            func = node.func
-            name = None
-            if isinstance(func, ast.Name) and func.id == "_emit_ci_output":
-                name = "_emit_ci_output"
-            elif isinstance(func, ast.Attribute) and func.attr == "_emit_ci_output":
-                name = "_emit_ci_output"
-            if name is None:
-                continue
-            # Walk parents via line context: require nearby `mode == Mode.CI`.
-            # Collect surrounding source window.
-            start = max(0, node.lineno - 8)
-            window = "\n".join(source.splitlines()[start : node.lineno])
-            call_gates.append(window)
-        assert call_gates, "_emit_ci_output must have at least one call site"
-        for window in call_gates:
-            assert "mode == Mode.CI" in window or "Mode.CI" in window
+        tree = ast.parse(cli_path.read_text(encoding="utf-8"))
+        parents = {
+            child: (parent, field)
+            for parent in ast.walk(tree)
+            for field, value in ast.iter_fields(parent)
+            for child in (value if isinstance(value, list) else [value])
+            if isinstance(child, ast.AST)
+        }
+        ci_condition = ast.dump(ast.parse("mode == Mode.CI", mode="eval").body)
+        calls = [
+            node
+            for node in ast.walk(tree)
+            if isinstance(node, ast.Call)
+            and (
+                isinstance(node.func, ast.Name)
+                and node.func.id == "_emit_ci_output"
+                or isinstance(node.func, ast.Attribute)
+                and node.func.attr == "_emit_ci_output"
+            )
+        ]
+        assert calls, "_emit_ci_output must have at least one call site"
+        for call in calls:
+            child = call
+            while child in parents:
+                parent, field = parents[child]
+                if isinstance(parent, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda, ast.ClassDef)):
+                    break
+                if (
+                    isinstance(parent, ast.If)
+                    and field == "body"
+                    and ast.dump(parent.test) == ci_condition
+                ):
+                    break
+                child = parent
+            else:
+                pytest.fail(f"_emit_ci_output at line {call.lineno} is outside the CI branch")
+            assert isinstance(parent, ast.If), (
+                f"_emit_ci_output at line {call.lineno} is outside the CI branch"
+            )
 
     def test_hold_ui_path_has_no_classification_emitter(self):
         """HOLD UI (LOCAL-only) has no classification print."""
