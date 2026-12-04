@@ -260,6 +260,7 @@ def _emit_review_report_file(
     mode: Mode,
     verdict: Verdict,
     counts: dict[str, int] | None,
+    summary: dict | None = None,
 ) -> None:
     from .local_review_report import publish_review_report_file
 
@@ -268,7 +269,7 @@ def _emit_review_report_file(
         # stale-lock content that the next review would reclaim.
         if path.resolve() == lock_path.resolve():
             raise FileExistsError("reserved review lock destination")
-        publish_review_report_file(path, version, mode, verdict, counts)
+        publish_review_report_file(path, version, mode, verdict, counts, summary=summary)
     except (OSError, RuntimeError):
         print(
             f"code-forge: {mode.value} JSON report not published; review result unchanged",
@@ -289,7 +290,8 @@ def _emit_ci_output(
     host_attribution: Any = None,
     show_host_attribution_summary: bool = False,
     detached_for: Verdict | None = None,
-) -> tuple[dict[str, int] | None] | None:
+    with_summary: bool = False,
+) -> tuple[dict[str, int] | None, dict | None] | None:
     """Emit SARIF to stdout and summary to stderr in CI mode.
 
     Re-loads state from disk for canonical view (catches any save_state
@@ -480,7 +482,29 @@ def _emit_ci_output(
         sys.stderr.write(final_stderr)
     if post_emit_hook is not None:
         post_emit_hook()
-    return (detached_counts,) if detach else None
+    if not detach:
+        return None
+    summary_counts = None
+    if with_summary:
+        from .host_attributed_view import ci_summary_counts
+
+        current = host_attribution if attribution_matches else {}
+        summary_counts = ci_summary_counts(
+            final_state,
+            captured=list(current.get("captured") or []) if attribution_matches else None,
+            booked=list(current.get("booked") or []),
+        )
+        interrupts = summary_counts["attributedReviewInterruptions"]
+        print(
+            "code-forge: CI review summary "
+            f"confirmed-code={summary_counts['confirmedCodeFindingRecords']} "
+            f"interruptions={interrupts if interrupts is not None else 'unknown'} "
+            f"independent-evidence-blockers={summary_counts['independentEvidenceBlockerRecords']} "
+            f"interruption-only-receipts={summary_counts['interruptionOnlyReceiptRecords']} "
+            f"unclassified={summary_counts['unclassifiedRecords']}",
+            file=sys.stderr,
+        )
+    return detached_counts, summary_counts
 
 
 def _load_gate_backends(gate_yaml_path: Path) -> tuple[list, dict]:
@@ -780,15 +804,15 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     review_parser.add_argument(
         "--report-version",
-        choices=["v1", "v2", "local-v1", "ci-v1"],
+        choices=["v1", "v2", "local-v1", "ci-v1", "ci-summary-v1"],
         default="v1",
         help="report presentation version (v2: ordinary single-repository CI subprocess only; "
-        "local-v1 / ci-v1: ordinary LOCAL / CI subprocess JSON file)",
+        "local-v1 / ci-v1 / ci-summary-v1: ordinary LOCAL / CI subprocess JSON file)",
     )
     review_parser.add_argument(
         "--json-report-file",
         type=Path,
-        help="new destination for an explicit local-v1 or ci-v1 report",
+        help="new destination for an explicit local-v1, ci-v1 or ci-summary-v1 report",
     )
     review_parser.add_argument(
         "--host-attributed",
@@ -4557,11 +4581,13 @@ def _run(args, env, cwd: Path, *, audit_diagnostics=None) -> Verdict:
     from .invocation_review import ReviewAuditDiagnostics
 
     report_version = getattr(args, "report_version", "v1")
-    if report_version not in ("v1", "v2", "local-v1", "ci-v1"):
+    if report_version not in ("v1", "v2", "local-v1", "ci-v1", "ci-summary-v1"):
         raise CliError("unsupported report version")
     report_file = getattr(args, "json_report_file", None)
-    if (report_version in ("local-v1", "ci-v1")) != isinstance(report_file, Path):
-        raise CliError("--report-version local-v1 or ci-v1 and --json-report-file must be used together")
+    if (report_version in ("local-v1", "ci-v1", "ci-summary-v1")) != isinstance(report_file, Path):
+        raise CliError(
+            "--report-version local-v1, ci-v1 or ci-summary-v1 and --json-report-file must be used together"
+        )
     if report_version == "local-v1" and (
         resolve_mode(args.mode, env, sys.stdout.isatty()) != Mode.LOCAL
         or getattr(args, "whole_file", None)
@@ -4573,7 +4599,7 @@ def _run(args, env, cwd: Path, *, audit_diagnostics=None) -> Verdict:
         raise CliError(
             "--report-version local-v1 requires ordinary single-repository LOCAL subprocess review"
         )
-    if report_version in ("v2", "ci-v1") and (
+    if report_version in ("v2", "ci-v1", "ci-summary-v1") and (
         resolve_mode(args.mode, env, sys.stdout.isatty()) != Mode.CI
         or getattr(args, "whole_file", None)
         or getattr(args, "canary", False)
@@ -4693,7 +4719,7 @@ def _run(args, env, cwd: Path, *, audit_diagnostics=None) -> Verdict:
     # gate.yaml raw for BACKEND consumption; the review_focus read below is
     # gated separately by is_trusted_focus, independent of backend trust.
     cfgs, gate_data = _load_gate_backends(gate_yaml_path)
-    if report_version in ("v2", "local-v1", "ci-v1"):
+    if report_version in ("v2", "local-v1", "ci-v1", "ci-summary-v1"):
         # Cross-repository dispatch reads siblings independently of backend trust.
         _, report_siblings = _load_gate_siblings(gate_yaml_path)
         if (
@@ -4797,7 +4823,7 @@ def _run(args, env, cwd: Path, *, audit_diagnostics=None) -> Verdict:
         has_explicit_backend=has_explicit_backend,
         reachability_fn=_reachability,
     )
-    if report_version in ("v2", "local-v1", "ci-v1") and outlet != "subprocess":
+    if report_version in ("v2", "local-v1", "ci-v1", "ci-summary-v1") and outlet != "subprocess":
         raise CliError(f"--report-version {report_version} requires subprocess review")
     if scope_ticket_directory is not None and (outlet != "subprocess" or kernel_cfg.enabled):
         raise CliError("--scope-ticket-dir supports only subprocess cross-repository review")
@@ -5555,8 +5581,9 @@ def _run(args, env, cwd: Path, *, audit_diagnostics=None) -> Verdict:
                     **({"report_version": "v2"} if report_version == "v2" else {}),
                     show_host_attribution_summary=report_version != "v2" and not explicit_host_view,
                     **(
-                        {"detached_for": verdict}
-                        if report_version == "ci-v1" and verdict is not Verdict.PENDING
+                        {"detached_for": verdict, "with_summary": report_version == "ci-summary-v1"}
+                        if report_version in ("ci-v1", "ci-summary-v1")
+                        and verdict is not Verdict.PENDING
                         else {}
                     ),
                     **({"host_attribution": host_attribution} if host_attribution is not None else {}),
@@ -5570,6 +5597,7 @@ def _run(args, env, cwd: Path, *, audit_diagnostics=None) -> Verdict:
                     # Publication still waits for successful audit finalization.
                     report_payload = (
                         _local_review_report_counts(state_path, verdict, host_attribution),
+                        None,
                     )
     except BaseException as exc:  # noqa: BLE001 - retain original primary during cleanup
         primary = exc
@@ -5581,9 +5609,9 @@ def _run(args, env, cwd: Path, *, audit_diagnostics=None) -> Verdict:
         if ordinary_audit is not None:
             ordinary_audit.finalize(primary)
 
-    if report_version in ("local-v1", "ci-v1") and report_payload is not None:
-        (counts,) = report_payload
-        _emit_review_report_file(report_file, lock_path, report_version, mode, verdict, counts)
+    if report_version in ("local-v1", "ci-v1", "ci-summary-v1") and report_payload is not None:
+        counts, summary = report_payload
+        _emit_review_report_file(report_file, lock_path, report_version, mode, verdict, counts, summary)
     return verdict
 
 

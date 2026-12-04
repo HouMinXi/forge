@@ -23,6 +23,8 @@ def publish_review_report_file(
     mode: Mode,
     verdict: Verdict,
     host_attribution: dict[str, int] | None,
+    *,
+    summary: dict | None = None,
 ) -> None:
     raw = (
         json.dumps(
@@ -31,6 +33,7 @@ def publish_review_report_file(
                 "mode": mode.value.lower(),
                 "verdict": verdict.value,
                 "hostAttribution": host_attribution,
+                **({"summary": summary} if summary is not None else {}),
             },
             separators=(",", ":"),
         )

@@ -664,3 +664,82 @@ def test_versioned_ci_report_refuses_unsupported_routes(tmp_path, monkeypatch, m
         cli._run(args, {"FORGE_MODE": mode}, tmp_path)
     probe.assert_not_called()
     assert not report.exists()
+
+
+@pytest.mark.parametrize("case", ["healthy", "independent", "reject-local"])
+def test_ci_summary_uses_explicit_selector_without_changing_legacy(pipeline, monkeypatch, capsys, case):
+    import json
+
+    from code_forge.state import Mode, save_state
+    from tests.test_host_attributed_view import _receipt, _state
+
+    root, args = pipeline
+    report = root / "summary.json"
+    args.mode = "local" if case == "reject-local" else "ci"
+
+    def settle(*, state_path, **kwargs):
+        assert kwargs["mode"] is Mode.CI
+        findings = []
+        verdict = Verdict.PASS
+        if case == "independent":
+            finding = _receipt("independent proof failed")
+            finding.receipt_subtype = "RECEIPT_EVIDENCE"
+            findings.append(finding)
+            verdict = Verdict.FAIL
+        state = _state(findings, mode=Mode.CI)
+        state.verdict = verdict
+        save_state(state, state_path)
+        return verdict
+
+    machine = Mock(side_effect=settle)
+    monkeypatch.setattr(cli, "_run_hold_loop", machine)
+    env = {"FORGE_PROJECT_DIR": str(root)}
+    if case != "reject-local":
+        before = cli._run(args, env, root)
+        old = capsys.readouterr()
+    new_args = cli._build_parser().parse_args(
+        [
+            "review",
+            "--allow-main",
+            "--mode",
+            args.mode,
+            "--backend",
+            "test",
+            "--registry",
+            "custom.yaml",
+            "--falsification-engine",
+            "stub",
+            "--report-version",
+            "ci-summary-v1",
+            "--json-report-file",
+            str(report),
+            "a.py",
+        ]
+    )
+    if case == "reject-local":
+        with pytest.raises(CliError, match="ci-summary-v1 requires ordinary single-repository CI"):
+            cli._run(new_args, env, root)
+        machine.assert_not_called()
+        assert not report.exists()
+        return
+    assert cli._run(new_args, env, root) is before
+    new = capsys.readouterr()
+    count = int(case == "independent")
+    assert new.out == old.out
+    assert new.err == old.err + (
+        "code-forge: CI review summary confirmed-code=0 interruptions=unknown "
+        f"independent-evidence-blockers={count} interruption-only-receipts=0 unclassified=0\n"
+    )
+    assert json.loads(report.read_bytes()) == {
+        "reportVersion": "ci-summary-v1",
+        "mode": "ci",
+        "verdict": before.value,
+        "hostAttribution": None,
+        "summary": {
+            "confirmedCodeFindingRecords": 0,
+            "attributedReviewInterruptions": None,
+            "independentEvidenceBlockerRecords": count,
+            "interruptionOnlyReceiptRecords": 0,
+            "unclassifiedRecords": 0,
+        },
+    }

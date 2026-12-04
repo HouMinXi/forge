@@ -4677,7 +4677,7 @@ class StateMachine:
         # A receipt counts only when exactly one pass is incomplete, that
         # pass's status matches an eligible capture this round. Mixed causes
         # and independently rejected receipts keep their existing treatment.
-        from .host_attributed_view import captured_interrupt_matches
+        from .host_attributed_view import captured_interrupt_matches, has_independent_receipt_evidence
         from .state import _PASS_NAMES
 
         verification = getattr(error, "verification", None)
@@ -4727,7 +4727,14 @@ class StateMachine:
                         same = False
                     pure = same and len(captured) == 1
                     self._receipts_booked_this_round.append(
-                        {"fingerprint": fp, "description": str(error), "pure": pure}
+                        {
+                            "fingerprint": fp,
+                            "description": str(error),
+                            "pure": pure,
+                            "independent_evidence": (
+                                not pure and has_independent_receipt_evidence(rows, captured)
+                            ),
+                        }
                     )
         self._state.findings.append(
             StateFinding(

@@ -908,3 +908,54 @@ def test_ci_http_attribution_requires_matching_transport_status(
     assert len(findings) == 2
     assert report["product_count"] == (0 if attributed else 2)
     assert len(report["interrupts"]) == len(report["receipt_blocks"]) == int(attributed)
+
+
+@pytest.mark.parametrize(
+    ("case", "expected"),
+    [
+        ("pure", (0, 1, 0, 1, 0)),
+        ("confirmed", (1, 1, 0, 1, 0)),
+        ("same-receipt", (0, 1, 1, 0, 1)),
+        ("stale", (0, None, 0, 0, 3)),
+    ],
+)
+def test_ci_summary_from_real_receipt_booking(offline_workspace, monkeypatch, case, expected):
+    import io
+    from contextlib import redirect_stderr, redirect_stdout
+
+    from code_forge.cli import _emit_ci_output
+    from code_forge.llm_invoke import LLMInvokeError
+    from code_forge.state import Mode, Verdict
+
+    root = offline_workspace
+    machine, _ = _harness._new_machine(
+        root,
+        monkeypatch,
+        mode=Mode.CI,
+        fault="no-json",
+        mixed_product=case == "confirmed",
+        falsifier_reply=(
+            LLMInvokeError("constructed verification interruption")
+            if case in {"same-receipt", "stale"}
+            else None
+        ),
+    )
+    assert machine.run() is Verdict.FAIL
+    capture = {
+        **machine.host_attribution,
+        "state_sha256": ("0" * 64 if case == "stale" else machine.host_attribution_state_sha256),
+    }
+    if case == "same-receipt":
+        (booking,) = capture["booked"]
+        assert booking["pure"] is False
+        assert booking["independent_evidence"] is True
+    state_path = root / ".code-forge" / "state.json"
+    old_stdout, old_stderr = _once_more(state_path, host_attribution=capture)
+    out, err = io.StringIO(), io.StringIO()
+    with redirect_stdout(out), redirect_stderr(err):
+        _, summary = _emit_ci_output(
+            state_path, {}, host_attribution=capture, detached_for=Verdict.FAIL, with_summary=True
+        )
+    assert tuple(summary.values()) == expected, summary
+    assert out.getvalue() == old_stdout
+    assert err.getvalue().startswith(old_stderr + "code-forge: CI review summary ")
