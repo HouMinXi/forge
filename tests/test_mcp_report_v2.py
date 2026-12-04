@@ -294,3 +294,81 @@ sys.exit(1)
         child.stdout.decode()
     )
     assert structured["output"] == child.stdout.decode() + "\n--- stderr ---\n" + child.stderr.decode()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("route", ["inline", "polling"])
+@pytest.mark.parametrize("selection", ["omitted", "v1", "v2"])
+async def test_public_selector_preserves_published_mode_and_delivery(
+    monkeypatch, tmp_path, route, selection
+):
+    """Test the public tool through dispatch, not by starting a job directly."""
+    from code_forge.cli import _build_parser
+    from code_forge.mode_resolver import resolve_mode
+    from code_forge.state import Mode
+
+    monkeypatch.setenv("FORGE_MODE", "local")
+    monkeypatch.delenv("FORGE_OUTLET", raising=False)
+    monkeypatch.setattr(server, "_workspace_for", AsyncMock(return_value=tmp_path))
+    monkeypatch.setattr(server, "_check_backend", lambda _: None)
+    monkeypatch.setattr(server, "_validate_backend", lambda *_: None)
+
+    v2 = selection == "v2"
+    stdout = raw(document(block("v2" if v2 else "v1")))
+    done = asyncio.Event()
+
+    async def finish():
+        await done.wait()
+        return stdout, b""
+
+    task = asyncio.create_task(finish()) if route == "polling" else None
+    reply = (
+        (task, SimpleNamespace(returncode=1), None)
+        if task is not None
+        else (stdout if v2 else stdout.decode(), 1, 0.0, "")
+    )
+    run = AsyncMock(return_value=reply)
+    monkeypatch.setattr(server, "_run_cli_budgeted", run)
+    request = {"timeout_s": 10}
+    if selection != "omitted":
+        request["report_version"] = selection
+
+    job_id = None
+    try:
+        response = await server.mcp.call_tool("forge_review", request)
+        run.assert_awaited_once()
+        argv = run.call_args.args
+        assert argv == (
+            ("review", "--no-color", "--report-version", "v2", "--mode", "ci")
+            if v2
+            else ("review", "--no-color")
+        )
+        args = _build_parser().parse_args(argv)
+        mode = resolve_mode(args.mode, {"FORGE_MODE": "local"}, stdout_isatty=False)
+        assert mode is (Mode.CI if v2 else Mode.LOCAL)
+        assert run.call_args.kwargs.get("preserve_stdout_bytes", False) is v2
+        value = json.loads(response.model_dump_json())["structuredContent"]
+        if task is not None:
+            job_id = value["job_id"]
+            entry = jobs.get_job(job_id)
+            assert entry["report_version"] == ("v2" if v2 else "v1")
+            assert value.get("result") is None
+            done.set()
+            await asyncio.wait_for(entry["wait_task"], timeout=5)
+            response = await server.mcp.call_tool("forge_job_status", {"job_id": job_id})
+            value = json.loads(response.model_dump_json())["structuredContent"]
+            assert value["status"] == "completed"
+            value = value["result"]
+        assert (value["verdict"], value["exit_code"]) == ("FAIL", 1)
+        assert value["output"] == stdout.decode()
+        if v2:
+            assert value["report_reader"]["requested_version"] == "v2"
+            assert value["report_reader"]["selected_version"] == "v2"
+        else:
+            assert "report_reader" not in value
+    finally:
+        if job_id is not None:
+            jobs._jobs.pop(job_id, None)
+        if task is not None:
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
