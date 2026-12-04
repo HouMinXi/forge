@@ -241,7 +241,7 @@ async def test_selector_requests_local_without_rewriting_legacy(tmp_path, monkey
     assert dispatch.call_args.args[0] == ["review", "--no-color", "--mode", "local"]
     assert dispatch.call_args.kwargs["report_version"] == "local-v1"
     await server.forge_review(timeout_s=60)
-    assert dispatch.call_args.args[0] == ["review", "--no-color"]
+    assert dispatch.call_args.args[0] == ["review", "--no-color", "--report-version", "v1"]
     assert "report_version" not in dispatch.call_args.kwargs
     await server.forge_review(report_version="v2", timeout_s=60)
     assert dispatch.call_args.args[0] == [

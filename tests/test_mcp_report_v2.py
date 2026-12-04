@@ -205,7 +205,7 @@ async def test_actual_sdk_legacy_and_nested_job_wire(monkeypatch, tmp_path):
     value = json.loads(response.model_dump_json())["structuredContent"]
     assert "report_reader" not in value
     assert value == server._make_result(legacy, 0, 0.1).structuredContent
-    assert "--report-version" not in run.call_args.args
+    assert run.call_args.args == ("review", "--no-color", "--report-version", "v1")
     tools = await server.mcp.list_tools()
     review = next(tool for tool in tools if tool.name == "forge_review")
     assert review.inputSchema["properties"]["report_version"]["default"] == "v1"
@@ -298,16 +298,17 @@ sys.exit(1)
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("route", ["inline", "polling"])
+@pytest.mark.parametrize("requested_mode", ["local", "ci"])
 @pytest.mark.parametrize("selection", ["omitted", "v1", "v2"])
 async def test_public_selector_preserves_published_mode_and_delivery(
-    monkeypatch, tmp_path, route, selection
+    monkeypatch, tmp_path, route, requested_mode, selection
 ):
     """Test the public tool through dispatch, not by starting a job directly."""
     from code_forge.cli import _build_parser
     from code_forge.mode_resolver import resolve_mode
     from code_forge.state import Mode
 
-    monkeypatch.setenv("FORGE_MODE", "local")
+    monkeypatch.setenv("FORGE_MODE", requested_mode)
     monkeypatch.delenv("FORGE_OUTLET", raising=False)
     monkeypatch.setattr(server, "_workspace_for", AsyncMock(return_value=tmp_path))
     monkeypatch.setattr(server, "_check_backend", lambda _: None)
@@ -316,18 +317,29 @@ async def test_public_selector_preserves_published_mode_and_delivery(
     v2 = selection == "v2"
     stdout = raw(document(block("v2" if v2 else "v1")))
     done = asyncio.Event()
+    stderr = "legacy receipt diagnostic\n"
+    task = None
 
-    async def finish():
-        await done.wait()
-        return stdout, b""
+    async def child(*argv, **kwargs):
+        nonlocal task
+        args = _build_parser().parse_args(argv)
+        mode = resolve_mode(args.mode, {"FORGE_MODE": requested_mode}, stdout_isatty=False)
+        text = stderr
+        # Model a future default that changes omitted CI calls only. If the
+        # server forgets the pin, failure delivery forwards this new line.
+        if mode is Mode.CI and "--report-version" not in argv:
+            text += "code-forge: CI review summary future default\n"
+        if route == "polling":
 
-    task = asyncio.create_task(finish()) if route == "polling" else None
-    reply = (
-        (task, SimpleNamespace(returncode=1), None)
-        if task is not None
-        else (stdout if v2 else stdout.decode(), 1, 0.0, "")
-    )
-    run = AsyncMock(return_value=reply)
+            async def finish():
+                await done.wait()
+                return stdout, text.encode()
+
+            task = asyncio.create_task(finish())
+            return task, SimpleNamespace(returncode=1), None
+        return stdout if v2 else stdout.decode(), 1, 0.0, text
+
+    run = AsyncMock(side_effect=child)
     monkeypatch.setattr(server, "_run_cli_budgeted", run)
     request = {"timeout_s": 10}
     if selection != "omitted":
@@ -338,14 +350,9 @@ async def test_public_selector_preserves_published_mode_and_delivery(
         response = await server.mcp.call_tool("forge_review", request)
         run.assert_awaited_once()
         argv = run.call_args.args
-        assert argv == (
-            ("review", "--no-color", "--report-version", "v2", "--mode", "ci")
-            if v2
-            else ("review", "--no-color")
-        )
         args = _build_parser().parse_args(argv)
-        mode = resolve_mode(args.mode, {"FORGE_MODE": "local"}, stdout_isatty=False)
-        assert mode is (Mode.CI if v2 else Mode.LOCAL)
+        mode = resolve_mode(args.mode, {"FORGE_MODE": requested_mode}, stdout_isatty=False)
+        assert mode is (Mode.CI if v2 else Mode(requested_mode.upper()))
         assert run.call_args.kwargs.get("preserve_stdout_bytes", False) is v2
         value = json.loads(response.model_dump_json())["structuredContent"]
         if task is not None:
@@ -360,7 +367,12 @@ async def test_public_selector_preserves_published_mode_and_delivery(
             assert value["status"] == "completed"
             value = value["result"]
         assert (value["verdict"], value["exit_code"]) == ("FAIL", 1)
-        assert value["output"] == stdout.decode()
+        assert value["output"] == stdout.decode() + "\n--- stderr ---\n" + stderr
+        assert argv == (
+            ("review", "--no-color", "--report-version", "v2", "--mode", "ci")
+            if v2
+            else ("review", "--no-color", "--report-version", "v1")
+        )
         if v2:
             assert value["report_reader"]["requested_version"] == "v2"
             assert value["report_reader"]["selected_version"] == "v2"
@@ -372,3 +384,14 @@ async def test_public_selector_preserves_published_mode_and_delivery(
         if task is not None:
             task.cancel()
             await asyncio.gather(task, return_exceptions=True)
+
+
+@pytest.mark.asyncio
+async def test_legacy_canary_child_arguments_are_unchanged(monkeypatch, tmp_path):
+    monkeypatch.setattr(server, "_workspace_for", AsyncMock(return_value=tmp_path))
+    monkeypatch.setattr(server, "_check_backend", lambda _: None)
+    monkeypatch.setattr(server, "_validate_backend", lambda *_: None)
+    run = AsyncMock(return_value=("legacy canary", 0, 0.0, ""))
+    monkeypatch.setattr(server, "_run_cli_budgeted", run)
+    await server.mcp.call_tool("forge_review", {"canary": True, "timeout_s": 3})
+    assert run.call_args.args == ("review", "--no-color", "--canary")

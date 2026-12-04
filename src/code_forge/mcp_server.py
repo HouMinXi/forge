@@ -1656,6 +1656,9 @@ async def forge_review(
         cli_args.extend(["--report-version", "v2", "--mode", "ci"])
     elif report_version == "local-v1":
         cli_args.extend(["--mode", "local"])
+    elif not canary and not whole_files:
+        # Keep legacy MCP review on v1 if the ordinary CLI default changes.
+        cli_args.extend(["--report-version", "v1"])
     if baseline:
         cli_args.extend(["--baseline", baseline])
     if head:
