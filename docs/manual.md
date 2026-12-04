@@ -322,7 +322,17 @@ the optional report produces a diagnostic, not a
 different review exit code; callers should check for a fresh file as well as
 the actual process exit code. This selector does not switch execution mode or
 change the old streams, state, receipts, gates, or explicit v1/v2 behavior.
-It is not yet exposed through MCP.
+
+**MCP opt-in:** call `forge_review(report_version="local-v1")` for an ordinary
+single-repository subprocess review. This explicitly selects LOCAL execution.
+A usable report appears as `structuredContent.local_report` inline or
+`structuredContent.result.local_report` after polling. A present report may
+have `hostAttribution: null`; no usable report omits `local_report` entirely.
+No client-supplied output path is needed. Polling an already completed job
+returns the same report. This does not change legacy counts, verdict, or exit
+code. On failure a report-publication diagnostic can appear in both the text
+content and structured output. The omitted selector and explicit v1/v2
+keep their existing behavior; `forge_gate_check` is unchanged.
 
 **LOCAL assertion advice:** ordinary single-repository LOCAL subprocess reviews
 write `local-assertion-report.json` beside the state file (normally

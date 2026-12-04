@@ -1278,6 +1278,7 @@ def _make_result(
     elapsed: float,
     stderr: str = "",
     report_version: str = "v1",
+    local_report: dict | None = None,
 ) -> CallToolResult:
     """Build dual-layer CallToolResult for completed review/gate-check.
 
@@ -1312,7 +1313,8 @@ def _make_result(
         findings=findings,
         receipt_audit=receipt_audit,
         test_assertion=test_assertion,
-        host_attribution=host_attribution if report_version == "v1" else None,
+        host_attribution=host_attribution if report_version != "v2" else None,
+        local_report=local_report,
         duration_s=round(elapsed, 2),
         output=output,
         report_classification=_report_classification_from_stdout(stdout),
@@ -1380,7 +1382,7 @@ async def _dispatch_cli(
     idle_s: float | None = None,
     report_version: str = "v1",
 ) -> CallToolResult:
-    """Shared CLI-subprocess dispatch with contract+focus tmpfile lifecycle.
+    """Shared CLI-subprocess dispatch with owned input and optional report files.
 
     Materializes optional contract and focus to tmpfiles, runs
     _run_cli_budgeted, and routes the result to inline or job
@@ -1388,7 +1390,7 @@ async def _dispatch_cli(
       - raise from _run_cli_budgeted: unlink both tmpfiles, re-raise
       - inline result: unlink both tmpfiles, return _make_result
       - job result: transfer tmpfile ownership to start_job;
-        if start_job raises, unlink all three (contract + focus + stderr)
+        if start_job raises, reap the LOCAL child and clean up owned files.
     """
     deadline = time.monotonic() + timeout_s if timeout_s is not None else None
     contract_tmp: str | None = None
@@ -1412,50 +1414,67 @@ async def _dispatch_cli(
         raise
 
     raw_option = {"preserve_stdout_bytes": True} if report_version == "v2" else {}
+    version_option = {"report_version": report_version} if report_version != "v1" else {}
+    local_capture = None
     try:
+        if report_version == "local-v1":
+            from code_forge.local_review_report import LocalReportCapture
+
+            try:
+                local_capture = LocalReportCapture()
+            except OSError:
+                # The optional output must not prevent the ordinary LOCAL review.
+                log.warning("could not allocate optional LOCAL report directory")
+            if local_capture is not None:
+                cli_args.extend(
+                    ["--report-version", "local-v1", "--json-report-file", str(local_capture.path)]
+                )
         if deadline is None:
             result = await _run_cli_budgeted(*cli_args, workspace=workspace, env=env, **raw_option)
         else:
             result = await _run_cli_budgeted(
                 *cli_args, workspace=workspace, env=env, deadline=deadline, **raw_option
             )
-    except BaseException:
-        _unlink(contract_tmp)
-        _unlink(focus_tmp)
-        raise
 
-    if isinstance(result[0], (str, bytes)):
-        stdout, exit_code, elapsed, stderr = result  # type: ignore[misc]
-        _unlink(contract_tmp)
-        _unlink(focus_tmp)
-        return _make_result(
-            stdout,
-            exit_code,
-            elapsed,
-            stderr,
-            **({"report_version": "v2"} if report_version == "v2" else {}),
-        )
+        if isinstance(result[0], (str, bytes)):
+            stdout, exit_code, elapsed, stderr = result  # type: ignore[misc]
+            report_option = {}
+            if local_capture is not None:
+                report_option["local_report"] = await asyncio.to_thread(
+                    local_capture.read, exit_to_verdict(exit_code)
+                )
+            return _make_result(stdout, exit_code, elapsed, stderr, **version_option, **report_option)
 
-    # Timeout -- transfer ownership to background job
-    inner_task, proc, stderr_path = result  # type: ignore[misc]
-    try:
-        job_id = start_job(
-            inner_task,
-            proc,
-            tempfile_path=contract_tmp,
-            focus_tempfile_path=focus_tmp,
-            stderr_log_path=stderr_path,
-            max_lifetime_s=cap if deadline is None else max(0.0, deadline - time.monotonic()),
-            **({"report_version": "v2"} if report_version == "v2" else {}),
-            **({"deadline": deadline} if deadline is not None else {}),
-            **({"idle_timeout_s": idle_s} if deadline is None and idle_s is not None else {}),
-        )
-    except Exception:
+        inner_task, proc, stderr_path = result  # type: ignore[misc]
+        try:
+            job_id = start_job(
+                inner_task,
+                proc,
+                tempfile_path=contract_tmp,
+                focus_tempfile_path=focus_tmp,
+                stderr_log_path=stderr_path,
+                max_lifetime_s=cap if deadline is None else max(0.0, deadline - time.monotonic()),
+                **version_option,
+                **({"local_capture": local_capture} if local_capture is not None else {}),
+                **({"deadline": deadline} if deadline is not None else {}),
+                **({"idle_timeout_s": idle_s} if deadline is None and idle_s is not None else {}),
+            )
+        except BaseException:
+            if local_capture is not None:
+                cleanup = asyncio.create_task(_kill_and_reap(proc, inner_task))
+                try:
+                    await _wait_for_shielded_task(cleanup)
+                except BaseException:  # noqa: BLE001 -- preserve the handoff failure
+                    log.exception("could not reap LOCAL report child after handoff failure")
+            _unlink(stderr_path)
+            raise
+        contract_tmp = focus_tmp = local_capture = None  # now owned by the job
+        return _make_job_ref(job_id)
+    finally:
         _unlink(contract_tmp)
         _unlink(focus_tmp)
-        _unlink(stderr_path)
-        raise
-    return _make_job_ref(job_id)
+        if local_capture is not None:
+            local_capture.close()
 
 
 def _validate_backend(backend: str, workspace: Path) -> None:
@@ -1582,7 +1601,8 @@ def _make_inprocess_result(
         "'not supplied', so it cannot be used to request an empty range. "
         "Long-running: returns inline if <20s, otherwise returns job_id for "
         "polling via forge_job_status. When available, findings_count counts SARIF report records, "
-        "not unique code defects. Use the verdict and exit code, not the count, for gating."
+        "not unique code defects. Use the verdict and exit code, not the count, for gating. "
+        "report_version=local-v1 explicitly requests ordinary LOCAL review and an optional local_report."
     ),
     annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=False),
 )
@@ -1602,10 +1622,12 @@ async def forge_review(
     report_version: str = "v1",
 ) -> CallToolResult:
     """Run forge review pipeline."""
-    if type(report_version) is not str or report_version not in {"v1", "v2"}:
-        raise ToolError("report_version must be v1 or v2")
+    if type(report_version) is not str or report_version not in {"v1", "v2", "local-v1"}:
+        raise ToolError("report_version must be v1, v2, or local-v1")
     if report_version == "v2" and (canary or whole_file):
         raise ToolError("report_version=v2 does not support canary or whole_file review")
+    if report_version == "local-v1" and (canary or whole_file):
+        raise ToolError("report_version=local-v1 does not support canary or whole_file review")
     timeout_s = _validate_timeout(timeout_s)
     workspace = await _workspace_for(ctx, project_dir=project_dir)
     whole_files = _normalize_whole_file(whole_file, workspace=workspace)
@@ -1623,12 +1645,17 @@ async def forge_review(
     if outlet == "sampling":
         raise ToolError(SAMPLING_REMOVED)
 
+    if report_version == "local-v1" and outlet not in (None, "", "subprocess", "cli"):
+        raise ToolError("report_version=local-v1 requires the subprocess review outlet")
+
     _check_backend(workspace)
     _validate_backend(backend, workspace)
 
     cli_args: list[str] = ["review", "--no-color"]
     if report_version == "v2":
         cli_args.extend(["--report-version", "v2", "--mode", "ci"])
+    elif report_version == "local-v1":
+        cli_args.extend(["--mode", "local"])
     if baseline:
         cli_args.extend(["--baseline", baseline])
     if head:
@@ -1653,7 +1680,7 @@ async def forge_review(
         cli_args,
         workspace,
         cap,
-        **({"report_version": "v2"} if report_version == "v2" else {}),
+        **({"report_version": report_version} if report_version != "v1" else {}),
         contract=contract or None,
         focus=focus or None,
         env=child_env,
@@ -1852,9 +1879,10 @@ async def forge_job_status(job_id: str) -> CallToolResult:
             test_assertion=test_assertion,
             host_attribution=(
                 host_attribution
-                if entry.get("report_version", "v1") == "v1" and not r.get("stdout_lost")
+                if entry.get("report_version") != "v2" and not r.get("stdout_lost")
                 else None
             ),
+            local_report=r.get("local_report") if entry.get("report_version") == "local-v1" else None,
             duration_s=r.get("duration_s", 0.0),
             output=output,
             report_classification=_report_classification_from_stdout(job_stdout),
