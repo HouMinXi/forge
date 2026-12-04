@@ -712,6 +712,7 @@ async def test_forge_review_whole_file_string_forwards_path_to_cli():
     ):
         await forge_review(whole_file="src/foo.py")
         args = mock_cli.call_args[0]
+        assert "--report-version" not in args
         assert "--whole-file" in args
         wf_idx = args.index("--whole-file")
         assert args[wf_idx + 1] == "src/foo.py"
@@ -731,6 +732,7 @@ async def test_forge_review_whole_file_list_forwards_paths_to_cli():
     ):
         await forge_review(whole_file=["src/a.py", "src/b.py"])
         args = mock_cli.call_args[0]
+        assert "--report-version" not in args
         assert "--whole-file" in args
         wf_idx = args.index("--whole-file")
         assert args[wf_idx + 1 : wf_idx + 3] == ("src/a.py", "src/b.py")
@@ -868,7 +870,7 @@ async def test_forge_gate_check_calls_preflight():
         await forge_gate_check()
         mock_check.assert_called_once()
         args = mock_cli.call_args[0]
-        assert "gate-check" in args
+        assert args == ("gate-check", "--no-color")
 
 
 @pytest.mark.asyncio

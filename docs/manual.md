@@ -362,6 +362,8 @@ and `unknown` in the human summary. One receipt can carry independent evidence
 failure as well as an interruption; it remains an evidence blocker and the
 separately attributed interruption still counts. The file follows the same
 publication rules as `ci-v1`. This does not change the default, LOCAL, or MCP.
+For ordinary MCP reviews, omitting the version or explicitly choosing `v1`
+selects legacy presentation even when the CLI child runs in CI mode.
 
 **LOCAL assertion advice:** ordinary single-repository LOCAL subprocess reviews
 write `local-assertion-report.json` beside the state file (normally
