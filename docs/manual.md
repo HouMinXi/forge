@@ -348,6 +348,21 @@ keeps its verdict and exit code and reports the optional write failure on
 stderr. This does not change either published SARIF version or add a CI
 file selector to MCP. It is not a confirmed code-finding count.
 
+**CI summary (opt-in):**
+`code-forge review --mode ci --report-version ci-summary-v1 --json-report-file /path/to/new.json`.
+The existing SARIF and stderr lines are preserved. The new stderr summary and
+the JSON file's `summary` separate confirmed code-finding records, live attributed
+review interruptions, independent evidence blockers, interruption-only receipts,
+and unclassified active records. These are counts of records, not deduplicated
+defects or a new gate. Only confirmed, source-located L0/L1/rulepack findings
+without an evidence downgrade are counted as code; other active records may
+remain unclassified; the known counts are not exhaustive when records remain
+unclassified. Stale or unavailable live attribution is `null` in JSON
+and `unknown` in the human summary. One receipt can carry independent evidence
+failure as well as an interruption; it remains an evidence blocker and the
+separately attributed interruption still counts. The file follows the same
+publication rules as `ci-v1`. This does not change the default, LOCAL, or MCP.
+
 **LOCAL assertion advice:** ordinary single-repository LOCAL subprocess reviews
 write `local-assertion-report.json` beside the state file (normally
 `.code-forge/local-assertion-report.json`) and a `code-forge: test_assertion=...`

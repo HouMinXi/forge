@@ -4673,11 +4673,9 @@ class StateMachine:
         fp = "receipt-{}".format(hashlib.sha256(error.encode("utf-8")).hexdigest()[:12])
         if any(f.fingerprint == fp for f in self._state.findings):
             return
-        # Bind from the verifier's structured result, never from the text.
-        # A receipt counts only when exactly one pass is incomplete, that
-        # pass's status matches an eligible capture this round. Mixed causes
-        # and independently rejected receipts keep their existing treatment.
-        from .host_attributed_view import captured_interrupt_matches
+        # Bind the summary to structured evidence from this round. The
+        # legacy view still only excludes a pure single-interruption receipt.
+        from .host_attributed_view import captured_interrupt_matches, has_independent_receipt_evidence
         from .state import _PASS_NAMES
 
         verification = getattr(error, "verification", None)
@@ -4689,46 +4687,59 @@ class StateMachine:
             for row in statuses
             if type(row) is tuple and len(row) == 3 and row[2] not in (None, "completed")
         ]
+        cycle = self._state.round + 1
+
+        def uniquely_matched(row):
+            row_cycle, number, status = row
+            if row_cycle != cycle or not 1 <= number <= len(_PASS_NAMES):
+                return False
+            wanted = "invoke-fail-%s" % _PASS_NAMES[number - 1]
+            return (
+                sum(
+                    type(capture) is dict
+                    and capture.get("fingerprint") == wanted
+                    and captured_interrupt_matches(capture, status)
+                    for capture in captures
+                )
+                == 1
+            )
+
+        numbers = [row[1] for row in unfinished]
         if (
             type(error) is _ReceiptGateFailure
             and type(incomplete) is tuple
-            and len(incomplete) == 1
-            and len(unfinished) == 1
+            and unfinished
+            and all(type(number) is int for number in (*numbers, *incomplete))
+            and len(set(numbers)) == len(numbers)
+            and sorted(numbers) == sorted(incomplete)
+            and all(uniquely_matched(row) for row in unfinished)
         ):
-            cycle, number, status = unfinished[0]
-            index = number - 1
+            rows = getattr(verification, "unresolved_findings", ())
+            captured = getattr(self, "_acquisition_receipts", ())
+            legacy_eligible = len(numbers) == 1
+            pure = False
             if (
-                cycle == self._state.round + 1
-                and number == incomplete[0]
-                and 0 <= index < len(_PASS_NAMES)
+                legacy_eligible
+                and type(rows) is tuple
+                and type(captured) is tuple
+                and len(captured) == 1
             ):
-                wanted = "invoke-fail-%s" % _PASS_NAMES[index]
-                named = [
-                    capture
-                    for capture in captures
-                    if type(capture) is dict
-                    and capture.get("fingerprint") == wanted
-                    and captured_interrupt_matches(capture, status)
-                ]
-                if len(named) == 1:
-                    # Compare whole rows, the way _capacity_incomplete does.
-                    # A quoted description stays quoted inside the row, so a
-                    # substring search would miss it. An extra row, or a row
-                    # that differs, keeps the receipt.
-                    rows = getattr(verification, "unresolved_findings", ())
-                    captured = getattr(self, "_acquisition_receipts", ())
-                    try:
-                        same = (
-                            type(rows) is tuple
-                            and type(captured) is tuple
-                            and sorted(rows) == sorted(captured)
-                        )
-                    except TypeError:
-                        same = False
-                    pure = same and len(captured) == 1
-                    self._receipts_booked_this_round.append(
-                        {"fingerprint": fp, "description": str(error), "pure": pure}
-                    )
+                try:
+                    pure = sorted(rows) == sorted(captured)
+                except TypeError:
+                    pass
+            independent = not pure and has_independent_receipt_evidence(
+                rows, captured, cycle=cycle, diff_hash=self.source_hash, pass_numbers=numbers
+            )
+            if legacy_eligible or independent:
+                self._receipts_booked_this_round.append(
+                    {
+                        "fingerprint": fp,
+                        "description": str(error),
+                        "pure": pure,
+                        "independent_evidence": independent,
+                    }
+                )
         self._state.findings.append(
             StateFinding(
                 id="RECEIPT_INVALID",

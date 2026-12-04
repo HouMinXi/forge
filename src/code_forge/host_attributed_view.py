@@ -196,3 +196,105 @@ def host_attributed_report(
         "excluded_indices": sorted(excluded),
         "kept_fingerprints": [finding.fingerprint for finding in product],
     }
+
+
+def ci_summary_counts(state, *, captured: list[dict] | None, booked: list[dict]) -> dict:
+    """Count active records, not unique defects or policy decisions."""
+    findings = list(state.findings)
+    interruptions = _captured_indices(findings, captured) if captured is not None else set()
+    related = _booked_indices(findings, [item for item in booked if item.get("pure") is True])
+    independent = _booked_indices(
+        findings, [item for item in booked if item.get("independent_evidence") is True]
+    )
+    code = blockers = unclassified = 0
+    for i, finding in enumerate(findings):
+        if finding.disposition not in (Disposition.CONFIRMED, Disposition.UNCERTAIN):
+            continue
+        if i in interruptions:
+            continue
+        if i in independent:
+            blockers += 1
+            continue
+        if i in related:
+            continue
+        if _receipt_shape(finding) and finding.receipt_subtype in (
+            "RECEIPT_SCHEMA",
+            "RECEIPT_COVERAGE",
+            "RECEIPT_EVIDENCE",
+        ):
+            blockers += 1
+        elif (
+            finding.source in ("L0", "L1", "RULEPACK")
+            and finding.disposition is Disposition.CONFIRMED
+            and finding.error is None
+            and finding.evidence_downgrade is None
+            and finding.diagnostic_kind is None
+            and type(finding.file) is str
+            and bool(finding.file)
+            and not finding.file.startswith("<")
+            and type(finding.line_range) is list
+            and len(finding.line_range) == 2
+            and all(type(line) is int for line in finding.line_range)
+            and 0 < finding.line_range[0] <= finding.line_range[1]
+            and (finding.source != "L1" or bool(finding.excerpt))
+        ):
+            code += 1
+        else:
+            unclassified += 1
+    return {
+        "confirmedCodeFindingRecords": code,
+        "attributedReviewInterruptions": len(interruptions) if captured is not None else None,
+        "independentEvidenceBlockerRecords": blockers,
+        "interruptionOnlyReceiptRecords": len(related - independent),
+        "unclassifiedRecords": unclassified,
+    }
+
+
+def has_independent_receipt_evidence(rows, captured, *, cycle, diff_hash, pass_numbers) -> bool:
+    """Require an exact acquisition row for each matched interruption before counting extras."""
+    import json
+
+    from .verify import _basis_kind
+
+    if type(rows) is not tuple or type(captured) is not tuple:
+        return False
+    matched = set(pass_numbers)
+    if len(captured) != len(matched) or not matched:
+        return False
+    for row in captured:
+        if (
+            type(row) is not tuple
+            or len(row) != 4
+            or row[0] != cycle
+            or type(row[1]) is not int
+            or row[1] not in matched
+            or row[2] != diff_hash
+            or type(row[3]) is not str
+            or rows.count(row) != 1
+        ):
+            return False
+        matched.remove(row[1])
+    for row in rows:
+        if type(row) is not tuple or len(row) != 4 or row in captured:
+            continue
+        row_cycle, number, row_diff_hash, body = row
+        if (
+            row_cycle != cycle
+            or type(number) is not int
+            or row_diff_hash != diff_hash
+            or type(body) is not str
+        ):
+            continue
+        try:
+            finding = json.loads(body)
+        except (ValueError, RecursionError):
+            continue
+        if (
+            type(finding) is dict
+            and type(finding.get("file")) is str
+            and type(finding.get("description")) is str
+            and _basis_kind(finding) not in {None, "verified"}
+            and (number not in pass_numbers or finding.get("channel") == "product")
+        ):
+            return True
+    return False
