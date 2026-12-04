@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Publish the optional LOCAL report without touching review artifacts."""
+"""Publish optional JSON reports and read the detached LOCAL MCP report."""
 
 import json
 import os
@@ -8,17 +8,27 @@ import tempfile
 from contextlib import suppress
 from pathlib import Path
 
-from .state import Verdict
+from .state import Mode, Verdict
 
 
 def publish_local_review_report(
     path: Path, verdict: Verdict, host_attribution: dict[str, int] | None
 ) -> None:
+    publish_review_report_file(path, "local-v1", Mode.LOCAL, verdict, host_attribution)
+
+
+def publish_review_report_file(
+    path: Path,
+    version: str,
+    mode: Mode,
+    verdict: Verdict,
+    host_attribution: dict[str, int] | None,
+) -> None:
     raw = (
         json.dumps(
             {
-                "reportVersion": "local-v1",
-                "mode": "local",
+                "reportVersion": version,
+                "mode": mode.value.lower(),
                 "verdict": verdict.value,
                 "hostAttribution": host_attribution,
             },

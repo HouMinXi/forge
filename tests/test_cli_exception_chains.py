@@ -517,3 +517,150 @@ def test_versioned_local_report_does_not_replace_symlink(tmp_path):
     assert link.is_symlink()
     assert target.read_bytes() == b"keep\n"
     assert not list(tmp_path.glob(".forge-local-report-*"))
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "healthy",
+        "interruption",
+        "oversize-sarif",
+        "oversize-sarif-stale",
+        "mixed-with-independent-receipt",
+        "stale",
+        "wrong-mode",
+        "wrong-verdict",
+        "missing",
+        "existing-destination",
+        "lock-destination",
+        "replaced-after-unlock",
+    ],
+)
+def test_versioned_ci_report_preserves_legacy_streams(pipeline, monkeypatch, capsys, case):
+    import json
+
+    from code_forge.state import Mode, save_state
+    from tests.test_host_attributed_view import (
+        _booked,
+        _captured,
+        _interrupt,
+        _product,
+        _receipt,
+        _state,
+    )
+
+    root, baseline = pipeline
+    lock_path = root / ".code-forge" / "code-forge.lock"
+    report = lock_path if case == "lock-destination" else root / "report.json"
+    if case == "existing-destination":
+        report.write_text("keep\n", encoding="utf-8")
+    if case.startswith("oversize-sarif"):
+        build_sarif_log = cli.build_sarif_log
+
+        def build_oversize(*args, **kwargs):
+            log = build_sarif_log(*args, **kwargs)
+            log["runs"][0].setdefault("properties", {})["fixturePadding"] = "x" * (1024 * 1024)
+            return log
+
+        monkeypatch.setattr(cli, "build_sarif_log", build_oversize)
+    interrupt = _interrupt("adversarial", kind="no_json")
+    receipt = _receipt("pass did not complete: c1p3 status=error")
+    findings = [] if case == "healthy" else [interrupt, receipt]
+    if case == "mixed-with-independent-receipt":
+        findings += [_product(), _receipt("independent evidence failure")]
+    verdict = Verdict.FAIL if findings else Verdict.PASS
+
+    def settle(*, l1_provider, state_path, mode, **kwargs):
+        assert mode is Mode.CI
+        if case == "missing":
+            return verdict
+        state = _state(findings, mode=Mode.LOCAL if case == "wrong-mode" else Mode.CI)
+        state.verdict = Verdict.PASS if case == "wrong-verdict" else verdict
+        digest = save_state(state, state_path, capture_sha256=True)
+        if findings:
+            l1_provider.last_host_attribution = {
+                "state_sha256": "0" * 64 if case.endswith("stale") else digest,
+                "captured": [_captured(interrupt, kind="no_json")],
+                "booked": [_booked(receipt)],
+            }
+        return verdict
+
+    monkeypatch.setattr(cli, "_run_hold_loop", settle)
+    reload = Mock(wraps=cli._load_report_state)
+    monkeypatch.setattr(cli, "_load_report_state", reload)
+    env = {"FORGE_MODE": "ci", "FORGE_PROJECT_DIR": str(root)}
+    assert cli._run(baseline, env, root) is verdict
+    old = capsys.readouterr()
+    assert reload.call_count == 1
+    reload.reset_mock()
+
+    if case == "replaced-after-unlock":
+        original_exit = cli.ForgeLock.__exit__
+
+        def replace_after_unlock(lock, *exc):
+            result = original_exit(lock, *exc)
+            assert not lock_path.exists()
+            save_state(_state([_product()], mode=Mode.CI), root / ".code-forge" / "state.json")
+            return result
+
+        monkeypatch.setattr(cli.ForgeLock, "__exit__", replace_after_unlock)
+    baseline.report_version = "ci-v1"
+    baseline.json_report_file = report
+    assert cli._run(baseline, env, root) is verdict
+    new = capsys.readouterr()
+    assert reload.call_count == 1
+    assert old.out == new.out
+    if case.startswith("oversize-sarif"):
+        assert len(old.out.encode("utf-8")) > 1024 * 1024
+        assert "hostAttribution" not in json.loads(new.out)["runs"][0]["properties"]
+        assert "code-forge: host-attribution unavailable" in new.err
+    diagnostic = "code-forge: CI JSON report not published; review result unchanged\n"
+    if case in {"existing-destination", "lock-destination"}:
+        assert new.err == old.err + diagnostic
+        if case == "existing-destination":
+            assert report.read_text(encoding="utf-8") == "keep\n"
+        else:
+            assert not report.exists()
+    else:
+        assert old.err == new.err
+        if case in {"wrong-mode", "wrong-verdict", "missing"}:
+            assert not report.exists()
+        else:
+            counts = None
+            if case != "healthy" and not case.endswith("stale"):
+                counts = {
+                    "version": 1,
+                    "remainingProductPathCount": 2 if case == "mixed-with-independent-receipt" else 0,
+                    "attributedInterruptCount": 1,
+                    "attributedReceiptBlockCount": 1,
+                }
+            assert json.loads(report.read_bytes()) == {
+                "reportVersion": "ci-v1",
+                "mode": "ci",
+                "verdict": verdict.value,
+                "hostAttribution": counts,
+            }
+
+
+@pytest.mark.parametrize(
+    ("mode", "options"),
+    [
+        ("local", []),
+        ("ci", ["--canary"]),
+        ("ci", ["--whole-file", "a.py"]),
+        ("ci", ["--outlet", "inline"]),
+        ("ci", ["--scope-ticket-dir", "scope"]),
+        ("ci", ["--diagnostic-ticket-dir", "diagnostic"]),
+    ],
+)
+def test_versioned_ci_report_refuses_unsupported_routes(tmp_path, monkeypatch, mode, options):
+    report = tmp_path / "report.json"
+    args = cli._build_parser().parse_args(
+        ["review", "--report-version", "ci-v1", "--json-report-file", str(report), *options]
+    )
+    probe = Mock(side_effect=AssertionError("repository probe reached"))
+    monkeypatch.setattr(cli, "is_git_repo", probe)
+    with pytest.raises(CliError, match="requires ordinary single-repository CI"):
+        cli._run(args, {"FORGE_MODE": mode}, tmp_path)
+    probe.assert_not_called()
+    assert not report.exists()

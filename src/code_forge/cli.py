@@ -253,19 +253,27 @@ def _local_review_report_counts(
     return None
 
 
-def _emit_local_review_report(
-    path: Path, lock_path: Path, verdict: Verdict, counts: dict[str, int] | None
+def _emit_review_report_file(
+    path: Path,
+    lock_path: Path,
+    version: str,
+    mode: Mode,
+    verdict: Verdict,
+    counts: dict[str, int] | None,
 ) -> None:
-    from .local_review_report import publish_local_review_report
+    from .local_review_report import publish_review_report_file
 
     try:
         # The lock file itself is absent here. Do not let the report become
         # stale-lock content that the next review would reclaim.
         if path.resolve() == lock_path.resolve():
             raise FileExistsError("reserved review lock destination")
-        publish_local_review_report(path, verdict, counts)
+        publish_review_report_file(path, version, mode, verdict, counts)
     except (OSError, RuntimeError):
-        print("code-forge: LOCAL JSON report not published; review result unchanged", file=sys.stderr)
+        print(
+            f"code-forge: {mode.value} JSON report not published; review result unchanged",
+            file=sys.stderr,
+        )
 
 
 def _emit_ci_output(
@@ -280,7 +288,8 @@ def _emit_ci_output(
     report_version: str = "v1",
     host_attribution: Any = None,
     show_host_attribution_summary: bool = False,
-) -> None:
+    detached_for: Verdict | None = None,
+) -> tuple[dict[str, int] | None] | None:
     """Emit SARIF to stdout and summary to stderr in CI mode.
 
     Re-loads state from disk for canonical view (catches any save_state
@@ -299,6 +308,9 @@ def _emit_ci_output(
     If load_state returns None -> silent return (no log warning).
     SARIF is best-effort output, NOT canonical artifact; state.json is
     canonical. Silent return matches "skip SARIF when state absent" semantics.
+    A requested sidecar detaches from this same reload, independently of
+    SARIF admission and its property budget. The tuple distinguishes
+    null attribution from no report.
     """
     if report_version not in ("v1", "v2"):
         raise ValueError("unsupported report version")
@@ -325,7 +337,7 @@ def _emit_ci_output(
         state_path, host_attribution if report_version == "v1" else None
     )
     if final_state is None:
-        return
+        return None
     tool_versions = {name: capture_tool_version(tc.command, tc.args) for name, tc in registry.items()}
     advisories = _load_advisories(state_path.parent / "advisory-findings.json")
     log_dict = build_sarif_log(
@@ -353,12 +365,21 @@ def _emit_ci_output(
     substrate = prepare_legacy_report(log_dict, stdout=legacy_stdout, stderr=legacy_summary)
     projection = classify_report_records(final_state) if substrate.sarif_document is not None else None
     prepared = prepare_report_views(substrate, projection)
+    detach = (
+        detached_for is not None
+        and report_version == "v1"
+        and final_state.mode is Mode.CI
+        and final_state.verdict is detached_for
+    )
+    detached_counts = None
     if report_version == "v1":
         stdout = prepared.stdout
         published_counts = None
-        if attribution_matches and substrate.sarif_document is not None:
+        if attribution_matches and (detach or substrate.sarif_document is not None):
             counts = _host_attributed_counts(final_state, host_attribution)
-            if counts is not None:
+            if detach:
+                detached_counts = counts
+            if counts is not None and substrate.sarif_document is not None:
                 stdout = add_host_attribution_counts(stdout, counts)
                 if stdout != prepared.stdout:
                     published_counts = counts
@@ -459,6 +480,7 @@ def _emit_ci_output(
         sys.stderr.write(final_stderr)
     if post_emit_hook is not None:
         post_emit_hook()
+    return (detached_counts,) if detach else None
 
 
 def _load_gate_backends(gate_yaml_path: Path) -> tuple[list, dict]:
@@ -758,15 +780,15 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     review_parser.add_argument(
         "--report-version",
-        choices=["v1", "v2", "local-v1"],
+        choices=["v1", "v2", "local-v1", "ci-v1"],
         default="v1",
         help="report presentation version (v2: ordinary single-repository CI subprocess only; "
-        "local-v1: ordinary LOCAL subprocess JSON file)",
+        "local-v1 / ci-v1: ordinary LOCAL / CI subprocess JSON file)",
     )
     review_parser.add_argument(
         "--json-report-file",
         type=Path,
-        help="new destination for an explicit --report-version local-v1 report",
+        help="new destination for an explicit local-v1 or ci-v1 report",
     )
     review_parser.add_argument(
         "--host-attributed",
@@ -4535,11 +4557,11 @@ def _run(args, env, cwd: Path, *, audit_diagnostics=None) -> Verdict:
     from .invocation_review import ReviewAuditDiagnostics
 
     report_version = getattr(args, "report_version", "v1")
-    if report_version not in ("v1", "v2", "local-v1"):
+    if report_version not in ("v1", "v2", "local-v1", "ci-v1"):
         raise CliError("unsupported report version")
-    local_report_path = getattr(args, "json_report_file", None)
-    if (report_version == "local-v1") != isinstance(local_report_path, Path):
-        raise CliError("--report-version local-v1 and --json-report-file must be used together")
+    report_file = getattr(args, "json_report_file", None)
+    if (report_version in ("local-v1", "ci-v1")) != isinstance(report_file, Path):
+        raise CliError("--report-version local-v1 or ci-v1 and --json-report-file must be used together")
     if report_version == "local-v1" and (
         resolve_mode(args.mode, env, sys.stdout.isatty()) != Mode.LOCAL
         or getattr(args, "whole_file", None)
@@ -4551,7 +4573,7 @@ def _run(args, env, cwd: Path, *, audit_diagnostics=None) -> Verdict:
         raise CliError(
             "--report-version local-v1 requires ordinary single-repository LOCAL subprocess review"
         )
-    if report_version == "v2" and (
+    if report_version in ("v2", "ci-v1") and (
         resolve_mode(args.mode, env, sys.stdout.isatty()) != Mode.CI
         or getattr(args, "whole_file", None)
         or getattr(args, "canary", False)
@@ -4559,7 +4581,9 @@ def _run(args, env, cwd: Path, *, audit_diagnostics=None) -> Verdict:
         or getattr(args, "scope_ticket_dir", None) is not None
         or getattr(args, "diagnostic_ticket_dir", None) is not None
     ):
-        raise CliError("--report-version v2 requires ordinary single-repository CI subprocess review")
+        raise CliError(
+            f"--report-version {report_version} requires ordinary single-repository CI subprocess review"
+        )
 
     if audit_diagnostics is None:
         audit_diagnostics = ReviewAuditDiagnostics()
@@ -4669,7 +4693,7 @@ def _run(args, env, cwd: Path, *, audit_diagnostics=None) -> Verdict:
     # gate.yaml raw for BACKEND consumption; the review_focus read below is
     # gated separately by is_trusted_focus, independent of backend trust.
     cfgs, gate_data = _load_gate_backends(gate_yaml_path)
-    if report_version in ("v2", "local-v1"):
+    if report_version in ("v2", "local-v1", "ci-v1"):
         # Cross-repository dispatch reads siblings independently of backend trust.
         _, report_siblings = _load_gate_siblings(gate_yaml_path)
         if (
@@ -4773,7 +4797,7 @@ def _run(args, env, cwd: Path, *, audit_diagnostics=None) -> Verdict:
         has_explicit_backend=has_explicit_backend,
         reachability_fn=_reachability,
     )
-    if report_version in ("v2", "local-v1") and outlet != "subprocess":
+    if report_version in ("v2", "local-v1", "ci-v1") and outlet != "subprocess":
         raise CliError(f"--report-version {report_version} requires subprocess review")
     if scope_ticket_directory is not None and (outlet != "subprocess" or kernel_cfg.enabled):
         raise CliError("--scope-ticket-dir supports only subprocess cross-repository review")
@@ -5467,7 +5491,7 @@ def _run(args, env, cwd: Path, *, audit_diagnostics=None) -> Verdict:
 
     # Step 7: lock + run. One audit lifecycle spans all rounds/HOLD cycles.
     primary = None
-    local_report_counts = None
+    report_payload = None
     try:
         with ForgeLock(lock_path):
             if mode == Mode.LOCAL:
@@ -5521,7 +5545,7 @@ def _run(args, env, cwd: Path, *, audit_diagnostics=None) -> Verdict:
             if explicit_host_view:
                 _emit_host_attributed_view(host_attribution, state_path)
             if mode == Mode.CI:
-                _emit_ci_output(
+                report_payload = _emit_ci_output(
                     state_path,
                     registry,
                     backend_name=(backend.name if backend.type == "api" else None),
@@ -5529,7 +5553,12 @@ def _run(args, env, cwd: Path, *, audit_diagnostics=None) -> Verdict:
                     manifest=_manifest_a,
                     assertion_outcome=assertion_outcome,
                     **({"report_version": "v2"} if report_version == "v2" else {}),
-                    show_host_attribution_summary=report_version == "v1" and not explicit_host_view,
+                    show_host_attribution_summary=report_version != "v2" and not explicit_host_view,
+                    **(
+                        {"detached_for": verdict}
+                        if report_version == "ci-v1" and verdict is not Verdict.PENDING
+                        else {}
+                    ),
                     **({"host_attribution": host_attribution} if host_attribution is not None else {}),
                 )
             elif mode == Mode.LOCAL:
@@ -5539,8 +5568,8 @@ def _run(args, env, cwd: Path, *, audit_diagnostics=None) -> Verdict:
                 if report_version == "local-v1" and verdict is not Verdict.PENDING:
                     # Detach counts before another review can replace state.
                     # Publication still waits for successful audit finalization.
-                    local_report_counts = _local_review_report_counts(
-                        state_path, verdict, host_attribution
+                    report_payload = (
+                        _local_review_report_counts(state_path, verdict, host_attribution),
                     )
     except BaseException as exc:  # noqa: BLE001 - retain original primary during cleanup
         primary = exc
@@ -5552,8 +5581,9 @@ def _run(args, env, cwd: Path, *, audit_diagnostics=None) -> Verdict:
         if ordinary_audit is not None:
             ordinary_audit.finalize(primary)
 
-    if report_version == "local-v1" and verdict is not Verdict.PENDING:
-        _emit_local_review_report(local_report_path, lock_path, verdict, local_report_counts)
+    if report_version in ("local-v1", "ci-v1") and report_payload is not None:
+        (counts,) = report_payload
+        _emit_review_report_file(report_file, lock_path, report_version, mode, verdict, counts)
     return verdict
 
 
