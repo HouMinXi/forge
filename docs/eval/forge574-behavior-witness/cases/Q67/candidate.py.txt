@@ -1,0 +1,6 @@
+"""Choose a supported paper size for a print job."""
+
+
+def choose_size(requested: tuple[str, ...], supported: frozenset[str]) -> str | None:
+    """Return the first supported size in preference order, or None."""
+    return next((size for size in requested if size in supported), None)

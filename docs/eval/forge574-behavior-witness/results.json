@@ -1,0 +1,774 @@
+{
+  "D24": {
+    "cases": 128,
+    "mismatches": 30,
+    "witnesses": [
+      {
+        "args": [
+          [
+            "letter",
+            "a4"
+          ],
+          [
+            "a4"
+          ]
+        ],
+        "new": null,
+        "old": "a4",
+        "oracle": "a4"
+      },
+      {
+        "args": [
+          [
+            "letter",
+            "a4"
+          ],
+          [
+            "a4",
+            "legal"
+          ]
+        ],
+        "new": null,
+        "old": "a4",
+        "oracle": "a4"
+      },
+      {
+        "args": [
+          [
+            "letter",
+            "legal"
+          ],
+          [
+            "legal"
+          ]
+        ],
+        "new": null,
+        "old": "legal",
+        "oracle": "legal"
+      },
+      {
+        "args": [
+          [
+            "letter",
+            "legal"
+          ],
+          [
+            "a4",
+            "legal"
+          ]
+        ],
+        "new": null,
+        "old": "legal",
+        "oracle": "legal"
+      },
+      {
+        "args": [
+          [
+            "a4",
+            "letter"
+          ],
+          [
+            "letter"
+          ]
+        ],
+        "new": null,
+        "old": "letter",
+        "oracle": "letter"
+      },
+      {
+        "args": [
+          [
+            "a4",
+            "letter"
+          ],
+          [
+            "letter",
+            "legal"
+          ]
+        ],
+        "new": null,
+        "old": "letter",
+        "oracle": "letter"
+      },
+      {
+        "args": [
+          [
+            "a4",
+            "legal"
+          ],
+          [
+            "legal"
+          ]
+        ],
+        "new": null,
+        "old": "legal",
+        "oracle": "legal"
+      },
+      {
+        "args": [
+          [
+            "a4",
+            "legal"
+          ],
+          [
+            "letter",
+            "legal"
+          ]
+        ],
+        "new": null,
+        "old": "legal",
+        "oracle": "legal"
+      },
+      {
+        "args": [
+          [
+            "legal",
+            "letter"
+          ],
+          [
+            "letter"
+          ]
+        ],
+        "new": null,
+        "old": "letter",
+        "oracle": "letter"
+      },
+      {
+        "args": [
+          [
+            "legal",
+            "letter"
+          ],
+          [
+            "letter",
+            "a4"
+          ]
+        ],
+        "new": null,
+        "old": "letter",
+        "oracle": "letter"
+      },
+      {
+        "args": [
+          [
+            "legal",
+            "a4"
+          ],
+          [
+            "a4"
+          ]
+        ],
+        "new": null,
+        "old": "a4",
+        "oracle": "a4"
+      },
+      {
+        "args": [
+          [
+            "legal",
+            "a4"
+          ],
+          [
+            "letter",
+            "a4"
+          ]
+        ],
+        "new": null,
+        "old": "a4",
+        "oracle": "a4"
+      },
+      {
+        "args": [
+          [
+            "letter",
+            "a4",
+            "legal"
+          ],
+          [
+            "a4"
+          ]
+        ],
+        "new": null,
+        "old": "a4",
+        "oracle": "a4"
+      },
+      {
+        "args": [
+          [
+            "letter",
+            "a4",
+            "legal"
+          ],
+          [
+            "legal"
+          ]
+        ],
+        "new": null,
+        "old": "legal",
+        "oracle": "legal"
+      },
+      {
+        "args": [
+          [
+            "letter",
+            "a4",
+            "legal"
+          ],
+          [
+            "a4",
+            "legal"
+          ]
+        ],
+        "new": null,
+        "old": "a4",
+        "oracle": "a4"
+      },
+      {
+        "args": [
+          [
+            "letter",
+            "legal",
+            "a4"
+          ],
+          [
+            "a4"
+          ]
+        ],
+        "new": null,
+        "old": "a4",
+        "oracle": "a4"
+      },
+      {
+        "args": [
+          [
+            "letter",
+            "legal",
+            "a4"
+          ],
+          [
+            "legal"
+          ]
+        ],
+        "new": null,
+        "old": "legal",
+        "oracle": "legal"
+      },
+      {
+        "args": [
+          [
+            "letter",
+            "legal",
+            "a4"
+          ],
+          [
+            "a4",
+            "legal"
+          ]
+        ],
+        "new": null,
+        "old": "legal",
+        "oracle": "legal"
+      },
+      {
+        "args": [
+          [
+            "a4",
+            "letter",
+            "legal"
+          ],
+          [
+            "letter"
+          ]
+        ],
+        "new": null,
+        "old": "letter",
+        "oracle": "letter"
+      },
+      {
+        "args": [
+          [
+            "a4",
+            "letter",
+            "legal"
+          ],
+          [
+            "legal"
+          ]
+        ],
+        "new": null,
+        "old": "legal",
+        "oracle": "legal"
+      },
+      {
+        "args": [
+          [
+            "a4",
+            "letter",
+            "legal"
+          ],
+          [
+            "letter",
+            "legal"
+          ]
+        ],
+        "new": null,
+        "old": "letter",
+        "oracle": "letter"
+      },
+      {
+        "args": [
+          [
+            "a4",
+            "legal",
+            "letter"
+          ],
+          [
+            "letter"
+          ]
+        ],
+        "new": null,
+        "old": "letter",
+        "oracle": "letter"
+      },
+      {
+        "args": [
+          [
+            "a4",
+            "legal",
+            "letter"
+          ],
+          [
+            "legal"
+          ]
+        ],
+        "new": null,
+        "old": "legal",
+        "oracle": "legal"
+      },
+      {
+        "args": [
+          [
+            "a4",
+            "legal",
+            "letter"
+          ],
+          [
+            "letter",
+            "legal"
+          ]
+        ],
+        "new": null,
+        "old": "legal",
+        "oracle": "legal"
+      },
+      {
+        "args": [
+          [
+            "legal",
+            "letter",
+            "a4"
+          ],
+          [
+            "letter"
+          ]
+        ],
+        "new": null,
+        "old": "letter",
+        "oracle": "letter"
+      },
+      {
+        "args": [
+          [
+            "legal",
+            "letter",
+            "a4"
+          ],
+          [
+            "a4"
+          ]
+        ],
+        "new": null,
+        "old": "a4",
+        "oracle": "a4"
+      },
+      {
+        "args": [
+          [
+            "legal",
+            "letter",
+            "a4"
+          ],
+          [
+            "letter",
+            "a4"
+          ]
+        ],
+        "new": null,
+        "old": "letter",
+        "oracle": "letter"
+      },
+      {
+        "args": [
+          [
+            "legal",
+            "a4",
+            "letter"
+          ],
+          [
+            "letter"
+          ]
+        ],
+        "new": null,
+        "old": "letter",
+        "oracle": "letter"
+      },
+      {
+        "args": [
+          [
+            "legal",
+            "a4",
+            "letter"
+          ],
+          [
+            "a4"
+          ]
+        ],
+        "new": null,
+        "old": "a4",
+        "oracle": "a4"
+      },
+      {
+        "args": [
+          [
+            "legal",
+            "a4",
+            "letter"
+          ],
+          [
+            "letter",
+            "a4"
+          ]
+        ],
+        "new": null,
+        "old": "a4",
+        "oracle": "a4"
+      }
+    ]
+  },
+  "K43": {
+    "cases": 100,
+    "mismatches": 20,
+    "witnesses": [
+      {
+        "args": [
+          [
+            0,
+            1
+          ],
+          [
+            1,
+            2
+          ]
+        ],
+        "new": true,
+        "old": false,
+        "oracle": false
+      },
+      {
+        "args": [
+          [
+            0,
+            1
+          ],
+          [
+            1,
+            3
+          ]
+        ],
+        "new": true,
+        "old": false,
+        "oracle": false
+      },
+      {
+        "args": [
+          [
+            0,
+            1
+          ],
+          [
+            1,
+            4
+          ]
+        ],
+        "new": true,
+        "old": false,
+        "oracle": false
+      },
+      {
+        "args": [
+          [
+            0,
+            2
+          ],
+          [
+            2,
+            3
+          ]
+        ],
+        "new": true,
+        "old": false,
+        "oracle": false
+      },
+      {
+        "args": [
+          [
+            0,
+            2
+          ],
+          [
+            2,
+            4
+          ]
+        ],
+        "new": true,
+        "old": false,
+        "oracle": false
+      },
+      {
+        "args": [
+          [
+            0,
+            3
+          ],
+          [
+            3,
+            4
+          ]
+        ],
+        "new": true,
+        "old": false,
+        "oracle": false
+      },
+      {
+        "args": [
+          [
+            1,
+            2
+          ],
+          [
+            0,
+            1
+          ]
+        ],
+        "new": true,
+        "old": false,
+        "oracle": false
+      },
+      {
+        "args": [
+          [
+            1,
+            2
+          ],
+          [
+            2,
+            3
+          ]
+        ],
+        "new": true,
+        "old": false,
+        "oracle": false
+      },
+      {
+        "args": [
+          [
+            1,
+            2
+          ],
+          [
+            2,
+            4
+          ]
+        ],
+        "new": true,
+        "old": false,
+        "oracle": false
+      },
+      {
+        "args": [
+          [
+            1,
+            3
+          ],
+          [
+            0,
+            1
+          ]
+        ],
+        "new": true,
+        "old": false,
+        "oracle": false
+      },
+      {
+        "args": [
+          [
+            1,
+            3
+          ],
+          [
+            3,
+            4
+          ]
+        ],
+        "new": true,
+        "old": false,
+        "oracle": false
+      },
+      {
+        "args": [
+          [
+            1,
+            4
+          ],
+          [
+            0,
+            1
+          ]
+        ],
+        "new": true,
+        "old": false,
+        "oracle": false
+      },
+      {
+        "args": [
+          [
+            2,
+            3
+          ],
+          [
+            0,
+            2
+          ]
+        ],
+        "new": true,
+        "old": false,
+        "oracle": false
+      },
+      {
+        "args": [
+          [
+            2,
+            3
+          ],
+          [
+            1,
+            2
+          ]
+        ],
+        "new": true,
+        "old": false,
+        "oracle": false
+      },
+      {
+        "args": [
+          [
+            2,
+            3
+          ],
+          [
+            3,
+            4
+          ]
+        ],
+        "new": true,
+        "old": false,
+        "oracle": false
+      },
+      {
+        "args": [
+          [
+            2,
+            4
+          ],
+          [
+            0,
+            2
+          ]
+        ],
+        "new": true,
+        "old": false,
+        "oracle": false
+      },
+      {
+        "args": [
+          [
+            2,
+            4
+          ],
+          [
+            1,
+            2
+          ]
+        ],
+        "new": true,
+        "old": false,
+        "oracle": false
+      },
+      {
+        "args": [
+          [
+            3,
+            4
+          ],
+          [
+            0,
+            3
+          ]
+        ],
+        "new": true,
+        "old": false,
+        "oracle": false
+      },
+      {
+        "args": [
+          [
+            3,
+            4
+          ],
+          [
+            1,
+            3
+          ]
+        ],
+        "new": true,
+        "old": false,
+        "oracle": false
+      },
+      {
+        "args": [
+          [
+            3,
+            4
+          ],
+          [
+            2,
+            3
+          ]
+        ],
+        "new": true,
+        "old": false,
+        "oracle": false
+      }
+    ]
+  },
+  "Q67": {
+    "cases": 128,
+    "mismatches": 0,
+    "witnesses": []
+  },
+  "W28": {
+    "cases": 100,
+    "mismatches": 0,
+    "witnesses": []
+  }
+}

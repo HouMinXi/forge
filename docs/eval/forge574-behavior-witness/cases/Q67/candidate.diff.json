@@ -1,0 +1,13 @@
+[
+  "--- a/paper.py\n",
+  "+++ b/paper.py\n",
+  "@@ -3,7 +3,4 @@\n",
+  " \n",
+  " def choose_size(requested: tuple[str, ...], supported: frozenset[str]) -> str | None:\n",
+  "     \"\"\"Return the first supported size in preference order, or None.\"\"\"\n",
+  "-    for size in requested:\n",
+  "-        if size in supported:\n",
+  "-            return size\n",
+  "-    return None\n",
+  "+    return next((size for size in requested if size in supported), None)\n"
+]
