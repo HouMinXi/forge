@@ -46,6 +46,7 @@ def pipeline(tmp_path, monkeypatch):
     monkeypatch.setattr(cli, "_check_backend_credentials", lambda *a, **kw: None)
     monkeypatch.setattr("code_forge.user_config.load_user_retry", dict)
     monkeypatch.setattr(cli, "_run_hold_loop", Mock(return_value=Verdict.PASS))
+    args.report_version = "v1"
     return tmp_path, args
 
 
@@ -730,7 +731,15 @@ def test_ci_summary_uses_explicit_selector_without_changing_legacy(pipeline, mon
         "code-forge: CI review summary confirmed-code=0 interruptions=unknown "
         f"independent-evidence-blockers={count} interruption-only-receipts=0 unclassified=0\n"
     )
-    assert json.loads(report.read_bytes()) == {
+    report_bytes = report.read_bytes()
+    report.unlink()
+    files_before = set(root.rglob("*.json"))
+    args.report_version = None
+    assert cli._run(args, env, root) is before
+    default = capsys.readouterr()
+    assert default == new
+    assert set(root.rglob("*.json")) == files_before
+    assert json.loads(report_bytes) == {
         "reportVersion": "ci-summary-v1",
         "mode": "ci",
         "verdict": before.value,

@@ -20,7 +20,8 @@ def state_file(tmp_path):
 
 def test_parser_default_and_explicit():
     parser = cli._build_parser()
-    assert parser.parse_args(["review"]).report_version == "v1"
+    assert parser.parse_args(["review"]).report_version is None
+    assert parser.parse_args(["review", "--report-version", "v1"]).report_version == "v1"
     assert parser.parse_args(["review", "--report-version", "v2"]).report_version == "v2"
 
 

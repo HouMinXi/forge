@@ -805,8 +805,8 @@ def _build_parser() -> argparse.ArgumentParser:
     review_parser.add_argument(
         "--report-version",
         choices=["v1", "v2", "local-v1", "ci-v1", "ci-summary-v1"],
-        default="v1",
-        help="report presentation version (v2: ordinary single-repository CI subprocess only; "
+        help="report presentation version (omit for the ordinary CI text summary; "
+        "v1: legacy; v2: ordinary single-repository CI subprocess only; "
         "local-v1 / ci-v1 / ci-summary-v1: ordinary LOCAL / CI subprocess JSON file)",
     )
     review_parser.add_argument(
@@ -4580,7 +4580,10 @@ def _run(args, env, cwd: Path, *, audit_diagnostics=None) -> Verdict:
     """Main pipeline body. Returns Verdict."""
     from .invocation_review import ReviewAuditDiagnostics
 
-    report_version = getattr(args, "report_version", "v1")
+    # Only the CLI parser's omitted selector opts into the CI text summary.
+    # An explicit v1 keeps the legacy presentation (including MCP's v1 pin).
+    requested_report = getattr(args, "report_version", "v1")
+    report_version = "v1" if requested_report is None else requested_report
     if report_version not in ("v1", "v2", "local-v1", "ci-v1", "ci-summary-v1"):
         raise CliError("unsupported report version")
     report_file = getattr(args, "json_report_file", None)
@@ -5571,6 +5574,19 @@ def _run(args, env, cwd: Path, *, audit_diagnostics=None) -> Verdict:
             if explicit_host_view:
                 _emit_host_attributed_view(host_attribution, state_path)
             if mode == Mode.CI:
+                # Cross-repository and inline dispatches return above. Keep
+                # other non-ordinary routes and explicit host-view requests
+                # on their existing presentation as well.
+                default_summary = (
+                    requested_report is None
+                    and outlet == "subprocess"
+                    and not _whole_file
+                    and _load_canary_config(args, gate_data) is None
+                    and not kernel_cfg.enabled
+                    and scope_ticket_directory is None
+                    and diagnostic_ticket_directory is None
+                    and not explicit_host_view
+                )
                 report_payload = _emit_ci_output(
                     state_path,
                     registry,
@@ -5581,9 +5597,12 @@ def _run(args, env, cwd: Path, *, audit_diagnostics=None) -> Verdict:
                     **({"report_version": "v2"} if report_version == "v2" else {}),
                     show_host_attribution_summary=report_version != "v2" and not explicit_host_view,
                     **(
-                        {"detached_for": verdict, "with_summary": report_version == "ci-summary-v1"}
-                        if report_version in ("ci-v1", "ci-summary-v1")
-                        and verdict is not Verdict.PENDING
+                        {
+                            "detached_for": verdict,
+                            "with_summary": default_summary or report_version == "ci-summary-v1",
+                        }
+                        if verdict is not Verdict.PENDING
+                        and (default_summary or report_version in ("ci-v1", "ci-summary-v1"))
                         else {}
                     ),
                     **({"host_attribution": host_attribution} if host_attribution is not None else {}),

@@ -348,9 +348,11 @@ keeps its verdict and exit code and reports the optional write failure on
 stderr. This does not change either published SARIF version or add a CI
 file selector to MCP. It is not a confirmed code-finding count.
 
-**CI summary (opt-in):**
+**CI review summary:** Ordinary single-repository CI subprocess reviews with
+no `--report-version` add a summary line to stderr without writing a report file.
+Use `--report-version v1` to keep the legacy text. To also save a JSON summary, run
 `code-forge review --mode ci --report-version ci-summary-v1 --json-report-file /path/to/new.json`.
-The existing SARIF and stderr lines are preserved. The new stderr summary and
+The existing SARIF and stderr lines are preserved. The added stderr line and
 the JSON file's `summary` separate confirmed code-finding records, live attributed
 review interruptions, independent evidence blockers, interruption-only receipts,
 and unclassified active records. These are counts of records, not deduplicated
@@ -361,7 +363,8 @@ unclassified. Stale or unavailable live attribution is `null` in JSON
 and `unknown` in the human summary. One receipt can carry independent evidence
 failure as well as an interruption; it remains an evidence blocker and the
 separately attributed interruption still counts. The file follows the same
-publication rules as `ci-v1`. This does not change the default, LOCAL, or MCP.
+publication rules as `ci-v1`. This only changes the text default for ordinary
+CI CLI reviews, not LOCAL, MCP, verdicts, exit codes, or review gates.
 For ordinary MCP reviews, omitting the version or explicitly choosing `v1`
 selects legacy presentation even when the CLI child runs in CI mode.
 
