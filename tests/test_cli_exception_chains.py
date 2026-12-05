@@ -752,3 +752,163 @@ def test_ci_summary_uses_explicit_selector_without_changing_legacy(pipeline, mon
             "unclassifiedRecords": 0,
         },
     }
+
+
+@pytest.mark.parametrize(
+    ("selector", "verdict", "show"),
+    [
+        pytest.param(None, Verdict.PASS, True, id="default-pass"),
+        pytest.param(None, Verdict.FAIL, True, id="default-fail"),
+        pytest.param(None, Verdict.PENDING, False, id="hold"),
+        pytest.param("v1", Verdict.FAIL, False, id="legacy"),
+        pytest.param("json", Verdict.FAIL, False, id="explicit-attribution"),
+    ],
+)
+def test_local_default_summary_only_for_ordinary_terminal_output(
+    pipeline, monkeypatch, capsys, selector, verdict, show
+):
+    root, args = pipeline
+    args.mode = "local"
+    args.report_version = selector if selector != "json" else None
+    args.local_attribution_json = selector == "json"
+
+    def settle(**kwargs):
+        assert ("local_summary" in kwargs) is (selector is None)
+        if show:
+            kwargs["local_summary"].append(
+                {
+                    "confirmedCodeFindingRecords": 0,
+                    "attributedReviewInterruptions": None,
+                    "independentEvidenceBlockerRecords": 0,
+                    "interruptionOnlyReceiptRecords": 0,
+                    "unclassifiedRecords": 0,
+                }
+            )
+        return verdict
+
+    monkeypatch.setattr(cli, "_run_hold_loop", settle)
+    assert cli._run(args, {"FORGE_PROJECT_DIR": str(root)}, root) is verdict
+    output = capsys.readouterr()
+    assert not output.out
+    assert ("LOCAL review summary" in output.err) is show
+    assert ("host-attribution-json" in output.err) is (selector == "json")
+
+
+@pytest.mark.parametrize(
+    "scenario",
+    ["healthy", "mixed", "replaced", "missing", "malformed", "pending", "wrong-mode", "wrong-verdict"],
+)
+def test_local_summary_requires_this_terminal_state(tmp_path, scenario):
+    from code_forge.state import Mode, save_state
+    from tests.test_host_attributed_view import (
+        _booked,
+        _captured,
+        _interrupt,
+        _product,
+        _receipt,
+        _state,
+    )
+
+    path = tmp_path / "state.json"
+    interruption = _interrupt("expert", kind="no_json")
+    receipt = _receipt("receipt acceptance: interrupted and evidence missing")
+    product = _product()
+    product.excerpt = "changed line"
+    findings = [] if scenario == "healthy" else [interruption, receipt, product]
+    state = _state(findings, mode=Mode.CI if scenario == "wrong-mode" else Mode.LOCAL)
+    state.verdict = (
+        Verdict.PASS
+        if scenario in ("healthy", "wrong-verdict")
+        else Verdict.PENDING
+        if scenario == "pending"
+        else Verdict.FAIL
+    )
+    digest = save_state(state, path, capture_sha256=True)
+    if scenario == "replaced":
+        state.round += 1  # Same mode, verdict and findings, different exact bytes.
+        save_state(state, path)
+    elif scenario == "missing":
+        path.unlink()
+    elif scenario == "malformed":
+        path.write_text("{")
+    attribution = (
+        {
+            "captured": [_captured(interruption, kind="no_json")],
+            "booked": [dict(_booked(receipt), pure=True, independent_evidence=True)],
+        }
+        if scenario == "mixed"
+        else None
+    )
+    verdict = state.verdict if scenario != "wrong-verdict" else Verdict.FAIL
+    result = cli._local_terminal_summary(path, verdict, digest, attribution)
+    if scenario == "mixed":
+        assert result == {
+            "confirmedCodeFindingRecords": 1,
+            "attributedReviewInterruptions": 1,
+            "independentEvidenceBlockerRecords": 1,
+            "interruptionOnlyReceiptRecords": 0,
+            "unclassifiedRecords": 0,
+        }
+    elif scenario == "healthy":
+        assert result is not None and result["attributedReviewInterruptions"] is None
+        assert result["confirmedCodeFindingRecords"] == result["unclassifiedRecords"] == 0
+    else:
+        assert result is None
+
+
+@pytest.mark.parametrize(("verdict", "exit_code"), [(Verdict.PASS, 0), (Verdict.FAIL, 1)])
+def test_local_summary_stderr_error_preserves_cli_result(
+    pipeline, monkeypatch, capsys, verdict, exit_code
+):
+    from code_forge.state import Mode, State, save_state
+
+    def settle(*, state_path, local_summary, **kwargs):
+        digest = save_state(State(mode=Mode.LOCAL, verdict=verdict), state_path, capture_sha256=True)
+        summary = cli._local_terminal_summary(state_path, verdict, digest, None)
+        assert summary is not None
+        local_summary.append(summary)
+        return verdict
+
+    stderr = sys.stderr
+    attempted = []
+
+    class OneWriteFails:
+        def write(self, text):
+            if text.startswith("code-forge: LOCAL review summary ") and not attempted:
+                attempted.append(text)
+                raise OSError("optional summary write failed")
+            return stderr.write(text)
+
+        def __getattr__(self, name):
+            return getattr(stderr, name)
+
+    monkeypatch.setattr(cli, "_run_hold_loop", settle)
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "code-forge",
+            "review",
+            "--mode",
+            "local",
+            "--allow-main",
+            "--backend",
+            "test",
+            "--registry",
+            "custom.yaml",
+            "--falsification-engine",
+            "stub",
+            "a.py",
+        ],
+    )
+    with monkeypatch.context() as patch:
+        patch.setattr(sys, "stderr", OneWriteFails())
+        result = cli.main()
+    assert len(attempted) == 1
+    assert result == exit_code
+    output = capsys.readouterr()
+    assert "LOCAL review summary" not in output.err
+    assert "unexpected error" not in output.err
+    assert output.err.splitlines()[-1].endswith(
+        f"command done: verdict={verdict.value} exit={exit_code}"
+    )
