@@ -1425,6 +1425,8 @@ async def _dispatch_cli(
             except OSError:
                 # The optional output must not prevent the ordinary LOCAL review.
                 log.warning("could not allocate optional LOCAL report directory")
+                # Keep the LOCAL fallback on legacy text even without a report file.
+                cli_args.extend(["--report-version", "v1"])
             if local_capture is not None:
                 cli_args.extend(
                     ["--report-version", "local-v1", "--json-report-file", str(local_capture.path)]

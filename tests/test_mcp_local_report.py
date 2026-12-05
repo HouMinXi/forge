@@ -288,6 +288,6 @@ async def test_capture_allocation_failure_still_runs_local(tmp_path, monkeypatch
     result = await server._dispatch_cli(
         ["review", "--mode", "local"], tmp_path, None, report_version="local-v1"
     )
-    assert run.call_args.args == ("review", "--mode", "local")
+    assert run.call_args.args == ("review", "--mode", "local", "--report-version", "v1")
     assert (result.structuredContent["verdict"], result.structuredContent["exit_code"]) == ("PASS", 0)
     assert "local_report" not in result.structuredContent

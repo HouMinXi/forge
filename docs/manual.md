@@ -368,6 +368,14 @@ CI CLI reviews, not LOCAL, MCP, verdicts, exit codes, or review gates.
 For ordinary MCP reviews, omitting the version or explicitly choosing `v1`
 selects legacy presentation even when the CLI child runs in CI mode.
 
+**LOCAL review summary:** ordinary single-repository LOCAL subprocess reviews
+with no report selector add the same record breakdown to stderr, before the
+final command marker. Use `--report-version v1` for legacy text. The summary
+requires the state saved by the same review to match its final verdict; it is
+absent on no-diff and unresolved HOLD runs. It does not change stdout, write a
+report file, or affect verdict and exit code. The optional LOCAL JSON schemas
+and MCP output remain unchanged.
+
 **LOCAL assertion advice:** ordinary single-repository LOCAL subprocess reviews
 write `local-assertion-report.json` beside the state file (normally
 `.code-forge/local-assertion-report.json`) and a `code-forge: test_assertion=...`

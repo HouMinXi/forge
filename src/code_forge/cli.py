@@ -253,6 +253,42 @@ def _local_review_report_counts(
     return None
 
 
+def _local_terminal_summary(
+    state_path: Path, verdict: Verdict, digest: str | None, host_attribution: Any
+) -> dict | None:
+    """Classify only the saved state of this terminal invocation."""
+    from .host_attributed_view import ci_summary_counts
+    from .state import load_state_snapshot
+
+    if digest is None or verdict is Verdict.PENDING:
+        return None
+    try:
+        state, matches = load_state_snapshot(state_path, expected_sha256=digest)
+        if not matches or state is None or state.mode is not Mode.LOCAL or state.verdict is not verdict:
+            return None
+        current = host_attribution if isinstance(host_attribution, dict) else None
+        return ci_summary_counts(
+            state,
+            captured=list(current.get("captured") or []) if current is not None else None,
+            booked=list(current.get("booked") or []) if current is not None else [],
+        )
+    except Exception:  # noqa: BLE001 -- Optional presentation cannot change the verdict.
+        return None
+
+
+def _emit_review_summary(mode: Mode, summary: dict) -> None:
+    interrupts = summary["attributedReviewInterruptions"]
+    print(
+        f"code-forge: {mode.value} review summary "
+        f"confirmed-code={summary['confirmedCodeFindingRecords']} "
+        f"interruptions={interrupts if interrupts is not None else 'unknown'} "
+        f"independent-evidence-blockers={summary['independentEvidenceBlockerRecords']} "
+        f"interruption-only-receipts={summary['interruptionOnlyReceiptRecords']} "
+        f"unclassified={summary['unclassifiedRecords']}",
+        file=sys.stderr,
+    )
+
+
 def _emit_review_report_file(
     path: Path,
     lock_path: Path,
@@ -494,16 +530,7 @@ def _emit_ci_output(
             captured=list(current.get("captured") or []) if attribution_matches else None,
             booked=list(current.get("booked") or []),
         )
-        interrupts = summary_counts["attributedReviewInterruptions"]
-        print(
-            "code-forge: CI review summary "
-            f"confirmed-code={summary_counts['confirmedCodeFindingRecords']} "
-            f"interruptions={interrupts if interrupts is not None else 'unknown'} "
-            f"independent-evidence-blockers={summary_counts['independentEvidenceBlockerRecords']} "
-            f"interruption-only-receipts={summary_counts['interruptionOnlyReceiptRecords']} "
-            f"unclassified={summary_counts['unclassifiedRecords']}",
-            file=sys.stderr,
-        )
+        _emit_review_summary(Mode.CI, summary_counts)
     return detached_counts, summary_counts
 
 
@@ -5521,8 +5548,28 @@ def _run(args, env, cwd: Path, *, audit_diagnostics=None) -> Verdict:
     # Step 7: lock + run. One audit lifecycle spans all rounds/HOLD cycles.
     primary = None
     report_payload = None
+    local_summary: list[dict] | None = None
     try:
         with ForgeLock(lock_path):
+            # Cross-repository and inline dispatches return above. Explicit views
+            # and non-ordinary routes retain their existing presentation.
+            default_summary = (
+                requested_report is None
+                and outlet == "subprocess"
+                and not _whole_file
+                and _load_canary_config(args, gate_data) is None
+                and not kernel_cfg.enabled
+                and scope_ticket_directory is None
+                and diagnostic_ticket_directory is None
+                and not getattr(args, "host_attributed", False)
+            )
+            local_summary = (
+                []
+                if mode is Mode.LOCAL
+                and default_summary
+                and not getattr(args, "local_attribution_json", False)
+                else None
+            )
             if mode == Mode.LOCAL:
                 clear_local_assertion_report(state_path)
             verdict = _run_hold_loop(
@@ -5555,6 +5602,7 @@ def _run(args, env, cwd: Path, *, audit_diagnostics=None) -> Verdict:
                 ctx_whole_file=bool(_whole_file),
                 ctx_canary=_load_canary_config(args, gate_data) is not None,
                 local_contract_sha256=local_contract_sha256,
+                **({"local_summary": local_summary} if local_summary is not None else {}),
                 **({"invocation_audit": ordinary_audit} if ordinary_audit is not None else {}),
             )
             # Keep advice and the final state reload in the same review lock.
@@ -5574,19 +5622,6 @@ def _run(args, env, cwd: Path, *, audit_diagnostics=None) -> Verdict:
             if explicit_host_view:
                 _emit_host_attributed_view(host_attribution, state_path)
             if mode == Mode.CI:
-                # Cross-repository and inline dispatches return above. Keep
-                # other non-ordinary routes and explicit host-view requests
-                # on their existing presentation as well.
-                default_summary = (
-                    requested_report is None
-                    and outlet == "subprocess"
-                    and not _whole_file
-                    and _load_canary_config(args, gate_data) is None
-                    and not kernel_cfg.enabled
-                    and scope_ticket_directory is None
-                    and diagnostic_ticket_directory is None
-                    and not explicit_host_view
-                )
                 report_payload = _emit_ci_output(
                     state_path,
                     registry,
@@ -5631,6 +5666,8 @@ def _run(args, env, cwd: Path, *, audit_diagnostics=None) -> Verdict:
     if report_version in ("local-v1", "ci-v1", "ci-summary-v1") and report_payload is not None:
         counts, summary = report_payload
         _emit_review_report_file(report_file, lock_path, report_version, mode, verdict, counts, summary)
+    if local_summary:
+        _emit_review_summary(Mode.LOCAL, local_summary[0])
     return verdict
 
 
@@ -5668,6 +5705,7 @@ def _run_hold_loop(
     ctx_canary=False,
     local_contract_sha256=None,
     invocation_audit=None,
+    local_summary: list[dict] | None = None,
 ) -> Verdict:
     """HOLD-resume loop. Bounded by MAX_HOLD_CYCLES."""
     for _cycle in range(MAX_HOLD_CYCLES):
@@ -5737,6 +5775,7 @@ def _run_hold_loop(
             ctx_whole_file=ctx_whole_file,
             ctx_canary=ctx_canary,
             local_contract_sha256=local_contract_sha256,
+            **({"capture_report_state": True} if local_summary is not None else {}),
             **({"invocation_audit": invocation_audit} if invocation_audit is not None else {}),
         )
         verdict = sm.run()
@@ -5778,6 +5817,12 @@ def _run_hold_loop(
                 cost_line += " (wall: %.1fs)" % (time.monotonic() - wall_t0)
             print(cost_line, file=sys.stderr)
         if verdict != Verdict.PENDING:
+            if local_summary is not None:
+                summary = _local_terminal_summary(
+                    state_path, verdict, sm.host_attribution_state_sha256, sm.host_attribution
+                )
+                if summary is not None:
+                    local_summary.append(summary)
             return verdict
         # M3: load state from disk (public API, not sm._state).
         from .state import load_state

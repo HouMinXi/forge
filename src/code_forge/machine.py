@@ -1000,6 +1000,7 @@ class StateMachine:
     coverage_exempt_patterns: list = field(default_factory=list)
     post_round_hook: Callable[[int], None] | None = None
     invocation_audit: object | None = field(default=None, kw_only=True)
+    capture_report_state: bool = field(default=False, kw_only=True)
     max_total_rounds: int = 20
     max_fix_attempts: int = MAX_FIX_ATTEMPTS_PER_FINGERPRINT
     clean_round_threshold: int = field(default=DEFAULT_CLEAN_ROUND_THRESHOLD)
@@ -6522,7 +6523,7 @@ class StateMachine:
             self._state.hold_reason = None
         try:
             self.host_attribution_state_sha256 = None
-            if self.host_attribution is None:
+            if self.host_attribution is None and not self.capture_report_state:
                 save_state(self._state, state_path)
             else:
                 self.host_attribution_state_sha256 = save_state(
