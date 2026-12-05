@@ -49,12 +49,20 @@ _BARE_BEHAVIOUR_SUBJECT = (
 # coordinated clause such as "the helper scans and still yields None".
 _SINGLETON_MODIFIER = r"(?:[a-z]{2,}ly|sometimes|often|always|never|now|still|also|then)"
 _SINGLETON_CLAUSE_START = re.compile(
-    r"(?:^|[.!?;:\n,]|\b(?:but|whereas|although|because|that|if|when|while|whether|unless)\b)"
+    r"(?:^|[.!?;:\n]|\b(?:but|whereas|although|because|that|if|when|while|whether|unless)\b)"
     r"\s*(?:(?:[-*>]\s+|\[(?:qodo|expert|adversarial)\]\s+))?"
     r"(?:(?:the[ \t]+)?(?:library|package|module)[ \t]+)?$",
     re.IGNORECASE,
 )
-_SINGLETON_COORDINATOR = re.compile(r"\b(?:and|or)[ \t]+$", re.IGNORECASE)
+# A comma or coordinator can continue the previous subject's predicate.
+_SINGLETON_CONTINUATION = re.compile(r"(?:,|\b(?:and|or)\b)\s*$", re.IGNORECASE)
+# Reporting/attitude verbs also introduce finite clauses without "that".
+_SINGLETON_COMPLEMENT = re.compile(
+    r"\b(?:assume[sd]?|expect(?:s|ed)?|assert(?:s|ed)?|claim(?:s|ed)?|"
+    r"report(?:s|ed)?|believe[sd]?|says?|said|show(?:s|ed)?|"
+    r"suggest(?:s|ed)?|confirm(?:s|ed)?)[ \t]+$",
+    re.IGNORECASE,
+)
 
 
 # Phrases that mark a claim about how some library or runtime BEHAVES,
@@ -175,9 +183,12 @@ def _has_singleton_subject(description: str, match: re.Match[str]) -> bool:
     prefix_start = max(0, start - 160)
     if _SINGLETON_CLAUSE_START.search(description, prefix_start, start):
         return True
-    return (
-        _SINGLETON_COORDINATOR.search(description, prefix_start, start) is not None
-        and re.fullmatch(_SINGLETON_MODIFIER, subject) is None
+    # An unmarked modifier is not a new subject at these weaker boundaries.
+    if re.fullmatch(_SINGLETON_MODIFIER, subject):
+        return False
+    return any(
+        pattern.search(description, prefix_start, start)
+        for pattern in (_SINGLETON_CONTINUATION, _SINGLETON_COMPLEMENT)
     )
 
 

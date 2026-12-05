@@ -490,8 +490,42 @@ def test_temporal_library_claim_matches_package_not_adverb():
             "The result on empty input is unchanged.",
             "The result when pandas still returns None is unchanged.",
         ),
+        (
+            "The guard assumes the function still returns None on empty input.",
+            "The guard assumes pandas returns None on empty input.",
+        ),
+        (
+            "The guard assumes that the function still returns None on empty input.",
+            "The guard assumes that pandas returns None on empty input.",
+        ),
+        (
+            "The helper logs an error, still returns None, and exits.",
+            "On the error path, pandas still returns None.",
+        ),
+        (
+            "The helper logs an error, unexpectedly returns None, and exits.",
+            "The helper logs an error, and pandas still returns None.",
+        ),
+        (
+            "The guard reports the helper now also returns None.",
+            "The guard reports pandas now also returns None.",
+        ),
     ],
-    ids=["still", "now-also", "subordinate", "conjunction", "dotted", "lens", "mixed", "overlap"],
+    ids=[
+        "still",
+        "now-also",
+        "subordinate",
+        "conjunction",
+        "dotted",
+        "lens",
+        "mixed",
+        "overlap",
+        "implicit-complement",
+        "explicit-complement",
+        "comma-adverb",
+        "comma-ly-adverb",
+        "reported-complement",
+    ],
 )
 def test_singleton_claim_requires_a_clause_subject(local, external):
     assert asserts_library_behaviour(local) is None
