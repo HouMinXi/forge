@@ -6,6 +6,7 @@ Binding construction and artifact-chain verification need coordinator clarificat
 see the accompanying requirement inventory. Missing APIs are never skipped.
 """
 
+import ast
 import copy
 import hashlib
 import importlib
@@ -606,6 +607,70 @@ def _mutable_ids(value):
 
 
 class TestDeclaration:
+    @pytest.mark.parametrize(
+        ("field", "change", "reason"),
+        [
+            ("native_exec_raw", "space", "source-drift: original declaration identity mismatch"),
+            (
+                "native_exec_expected_raw_sha256",
+                "digest",
+                "source-drift: original declaration identity mismatch",
+            ),
+            (
+                "native_exec_expected_canonical_sha256",
+                "digest",
+                "source-drift: canonical declaration identity mismatch",
+            ),
+            (
+                "native_exec_expected_canonical_sha256",
+                "null",
+                "protocol-invalid: expected a lowercase SHA-256 identity",
+            ),
+        ],
+        ids=["raw-text", "raw-digest", "canonical-digest", "mixed-null"],
+    )
+    def test_detached_refusal_publishes_terminal_result(
+        self, tmp_path, monkeypatch, run_detached_payload, declaration, field, change, reason
+    ):
+        from unittest.mock import Mock
+
+        from code_forge import mutation
+
+        raw = _raw(declaration)
+        monkeypatch.setenv(_ENV_KEY, raw)
+        spawn = Mock()
+        spawn.return_value.wait.return_value = 0
+        monkeypatch.setattr(subprocess, "Popen", spawn)
+        result_path = tmp_path / "result.json"
+        assert mutation.launch_detached_mutation(["subject.py"], ["pytest"], tmp_path, result_path)
+        script = spawn.call_args.args[0][2]
+        (assignment,) = [
+            node
+            for node in ast.parse(script).body
+            if isinstance(node, ast.Assign)
+            and len(node.targets) == 1
+            and isinstance(node.targets[0], ast.Name)
+            and node.targets[0].id == field
+        ]
+        value = {"space": raw + " ", "digest": "0" * 64, "null": None}[change]
+        if change == "space":
+            assert json.loads(value) == declaration
+        assert ast.literal_eval(assignment.value) != value
+        lines = script.splitlines(keepends=True)
+        lines[assignment.lineno - 1 : assignment.end_lineno] = [f"{field} = {value!r}\n"]
+        run = Mock()
+        monkeypatch.setattr(mutation, "run_mutation", run)
+        run_detached_payload("".join(lines))
+
+        run.assert_not_called()
+        result = json.loads(result_path.read_text())
+        assert result["status"] == "error"
+        assert result["message"] == reason
+        assert result["infra_errors"] == [reason]
+        assert result["completed_measurement"] is False
+        assert result["baseline_passed"] is False
+        assert result["inventory"] == {}
+
     @pytest.mark.parametrize("present", [False, True], ids=["absent", "present"])
     def test_capture_one_lookup_exact_text(self, compat, declaration, counted_environment, present):
         raw = _raw(declaration)

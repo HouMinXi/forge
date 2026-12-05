@@ -2352,6 +2352,7 @@ try:
 except Exception:
     pass
 
+evidence = {{}}
 try:
     from code_forge._mutation_native_compat import validate_native_exec_declaration
     validate_native_exec_declaration(
@@ -2359,7 +2360,6 @@ try:
         expected_raw_sha256=native_exec_expected_raw_sha256,
         expected_canonical_sha256=native_exec_expected_canonical_sha256,
     )
-    evidence = {{}}
     mm_findings, _infra = run_mutation(
         diff_files=diff_files,
         baseline_cmd=baseline_cmd,
