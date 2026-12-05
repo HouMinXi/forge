@@ -111,13 +111,18 @@ _BEHAVIOURAL_CLAIM_PATTERNS = (
     # Singleton values are not class names. For a bare subject, bind the
     # verb directly so "the old expression ... the new one returns False"
     # does not borrow an earlier word as a package name.
+    # Do not borrow the adverb in "the function now returns None" or
+    # "it correctly yields None". Marked/versioned subjects still count.
     r"(?!\b(?:expression|comparison|predicate|result|one|and|but|then)\b)"
+    r"(?!(?<!`)(?:now|correctly)\b(?![ \t]*\())"
+    # An empty tuple here is a concrete input, not a package name.
+    r"(?!(?<=\bempty )tuple\b)"
     + _BARE_BEHAVIOUR_SUBJECT
     # A parenthesized version qualifies the package, not the returned value.
     + r"`*(?:[ \t]*\([ \t]*(?:[vV]|[vV]ersion[ \t]+)?[0-9]+"
     r"(?:\.[0-9]+){0,3}(?:(?:a|b|rc)[0-9]+)?[ \t]*\)`*)?"
     r"(?:,?[ \t]+(?:when|if|with|without|for|in|on|under)\b[^,.!?;\n]{1,40},?)?"
-    r"[ \t]+(?:(?:[a-z]{2,}ly|sometimes|often|always|never)[ \t]+)?"
+    r"[ \t]+(?:(?:[a-z]{2,}ly|sometimes|often|always|never|now)[ \t]+)?"
     r"(?:returns|raises|yields)[ \t]+(?:True|False|None)\b",
     # "isinstance(x, Y) is True/False" -- an assertion with a truth value
     r"\bisinstance\s*\([^)]*\)\s+(?:is|returns|evaluates to)\s+(?:True|False)",

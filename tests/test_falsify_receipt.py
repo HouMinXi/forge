@@ -396,6 +396,14 @@ def test_library_boolean_and_version_claims_still_require_host_evidence():
         "numpy>=1.20 registers np.bool_ in the numbers ABCs",
         "requests.Session returns False for the invalid response",
         "pandas returns False when given an empty mask",
+        "pandas now returns None when given an empty mask",
+        "pandas (v2) now returns None for an empty mask",
+        "requests.Session now returns None",
+        "example.tuple correctly yields None",
+        "pandas on an empty tuple yields None",
+        "`now` returns None",
+        "now (v2) returns None",
+        "The function now returns None, but pandas now returns None on this input.",
         "pandas (v2) returns False for an empty mask.",
         "pandas (2.1) returns False",
         "`pandas` (version 2.0.1) returns False",
@@ -420,3 +428,28 @@ def test_library_boolean_and_version_claims_still_require_host_evidence():
                         "receipt": {"command": "not run", "output": "not verified"},
                     }
                     assert RealFalsifier().falsify(finding) is Disposition.UNCERTAIN, claim
+
+
+@pytest.mark.parametrize(
+    "claim",
+    [
+        "The function now returns None instead of falling back.",
+        "It previously returned 'a4' and now returns None.",
+        "The empty tuple correctly yields None.",
+        "It correctly yields None.",
+    ],
+    ids=["local-function", "local-transition", "local-empty-tuple", "local-adverb"],
+)
+def test_temporal_local_return_does_not_require_library_evidence(claim):
+    assert asserts_library_behaviour(claim) is None
+    for verdict in (Disposition.CONFIRMED, Disposition.DISMISSED):
+        for description, reasoning in ((claim, DIFF_CLAIM), (DIFF_CLAIM, claim)):
+            finding = _finding(description)
+            with patch("code_forge.falsify_real.llm_invoke") as invoke:
+                invoke.return_value.content = {"verdict": verdict.value, "reasoning": reasoning}
+                assert RealFalsifier().falsify(finding) is verdict
+
+
+def test_temporal_library_claim_matches_package_not_adverb():
+    claim = "The function now returns None, but pandas now returns None on this input."
+    assert asserts_library_behaviour(claim) == "pandas now returns None"
