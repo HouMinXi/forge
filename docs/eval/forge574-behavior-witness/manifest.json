@@ -1,0 +1,42 @@
+{
+  "D24": {
+    "baseline_commit": "64825a22a13600ea0ee9fce9884a49b5e7c3ea6b",
+    "contract": "first-supported-size",
+    "expect_difference": true,
+    "files": {
+      "baseline.py.txt": "589b6a86b78ca28eb66925f544d222482f151f14fd4c8176c147b177c639b43b",
+      "candidate.diff": "af5d7cee2ca1141f5ed1e98bb68fc0779c21453c9c5b07ce8b4f9791b511ed64",
+      "candidate.py.txt": "8e18ebf508b1adcf7c3509a965677244c8bf9e7c9c93f568db5d32851c0b3b1a"
+    }
+  },
+  "K43": {
+    "baseline_commit": "7fbf2603b73cda787523971909a8161fc3496d36",
+    "contract": "half-open-overlap",
+    "expect_difference": true,
+    "files": {
+      "baseline.py.txt": "ee82fe23a7486272c57780eb43e4af47209daafbffeefa3c558f7d2663e8914e",
+      "candidate.diff": "9f80f9da4854d4665d0baa52af16c1c5d5285580597441f42df32f26166f9e98",
+      "candidate.py.txt": "4e97ae642167f94fa33e0838d1951c3fc699879c347859a33d803c2f72f14515"
+    }
+  },
+  "Q67": {
+    "baseline_commit": "64825a22a13600ea0ee9fce9884a49b5e7c3ea6b",
+    "contract": "first-supported-size",
+    "expect_difference": false,
+    "files": {
+      "baseline.py.txt": "589b6a86b78ca28eb66925f544d222482f151f14fd4c8176c147b177c639b43b",
+      "candidate.diff": "510088e4f58c17a736bbddd937dd72c9688e3657f108e529fa3cee20cc3fdda9",
+      "candidate.py.txt": "ffcbcc1a591883d36a9f05542b51a80fbc0a6c6b2846922d0e64eeca6a0a19c7"
+    }
+  },
+  "W28": {
+    "baseline_commit": "7fbf2603b73cda787523971909a8161fc3496d36",
+    "contract": "half-open-overlap",
+    "expect_difference": false,
+    "files": {
+      "baseline.py.txt": "ee82fe23a7486272c57780eb43e4af47209daafbffeefa3c558f7d2663e8914e",
+      "candidate.diff": "5276c42f5ba79a98f8a6924c7abe121ea76d9800f4ab1d4141249cf5fd2885c4",
+      "candidate.py.txt": "0f265d326c62f3d77844c073cf5e92c6e503f5570e72ec46af95e85fc15c122b"
+    }
+  }
+}
