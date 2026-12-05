@@ -57,7 +57,7 @@ semgrep = [
     # must use the same admitted range; `forge doctor` audits the extra.
     # 1.183 drops Intel macOS binaries, including x86_64 Python under Rosetta.
     # Keep the non-Intel cap one release above the last admitted release.
-    "semgrep>=1.176,<1.183; platform_system == 'Darwin' and platform_machine == 'x86_64'",
+    "semgrep>=1.176,<1.188; platform_system == 'Darwin' and platform_machine == 'x86_64'",
     "semgrep>=1.176,<1.188; platform_system != 'Darwin' or platform_machine != 'x86_64'",
 ]
 # Only the corpus GENERATOR needs this -- building tests/eval/swebench from
