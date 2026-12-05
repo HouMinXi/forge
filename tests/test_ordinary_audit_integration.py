@@ -913,6 +913,8 @@ def test_isolated_hold_controller_reuses_same_adapter_across_machine_instances(
     class ControlledMachine:
         def __init__(self, **kwargs):
             constructors.append(kwargs)
+            self.host_attribution = None
+            self.host_attribution_state_sha256 = None
 
         def run(self):
             return Verdict.PENDING if len(constructors) == 1 else Verdict.FAIL
