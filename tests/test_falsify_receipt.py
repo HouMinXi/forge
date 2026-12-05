@@ -365,3 +365,54 @@ def test_library_claim_uncertain_reason_is_not_rewritten():
             invoke.return_value.content = {"verdict": "UNCERTAIN", "reasoning": reasoning}
             assert RealFalsifier().falsify(finding) == Disposition.UNCERTAIN
         assert finding.falsify_reasoning == reasoning
+
+
+@pytest.mark.parametrize(
+    ("claim", "expected"),
+    [
+        pytest.param(
+            "The overlap check evaluates 2 <= 2 and returns True for touching intervals.",
+            "CONFIRMED",
+            id="numeric-comparison",
+        ),
+        pytest.param(
+            "The old expression could return True where the new one returns False.",
+            "DISMISSED",
+            id="boolean-comparison",
+        ),
+    ],
+)
+def test_local_comparison_does_not_require_library_evidence(claim, expected):
+    assert asserts_library_behaviour(claim) is None
+    for description, reasoning in ((claim, DIFF_CLAIM), (DIFF_CLAIM, claim)):
+        finding = _finding(description)
+        with patch("code_forge.falsify_real.llm_invoke") as invoke:
+            invoke.return_value.content = {"verdict": expected, "reasoning": reasoning}
+            assert RealFalsifier().falsify(finding) == Disposition(expected)
+
+
+def test_library_boolean_and_version_claims_still_require_host_evidence():
+    for claim in (
+        "numpy>=1.20 registers np.bool_ in the numbers ABCs",
+        "requests.Session returns False for the invalid response",
+        "pandas returns False when given an empty mask",
+        "pandas, when given an empty mask, returns False",
+        "`pandas` returns False",
+        "pandas on this input returns False",
+        "httpx typically returns None on this path",
+        "redis returns Cached",
+        "httpx raises ReadTimeout",
+        "isinstance(x, numbers.Real) is False for numpy scalars",
+        "The expression returns False, but pandas returns a view.",
+    ):
+        assert asserts_library_behaviour(claim) is not None, claim
+        for verdict in ("CONFIRMED", "DISMISSED"):
+            for description, reasoning in ((claim, DIFF_CLAIM), (DIFF_CLAIM, claim)):
+                finding = _finding(description)
+                with patch("code_forge.falsify_real.llm_invoke") as invoke:
+                    invoke.return_value.content = {
+                        "verdict": verdict,
+                        "reasoning": reasoning,
+                        "receipt": {"command": "not run", "output": "not verified"},
+                    }
+                    assert RealFalsifier().falsify(finding) is Disposition.UNCERTAIN, claim
