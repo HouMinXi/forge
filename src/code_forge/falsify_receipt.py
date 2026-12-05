@@ -37,6 +37,14 @@ import re
 from dataclasses import dataclass
 from typing import Optional
 
+# Common code nouns are not bare package names.
+_BARE_BEHAVIOUR_SUBJECT = (
+    r"(?<![\w.])(?!this\b|the\b|it\b|_)"
+    r"(?!(?:function|method|helper|caller|callee|wrapper|handler|loop|"
+    r"branch|guard|check|test|code|line|block|path|call)\b)"
+    r"[a-z][a-z0-9_]{2,}\b"
+)
+
 # Phrases that mark a claim about how some library or runtime BEHAVES,
 # as opposed to a claim about the code under review. Each is anchored to
 # a behavioural verb so that merely naming a library does not trigger it:
@@ -44,7 +52,9 @@ from typing import Optional
 # view" is a claim about numpy.
 _BEHAVIOURAL_CLAIM_PATTERNS = (
     # "<lib> >= X.Y does/registers/returns/raises ..."
-    r"\b[\w.]+\s*[><=]=?\s*[\d.]+\s+\w*\s*(?:does|registers|returns|raises|adds|removes|changes)",
+    # The left operand must be library-shaped, not a number in a comparison.
+    r"(?<![\w.])[A-Za-z]\w*(?:\.[A-Za-z_]\w*)*"
+    r"\s*[><=]=?\s*[\d.]+\s+\w*\s*(?:does|registers|returns|raises|adds|removes|changes)",
     # "<lib> registers X in ..." / "pandas returns a copy".
     #
     # The subject must look like an EXTERNAL module reference: a dotted
@@ -93,17 +103,22 @@ _BEHAVIOURAL_CLAIM_PATTERNS = (
     # that, "the loop returns early" and "httpx raises ReadTimeout" are
     # the same shape to a regex.
     #
-    # Common code nouns are excluded as subjects along with this/the/it:
-    # "function returns None" and "helper raises ValueError" are about
-    # the diff, and they satisfy every structural test otherwise.
-    r"(?<![\w.])(?!this\b|the\b|it\b|_)"
-    r"(?!(?:function|method|helper|caller|callee|wrapper|handler|loop|"
-    r"branch|guard|check|test|code|line|block|path|call)\b)"
-    r"[a-z][a-z0-9_]{2,}\b"
-    r"[^.!?\n]{0,40}?\b(?:returns|raises|yields)\b\s+"
+    _BARE_BEHAVIOUR_SUBJECT + r"[^.!?\n]{0,40}?\b(?:returns|raises|yields)\b\s+"
     r"(?:a |an |the )?"
+    r"(?!(?:True|False|None)\b)"
     r"(?:[A-Z]\w*(?:Error|Exception|Timeout|Warning)?|"
     r"cop(?:y|ies)|view|reference|generator|coroutine|iterator)\b",
+    # Singleton values are not class names. For a bare subject, bind the
+    # verb directly so "the old expression ... the new one returns False"
+    # does not borrow an earlier word as a package name.
+    r"(?!\b(?:expression|comparison|predicate|result|one|and|but|then)\b)"
+    + _BARE_BEHAVIOUR_SUBJECT
+    # A parenthesized version qualifies the package, not the returned value.
+    + r"`*(?:[ \t]*\([ \t]*(?:[vV]|[vV]ersion[ \t]+)?[0-9]+"
+    r"(?:\.[0-9]+){0,3}(?:(?:a|b|rc)[0-9]+)?[ \t]*\)`*)?"
+    r"(?:,?[ \t]+(?:when|if|with|without|for|in|on|under)\b[^,.!?;\n]{1,40},?)?"
+    r"[ \t]+(?:(?:[a-z]{2,}ly|sometimes|often|always|never)[ \t]+)?"
+    r"(?:returns|raises|yields)[ \t]+(?:True|False|None)\b",
     # "isinstance(x, Y) is True/False" -- an assertion with a truth value
     r"\bisinstance\s*\([^)]*\)\s+(?:is|returns|evaluates to)\s+(?:True|False)",
     # "the <lib> API guarantees/documents ..."
