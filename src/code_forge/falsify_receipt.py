@@ -113,7 +113,10 @@ _BEHAVIOURAL_CLAIM_PATTERNS = (
     # does not borrow an earlier word as a package name.
     r"(?!\b(?:expression|comparison|predicate|result|one|and|but|then)\b)"
     + _BARE_BEHAVIOUR_SUBJECT
-    + r"`*(?:,?[ \t]+(?:when|if|with|without|for|in|on|under)\b[^,.!?;\n]{1,40},?)?"
+    # A parenthesized version qualifies the package, not the returned value.
+    + r"`*(?:[ \t]*\([ \t]*(?:[vV]|[vV]ersion[ \t]+)?[0-9]+"
+    r"(?:\.[0-9]+){0,3}(?:(?:a|b|rc)[0-9]+)?[ \t]*\)`*)?"
+    r"(?:,?[ \t]+(?:when|if|with|without|for|in|on|under)\b[^,.!?;\n]{1,40},?)?"
     r"[ \t]+(?:(?:[a-z]{2,}ly|sometimes|often|always|never)[ \t]+)?"
     r"(?:returns|raises|yields)[ \t]+(?:True|False|None)\b",
     # "isinstance(x, Y) is True/False" -- an assertion with a truth value
