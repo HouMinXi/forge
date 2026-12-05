@@ -45,6 +45,18 @@ _BARE_BEHAVIOUR_SUBJECT = (
     r"[a-z][a-z0-9_]{2,}\b"
 )
 
+# These describe the predicate; they are not independent subjects in a
+# coordinated clause such as "the helper scans and still yields None".
+_SINGLETON_MODIFIER = r"(?:[a-z]{2,}ly|sometimes|often|always|never|now|still|also|then)"
+_SINGLETON_CLAUSE_START = re.compile(
+    r"(?:^|[.!?;:\n,]|\b(?:but|whereas|although|because|that|if|when|while|whether|unless)\b)"
+    r"\s*(?:(?:[-*>]\s+|\[(?:qodo|expert|adversarial)\]\s+))?"
+    r"(?:(?:the[ \t]+)?(?:library|package|module)[ \t]+)?$",
+    re.IGNORECASE,
+)
+_SINGLETON_COORDINATOR = re.compile(r"\b(?:and|or)[ \t]+$", re.IGNORECASE)
+
+
 # Phrases that mark a claim about how some library or runtime BEHAVES,
 # as opposed to a claim about the code under review. Each is anchored to
 # a behavioural verb so that merely naming a library does not trigger it:
@@ -108,22 +120,14 @@ _BEHAVIOURAL_CLAIM_PATTERNS = (
     r"(?!(?:True|False|None)\b)"
     r"(?:[A-Z]\w*(?:Error|Exception|Timeout|Warning)?|"
     r"cop(?:y|ies)|view|reference|generator|coroutine|iterator)\b",
-    # Singleton values are not class names. For a bare subject, bind the
-    # verb directly so "the old expression ... the new one returns False"
-    # does not borrow an earlier word as a package name.
-    # Do not borrow the adverb in "the function now returns None" or
-    # "it correctly yields None". Marked/versioned subjects still count.
-    r"(?!\b(?:expression|comparison|predicate|result|one|and|but|then)\b)"
-    r"(?!(?<!`)(?:now|correctly)\b(?![ \t]*\())"
-    # An empty tuple here is a concrete input, not a package name.
-    r"(?!(?<=\bempty )tuple\b)"
-    + _BARE_BEHAVIOUR_SUBJECT
-    # A parenthesized version qualifies the package, not the returned value.
-    + r"`*(?:[ \t]*\([ \t]*(?:[vV]|[vV]ersion[ \t]+)?[0-9]+"
+    # Bare singleton claims need an independent subject. The match is
+    # checked against its clause below; dotted claims have their own rule.
+    r"(?P<singleton_subject>" + _BARE_BEHAVIOUR_SUBJECT + r")"
+    r"`*(?P<singleton_version>[ \t]*\([ \t]*(?:[vV]|[vV]ersion[ \t]+)?[0-9]+"
     r"(?:\.[0-9]+){0,3}(?:(?:a|b|rc)[0-9]+)?[ \t]*\)`*)?"
     r"(?:,?[ \t]+(?:when|if|with|without|for|in|on|under)\b[^,.!?;\n]{1,40},?)?"
-    r"[ \t]+(?:(?:[a-z]{2,}ly|sometimes|often|always|never|now)[ \t]+)?"
-    r"(?:returns|raises|yields)[ \t]+(?:True|False|None)\b",
+    r"(?:[ \t]+" + _SINGLETON_MODIFIER + r"){0,3}"
+    r"[ \t]+(?:returns|raises|yields)[ \t]+(?:True|False|None)\b",
     # "isinstance(x, Y) is True/False" -- an assertion with a truth value
     r"\bisinstance\s*\([^)]*\)\s+(?:is|returns|evaluates to)\s+(?:True|False)",
     # "the <lib> API guarantees/documents ..."
@@ -157,6 +161,26 @@ class ReceiptCheck:
         return self.needs_receipt and not self.has_receipt
 
 
+def _has_singleton_subject(description: str, match: re.Match[str]) -> bool:
+    subject = match.group("singleton_subject")
+    start, end = match.span("singleton_subject")
+    if match.group("singleton_version") or (
+        start > 0 and description[start - 1] == "`" and description[end : end + 1] == "`"
+    ):
+        return True
+    if subject in {"expression", "comparison", "predicate", "result", "one", "and", "but", "then"}:
+        return False
+    if subject in {"now", "correctly"}:
+        return False
+    prefix_start = max(0, start - 160)
+    if _SINGLETON_CLAUSE_START.search(description, prefix_start, start):
+        return True
+    return (
+        _SINGLETON_COORDINATOR.search(description, prefix_start, start) is not None
+        and re.fullmatch(_SINGLETON_MODIFIER, subject) is None
+    )
+
+
 def asserts_library_behaviour(description: str) -> Optional[str]:
     """Return the matched phrase if this claims how a library behaves.
 
@@ -166,9 +190,13 @@ def asserts_library_behaviour(description: str) -> Optional[str]:
     if not description:
         return None
     for pattern in _COMPILED:
-        m = pattern.search(description)
-        if m:
-            return m.group(0)[:120]
+        cursor = 0
+        while (m := pattern.search(description, cursor)) is not None:
+            if not m.groupdict().get("singleton_subject") or _has_singleton_subject(description, m):
+                return m.group(0)[:120]
+            # Retry past just the rejected subject. Its match can enclose a
+            # qualified claim in a subordinate clause ("result when pandas ...").
+            cursor = m.end("singleton_subject")
     return None
 
 

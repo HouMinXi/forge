@@ -453,3 +453,54 @@ def test_temporal_local_return_does_not_require_library_evidence(claim):
 def test_temporal_library_claim_matches_package_not_adverb():
     claim = "The function now returns None, but pandas now returns None on this input."
     assert asserts_library_behaviour(claim) == "pandas now returns None"
+
+
+@pytest.mark.parametrize(
+    ("local", "external"),
+    [
+        (
+            "The function still returns None on the error path.",
+            "pandas still returns None on the error path.",
+        ),
+        (
+            "The function now also returns None.",
+            "pandas (v2) now also returns None.",
+        ),
+        (
+            "The guard unexpectedly returns False.",
+            "If pandas unexpectedly returns False, the guard handles it.",
+        ),
+        (
+            "The helper handles the empty path and still yields None.",
+            "The helper handles the empty path and pandas still yields None.",
+        ),
+        (
+            "The helper handles empty input; it then yields None.",
+            "The helper handles empty input; requests.Session still yields None.",
+        ),
+        (
+            "The function still returns None on the error path.",
+            "[expert] pandas now also returns None.",
+        ),
+        (
+            "The function now also returns None.",
+            "The function now also returns None, but pandas still returns None.",
+        ),
+        (
+            "The result on empty input is unchanged.",
+            "The result when pandas still returns None is unchanged.",
+        ),
+    ],
+    ids=["still", "now-also", "subordinate", "conjunction", "dotted", "lens", "mixed", "overlap"],
+)
+def test_singleton_claim_requires_a_clause_subject(local, external):
+    assert asserts_library_behaviour(local) is None
+    matched = asserts_library_behaviour(external)
+    assert matched is not None and matched.startswith(("pandas", "requests.Session"))
+    for verdict in (Disposition.CONFIRMED, Disposition.DISMISSED):
+        for text, expected in ((local, verdict), (external, Disposition.UNCERTAIN)):
+            for description, reasoning in ((text, DIFF_CLAIM), (DIFF_CLAIM, text)):
+                finding = _finding(description)
+                with patch("code_forge.falsify_real.llm_invoke") as invoke:
+                    invoke.return_value.content = {"verdict": verdict.value, "reasoning": reasoning}
+                    assert RealFalsifier().falsify(finding) is expected
