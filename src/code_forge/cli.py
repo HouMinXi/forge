@@ -5667,7 +5667,11 @@ def _run(args, env, cwd: Path, *, audit_diagnostics=None) -> Verdict:
         counts, summary = report_payload
         _emit_review_report_file(report_file, lock_path, report_version, mode, verdict, counts, summary)
     if local_summary:
-        _emit_review_summary(Mode.LOCAL, local_summary[0])
+        try:
+            _emit_review_summary(Mode.LOCAL, local_summary[0])
+        except OSError:
+            # A failed optional write cannot replace the completed review result.
+            pass
     return verdict
 
 

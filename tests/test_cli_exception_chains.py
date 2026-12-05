@@ -854,3 +854,61 @@ def test_local_summary_requires_this_terminal_state(tmp_path, scenario):
         assert result["confirmedCodeFindingRecords"] == result["unclassifiedRecords"] == 0
     else:
         assert result is None
+
+
+@pytest.mark.parametrize(("verdict", "exit_code"), [(Verdict.PASS, 0), (Verdict.FAIL, 1)])
+def test_local_summary_stderr_error_preserves_cli_result(
+    pipeline, monkeypatch, capsys, verdict, exit_code
+):
+    from code_forge.state import Mode, State, save_state
+
+    def settle(*, state_path, local_summary, **kwargs):
+        digest = save_state(State(mode=Mode.LOCAL, verdict=verdict), state_path, capture_sha256=True)
+        summary = cli._local_terminal_summary(state_path, verdict, digest, None)
+        assert summary is not None
+        local_summary.append(summary)
+        return verdict
+
+    stderr = sys.stderr
+    attempted = []
+
+    class OneWriteFails:
+        def write(self, text):
+            if text.startswith("code-forge: LOCAL review summary ") and not attempted:
+                attempted.append(text)
+                raise OSError("optional summary write failed")
+            return stderr.write(text)
+
+        def __getattr__(self, name):
+            return getattr(stderr, name)
+
+    monkeypatch.setattr(cli, "_run_hold_loop", settle)
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "code-forge",
+            "review",
+            "--mode",
+            "local",
+            "--allow-main",
+            "--backend",
+            "test",
+            "--registry",
+            "custom.yaml",
+            "--falsification-engine",
+            "stub",
+            "a.py",
+        ],
+    )
+    with monkeypatch.context() as patch:
+        patch.setattr(sys, "stderr", OneWriteFails())
+        result = cli.main()
+    assert len(attempted) == 1
+    assert result == exit_code
+    output = capsys.readouterr()
+    assert "LOCAL review summary" not in output.err
+    assert "unexpected error" not in output.err
+    assert output.err.splitlines()[-1].endswith(
+        f"command done: verdict={verdict.value} exit={exit_code}"
+    )
