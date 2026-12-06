@@ -1,0 +1,23 @@
+{
+  "other_revision": {
+    "actual": true,
+    "host": "rejected",
+    "reason": "snapshot.observation"
+  },
+  "overlap": {
+    "actual": true,
+    "host": "passed",
+    "oracle": true,
+    "relevance": "insufficient_for_touching_claim"
+  },
+  "replaced_payload": {
+    "adapter": "rejected",
+    "reason": "selected call digest mismatch"
+  },
+  "touching": {
+    "actual": true,
+    "host": "passed",
+    "oracle": false,
+    "relevance": "supports_finding"
+  }
+}
