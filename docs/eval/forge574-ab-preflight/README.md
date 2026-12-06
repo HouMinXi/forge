@@ -4,12 +4,20 @@ Source: Forge 11e181cc2c71e9bf2599b1c9fa26a3b270f5a6c1. Requires Forge's Python 
 From a Forge checkout that has this commit object and the Python dependencies, run:
 
 ```sh
-PYTHON=.venv/bin/python bash docs/eval/forge574-ab-preflight/replay.sh /tmp/new-preflight-output
-cmp docs/eval/forge574-ab-preflight/preflight-result.json /tmp/new-preflight-output/preflight-result.json
+(
+  set -e
+  archive=docs/eval/forge574-ab-preflight
+  out=$(mktemp -d)
+  PYTHON=.venv/bin/python bash "$archive/replay.sh" "$out"
+  for file in manifest.json inputs/catalog/review.json inputs/catalog/context.json \
+      inputs/catalog/reader.py preflight-result.json; do
+    cmp "$archive/$file" "$out/$file"
+  done
+)
 ```
 The replay exports the pinned Git source locally before loading Forge. It refuses a missing commit before creating an output and does not import the current working copy. A modified temperature is rejected by the offline attempt ledger before reservation; this is not an end-to-end live sender test.
 
-The output directory must not contain the fixture yet. The resulting `preflight-result.json` should be byte-identical to the copy in this archive. It records body receipts (length and SHA-256), not raw provider responses.
+The output directory must not contain the fixture yet. All four regenerated inputs and the report must match this archive byte for byte. The report records body receipts (length and SHA-256), not raw provider responses.
 Run the bundled project's baseline checks with `PYTHONPATH=src python -m pytest -q docs/eval/review-followup`.
 
 Catalog is a fresh synthetic wiring control; it is disclosed and excluded from quality evaluation.
