@@ -6,6 +6,8 @@ verify each L1 candidate.  Maps the verdict to a Disposition value.
 
 from __future__ import annotations
 
+from collections.abc import Callable
+from dataclasses import dataclass
 from io import StringIO
 from typing import Optional
 
@@ -210,13 +212,28 @@ def _diff_for_file(diff_text: Optional[str], path: str, line_range: Optional[lis
     return text
 
 
+@dataclass(frozen=True, slots=True)
+class FalsificationObservation:
+    """Detached metadata for the falsifier result, not the final gate decision."""
+
+    fingerprint: str
+    file: str
+    line_range: tuple[int, ...]
+    disposition: Disposition
+
+
 class RealFalsifier(Falsifier):
     def __init__(
         self,
         backend: Optional[BackendConfig] = None,
         diff_text: Optional[str] = None,
         context_rows=None,
+        *,
+        observer: Callable[[FalsificationObservation], object] | None = None,
     ):
+        # Trusted in-process callers only. No config, model, or CLI input can
+        # enable this internal observer; it must be safe to call concurrently.
+        self._observer = observer
         self._backend = backend
         # FactRows from context sources (RemovedSymbolReaders today). The
         # A4-0 misses that remained were refactor-shaped changes whose
@@ -232,6 +249,24 @@ class RealFalsifier(Falsifier):
         self._diff_text = diff_text
 
     def falsify(self, finding: StateFinding, *, host_audit=None) -> Disposition:
+        result = self._falsify(finding, host_audit=host_audit)
+        if self._observer is not None:
+            try:
+                self._observer(
+                    FalsificationObservation(
+                        finding.fingerprint,
+                        finding.file,
+                        tuple(finding.line_range),
+                        result,
+                    )
+                )
+            except Exception:  # noqa: BLE001, S110
+                # Optional reporting cannot replace a result that was already
+                # decided. Do not log the exception, which can contain raw data.
+                pass
+        return result
+
+    def _falsify(self, finding: StateFinding, *, host_audit=None) -> Disposition:
         prompt = (
             _PROMPT_PREFIX
             + "File: "
