@@ -18143,6 +18143,8 @@
     "tests/test_invocation_tail_drain.py::test_api_error_envelope_keeps_provider_classification_with_tail_limit[rate_limit_exceeded-True]",
     "tests/test_invocation_tail_drain.py::test_api_error_envelope_keeps_provider_classification_with_tail_limit[unknown_fixture_error-False]",
     "tests/test_invocation_tail_drain.py::test_api_error_envelope_keeps_provider_classification_with_tail_limit[unknown_fixture_error-True]",
+    "tests/test_invocation_tail_drain.py::test_delayed_http_chunk_end_is_still_complete[False]",
+    "tests/test_invocation_tail_drain.py::test_delayed_http_chunk_end_is_still_complete[True]",
     "tests/test_invocation_tail_drain.py::test_each_tail_failure_reports_the_reason_it_names",
     "tests/test_invocation_tail_drain.py::test_error_envelope_survives_tail_deadline_and_strict_seal[False]",
     "tests/test_invocation_tail_drain.py::test_error_envelope_survives_tail_deadline_and_strict_seal[True]",

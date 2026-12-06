@@ -72,8 +72,18 @@ def server(mode):
         def do_GET(self):
             self.send_response(200)
             self.send_header("Content-Type", "text/event-stream")
+            if mode == "delayed_chunk_end":
+                self.send_header("Transfer-Encoding", "chunked")
             self.end_headers()
             try:
+                if mode == "delayed_chunk_end":
+                    self.wfile.write(b"%x\r\n" % len(BODY) + BODY + b"\r\n")
+                    self.wfile.flush()
+                    if not stop.wait(1.05):
+                        tail = b": opaque wire tail\n"
+                        self.wfile.write(b"%x\r\n" % len(tail) + tail + b"\r\n0\r\n\r\n")
+                        self.wfile.flush()
+                    return
                 self.wfile.write(BODY)
                 self.wfile.flush()
                 if mode == "slow_eof":
@@ -106,22 +116,34 @@ def server(mode):
 @pytest.mark.parametrize("strict", [False, True])
 def test_real_localhost_tail_drain(mode, strict):
     wire, raw, warnings = capture(strict=strict)
-    with server(mode) as url, urllib.request.urlopen(url, timeout=2) as response:  # noqa: S310 - local HTTP fixture
+    with server(mode) as url, urllib.request.urlopen(url, timeout=4) as response:  # noqa: S310 - local HTTP fixture
         start = time.monotonic()
         if strict and mode != "slow_eof":
             with pytest.raises(LLMInvokeError) as caught:
-                _read_sse(response, start + 2, wire_capture=wire)
+                _read_sse(response, start + 4, wire_capture=wire)
             assert caught.value.kind == "audit_persistence_error"
             assert not caught.value.retryable
         else:
-            result = _read_sse(response, start + 2, wire_capture=wire)
+            result = _read_sse(response, start + 4, wire_capture=wire)
             assert result["choices"][0]["message"]["content"] == "ok"
-        assert time.monotonic() - start < 0.8
+        assert time.monotonic() - start < 2.8
     state = wire.seal()
     assert state.complete is (mode == "slow_eof")
     assert state.eof_seen is (mode == "slow_eof")
     assert raw.getvalue().startswith(BODY)
     assert warnings == ([] if mode == "slow_eof" else ["capture_tail_deadline"])
+
+
+@pytest.mark.parametrize("strict", [False, True])
+def test_delayed_http_chunk_end_is_still_complete(strict):
+    """A valid HTTP body can end well after the SSE parser has seen DONE."""
+    wire, raw, warnings = capture(strict=strict)
+    with server("delayed_chunk_end") as url, urllib.request.urlopen(url, timeout=4) as response:  # noqa: S310 - local HTTP fixture
+        result = _read_sse(response, time.monotonic() + 4, wire_capture=wire)
+    assert result["choices"][0]["message"]["content"] == "ok"
+    assert raw.getvalue() == BODY + b": opaque wire tail\n"
+    assert wire.seal().complete and wire.seal().eof_seen
+    assert warnings == []
 
 
 @pytest.mark.parametrize("strict", [False, True])
