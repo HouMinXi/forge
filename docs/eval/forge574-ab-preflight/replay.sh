@@ -1,9 +1,20 @@
 #!/usr/bin/env bash
-set -eu
+set -euo pipefail
 unset PYTHONOPTIMIZE
-export PYTHONDONTWRITEBYTECODE=1 PYTHONPATH="$PWD/src${PYTHONPATH:+:$PYTHONPATH}"
 py="${PYTHON:-python}"
 export FORGE574_PREFLIGHT_OUT="${1:?Provide a new output directory}"
+# Import only tracked source exported from the recorded commit, never $PWD/src.
+pin=11e181cc2c71e9bf2599b1c9fa26a3b270f5a6c1
+if ! resolved=$(git --no-lazy-fetch rev-parse --verify "$pin^{commit}" 2>/dev/null) || [[ "$resolved" != "$pin" ]]; then
+    printf 'pinned Forge source unavailable: %s\n' "$pin" >&2
+    exit 2
+fi
+source_dir=$(mktemp -d)
+trap 'rm -rf -- "$source_dir"' EXIT
+git --no-lazy-fetch archive "$resolved" src | tar -xf - -C "$source_dir"
+export FORGE574_SOURCE_DIR="$source_dir/src" FORGE574_SOURCE_REVISION="$resolved"
+export PYTHONDONTWRITEBYTECODE=1 PYTHONSAFEPATH=1
+export PYTHONPATH="$FORGE574_SOURCE_DIR${PYTHONPATH:+:$PYTHONPATH}"
 "$py" - <<'PY'
 import hashlib
 import json
@@ -107,8 +118,16 @@ from os import environ
 from unittest.mock import patch
 from code_forge import llm_invoke
 from code_forge.eval.review_followup import experiment, experiment_adapter
-from code_forge.eval.review_followup.attempt_plan import AttemptSlot, PairedAttemptGate
-from code_forge.eval.review_followup.fixtures import InputError
+from code_forge.eval.review_followup import attempt_plan, fixtures
+
+source_dir = Path(environ["FORGE574_SOURCE_DIR"]).resolve()
+for module in (llm_invoke, experiment, experiment_adapter, attempt_plan, fixtures):
+    if not Path(module.__file__).resolve().is_relative_to(source_dir):
+        raise SystemExit(f"unexpected Forge module origin: {module.__name__}")
+
+AttemptSlot = attempt_plan.AttemptSlot
+PairedAttemptGate = attempt_plan.PairedAttemptGate
+InputError = fixtures.InputError
 
 root = Path(environ["FORGE574_PREFLIGHT_OUT"])
 
@@ -206,7 +225,7 @@ for i in range(3):
 
 result = dict(
     kind="offline-calibration-only",
-    forge_revision="11e181cc2c71e9bf2599b1c9fa26a3b270f5a6c1",
+    forge_revision=environ["FORGE574_SOURCE_REVISION"],
     socket_connections=0,
     model_requests=0,
     captured_json_bodies=12,

@@ -1,12 +1,14 @@
 # Forge #574: offline request preflight
 
 Source: Forge 11e181cc2c71e9bf2599b1c9fa26a3b270f5a6c1. Requires Forge's Python dependencies.
-From the Forge repository root with its dependencies installed, run:
+From a Forge checkout that has this commit object and the Python dependencies, run:
 
 ```sh
 PYTHON=.venv/bin/python bash docs/eval/forge574-ab-preflight/replay.sh /tmp/new-preflight-output
 cmp docs/eval/forge574-ab-preflight/preflight-result.json /tmp/new-preflight-output/preflight-result.json
 ```
+The replay exports the pinned Git source locally before loading Forge. It refuses a missing commit before creating an output and does not import the current working copy. A modified temperature is rejected by the offline attempt ledger before reservation; this is not an end-to-end live sender test.
+
 The output directory must not contain the fixture yet. The resulting `preflight-result.json` should be byte-identical to the copy in this archive. It records body receipts (length and SHA-256), not raw provider responses.
 Run the bundled project's baseline checks with `PYTHONPATH=src python -m pytest -q docs/eval/review-followup`.
 
