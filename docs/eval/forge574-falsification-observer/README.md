@@ -18,6 +18,7 @@ event. A trusted caller must keep its callback fast, safe for concurrent calls,
 and any retained output private. This is not an isolation boundary for
 untrusted Python code and does not intercept process cancellation.
 
-Manual tests from the repository root:
+The observer contract tests run in the standard service-free Linux CI suite.
+To run them on their own from the repository root:
 
-    python -m pytest -q docs/eval/forge574-falsification-observer/test_observer.py
+    python -m pytest -q tests/test_falsification_observer.py
