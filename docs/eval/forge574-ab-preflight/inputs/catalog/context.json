@@ -1,0 +1,40 @@
+{
+  "schema": 1,
+  "case": "catalog",
+  "review_input_sha256": "8819314d1b6504acd10f6b8cfd56c09eff4977b8661291e74b29f606fe4d15c8",
+  "groups": {
+    "catalog": {
+      "diff": "@@ export_summary @@\n-    return len(visible_rows(rows))\n+    return len(rows)",
+      "contract": "The summary counts only rows shown in the catalog.",
+      "lenses": {
+        "qodo": "Correctness",
+        "expert": "Maintainability",
+        "adversarial": "Boundary behavior"
+      },
+      "baseline": [
+        "background"
+      ],
+      "limit_bytes": 900
+    }
+  },
+  "candidates": [
+    {
+      "id": "background",
+      "group": "catalog",
+      "revision": "synthetic:catalog-v1",
+      "relationship": "background",
+      "artifact": "reader",
+      "start": 0,
+      "end": 57
+    },
+    {
+      "id": "reader",
+      "group": "catalog",
+      "revision": "synthetic:catalog-v1",
+      "relationship": "reader",
+      "artifact": "reader",
+      "start": 57,
+      "end": 135
+    }
+  ]
+}

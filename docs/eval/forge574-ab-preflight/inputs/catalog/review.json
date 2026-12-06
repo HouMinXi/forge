@@ -1,0 +1,26 @@
+{
+  "schema": 1,
+  "case": "catalog",
+  "task": "first_review",
+  "base": "synthetic:catalog-v0",
+  "candidate": "synthetic:catalog-v1",
+  "groups": [
+    {
+      "id": "catalog",
+      "artifacts": [
+        "reader"
+      ]
+    }
+  ],
+  "prior_findings": [],
+  "artifacts": [
+    {
+      "id": "reader",
+      "case": "catalog",
+      "role": "candidate",
+      "revision": "synthetic:catalog-v1",
+      "sha256": "5bff43d03bab2158f306e07a0886ee4d461c8ca5c646af9104c6f8f889fe6876",
+      "path": "inputs/catalog/reader.py"
+    }
+  ]
+}

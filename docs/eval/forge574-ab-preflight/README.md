@@ -1,0 +1,17 @@
+# Forge #574: offline request preflight
+
+Source: Forge 11e181cc2c71e9bf2599b1c9fa26a3b270f5a6c1. Requires Forge's Python dependencies.
+From the Forge repository root with its dependencies installed, run:
+
+```sh
+PYTHON=.venv/bin/python bash docs/eval/forge574-ab-preflight/replay.sh /tmp/new-preflight-output
+cmp docs/eval/forge574-ab-preflight/preflight-result.json /tmp/new-preflight-output/preflight-result.json
+```
+The output directory must not contain the fixture yet. The resulting `preflight-result.json` should be byte-identical to the copy in this archive. It records body receipts (length and SHA-256), not raw provider responses.
+Run the bundled project's baseline checks with `PYTHONPATH=src python -m pytest -q docs/eval/review-followup`.
+
+Catalog is a fresh synthetic wiring control; it is disclosed and excluded from quality evaluation.
+
+For a formal blinded trial, register disjoint, unseen lineages of benign changes and clean controls, and put answer keys outside the review inputs. Freeze revision, diff, group, lens order, concrete model/route, request settings, arm order and attempt cap before sending. Only the optional context block may change.
+
+Keep failures and unstarted slots, and retain the pre-filter and post-verification outputs separately. Lock independent classifications before revealing arms. Count confirmed findings once per root per case; separately report absent initial findings, verification drops, false blockers, uncertain, and run completion. A narrow run can report no measured improvement; it cannot claim general equivalence. Live authorization and fixed concrete route are outside this preflight. No production CLI routing or scoring was exercised by the new fixture.

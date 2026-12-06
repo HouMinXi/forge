@@ -1,0 +1,14 @@
+{
+  "schema": 1,
+  "cases": [
+    {
+      "id": "catalog",
+      "lineage": "catalog-preflight-only",
+      "split": "calibration",
+      "input": {
+        "path": "inputs/catalog/review.json",
+        "sha256": "8819314d1b6504acd10f6b8cfd56c09eff4977b8661291e74b29f606fe4d15c8"
+      }
+    }
+  ]
+}
