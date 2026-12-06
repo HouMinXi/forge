@@ -18,7 +18,9 @@ from .invocation_stream import (
 )
 
 
-TAIL_SECONDS = 0.250
+# A live gateway can take about one second to end the HTTP body after DONE.
+# Leave bounded headroom without changing the request deadline or byte cap.
+TAIL_SECONDS = 2.0
 TAIL_BYTES = 64 * 1024
 
 
