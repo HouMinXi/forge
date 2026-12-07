@@ -11,6 +11,7 @@ Reviewer-provided code_excerpts flow: reviewer JSON -> l1_provider
 from __future__ import annotations
 
 import logging
+import math
 import os
 import re
 from pathlib import Path
@@ -101,6 +102,17 @@ class _SpawnedReview(str):
         return reply
 
 
+def _observed_duration(value: object) -> float | None:
+    """Only plain, finite elapsed times can enter accounting."""
+    if type(value) not in (int, float):
+        return None
+    try:
+        duration = float(value)
+    except OverflowError:
+        return None
+    return duration if math.isfinite(duration) and duration >= 0.0 else None
+
+
 def _record_pass_usage(
     call: _L1Call | None,
     pass_name: str,
@@ -170,13 +182,13 @@ def _run_chunk(
             if rejection_state is not None:
                 rejection_state.acquisition_failures.append(findings[-1])
             usage = e.observed_usage if isinstance(e, LLMInvokeError) else None
-            duration = e.duration_s if isinstance(e, LLMInvokeError) else None
+            duration = _observed_duration(e.duration_s) if isinstance(e, LLMInvokeError) else None
             observed = _record_pass_usage(rejection_state, pass_name, chunk, usage, duration)
             total_usage = _sum_usage(total_usage, observed)
             total_duration += duration if duration is not None else 0.0
             continue
         if isinstance(raw, _SpawnedReview):
-            duration = raw.duration_s
+            duration = _observed_duration(raw.duration_s)
             usage = raw.usage
             raw = str(raw)  # Keep the old JSON/evidence contract byte-for-byte.
         else:

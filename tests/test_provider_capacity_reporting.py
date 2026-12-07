@@ -814,8 +814,7 @@ def test_malformed_optional_provider_metadata_does_not_execute_callbacks(
         error.usage = UnsafeDict(input_tokens=1)
     else:
         error.usage = Unsafe()
-    # Duration aggregation is a separate unchanged factory contract. Use the
-    # public spawn route, whose diagnostics must serialize safely.
+    # Use the public spawn route; both diagnostics and accounting must be safe.
     root = review_workspace
 
     def spawn(role, diff):
@@ -846,6 +845,15 @@ def test_malformed_optional_provider_metadata_does_not_execute_callbacks(
     else:
         assert metadata["usage"] is None
     assert "NaN" not in json.dumps(report)
+
+    def reject_nonfinite(value):
+        raise AssertionError(f"non-finite number in persisted state: {value}")
+
+    state = json.loads((root / ".code-forge/state.json").read_text(), parse_constant=reject_nonfinite)
+    if malformed in ("object", "nan"):
+        row = next(row for row in state["cost"]["per_pass"] if row["pass_name"] == "adversarial")
+        assert row["duration_s"] is None
+        assert state["cost"]["total_duration_s"] == 0.0
 
 
 @pytest.mark.parametrize("mode", ["LOCAL", "CI"])

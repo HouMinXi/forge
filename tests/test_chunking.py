@@ -453,13 +453,13 @@ def test_outlet_c_usage_distinguishes_reported_zero_partial_and_legacy():
 
     raw = TestRunChunkAttemptedCollector._VALID
     replies = {
-        "qodo": _SpawnedReview(raw, Usage(known_fields=frozenset({"input_tokens"})), 0.1),
+        "qodo": _SpawnedReview(raw, Usage(known_fields=frozenset({"input_tokens"})), 0.0),
         "expert": _SpawnedReview(raw, Usage(27, known_fields=frozenset({"input_tokens"})), 0.2),
         "adversarial": raw,
     }
     call = _L1Call(lambda _: None)
     call.pass_usage = []
-    findings, excerpts, usage, _ = _run_chunk(
+    findings, excerpts, usage, duration = _run_chunk(
         SMALL_DIFF, lambda name, _: replies[name], tuple(replies), rejection_state=call
     )
     assert not findings and len(excerpts) == 3
@@ -468,6 +468,8 @@ def test_outlet_c_usage_distinguishes_reported_zero_partial_and_legacy():
         (27, None, False),
         (None, None, False),
     ]
+    assert [r["duration_s"] for r in call.pass_usage] == [0.0, 0.2, None]
+    assert duration == 0.2
     assert not usage.known_fields
 
 
@@ -479,16 +481,20 @@ def test_outlet_c_keeps_usage_from_failed_reply_without_changing_infra():
     def spawn(name, _):
         if name == "qodo":
             raise LLMInvokeError(
-                "failed", observed_usage=Usage(6, known_fields=frozenset({"input_tokens"}))
+                "failed",
+                duration_s=0.125,
+                observed_usage=Usage(6, known_fields=frozenset({"input_tokens"})),
             )
         return _SpawnedReview("not JSON", Usage(8), 0.1)
 
     call = _L1Call(lambda _: None)
     call.pass_usage = []
-    findings, excerpts, usage, _ = _run_chunk(
+    findings, excerpts, usage, duration = _run_chunk(
         SMALL_DIFF, spawn, ("qodo", "expert"), rejection_state=call
     )
     assert not excerpts
     assert [f.id for f in findings] == ["l1-qodo-spawn-fail", "l1-expert-schema-fail"]
     assert [r["input"] for r in call.pass_usage] == [6, 8]
     assert usage.input_tokens == 14
+    assert [r["duration_s"] for r in call.pass_usage] == [0.125, 0.1]
+    assert duration == 0.225
