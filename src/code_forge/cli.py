@@ -1605,10 +1605,11 @@ def _make_subagent_spawn(
             l1_evidence_required=_requires_l1_excerpts(diff_text),
             reply_keys=REVIEW_REPLY_KEYS,
         )
+        from .outlet_c import _SpawnedReview
+
         content = result.content
-        if isinstance(content, dict):
-            return json.dumps(content)
-        return str(content)
+        text = json.dumps(content) if isinstance(content, dict) else str(content)
+        return _SpawnedReview(text, result.usage, result.duration_s)
 
     return _spawn
 

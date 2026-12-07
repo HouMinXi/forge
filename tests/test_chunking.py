@@ -385,3 +385,110 @@ class TestRunChunkAttemptedCollector:
         assert attempted == []
         assert excerpts == []
         assert findings[0].id == "l1-qodo-spawn-fail"
+
+
+def test_outlet_c_usage_is_keyed_by_chunk_and_reset_each_round(monkeypatch, tmp_path):
+    from code_forge.baseline import ResolvedReview
+    from code_forge.cli import _make_subagent_spawn
+    from code_forge.llm_invoke import LLMResult, Usage
+    from code_forge.machine import StateMachine
+    from code_forge.outlet_c import run_outlet_c
+    from code_forge.state import Verdict
+
+    chunks = _split_diff_by_file(THREE_FILE_DIFF)[:2]
+    calls = []
+    during = []
+
+    def invoke(prompt, **kwargs):
+        index = len(calls) // 3 % 2
+        calls.append(prompt)
+        file, lines, tokens = (
+            ("file1.py", "x = 1\ny = 2\nz = 3", 27),
+            ("file2.py", "a = 1\nb = 2\nc = 3", 41),
+        )[index]
+        assert f"diff --git a/{file}" in prompt
+        return LLMResult(
+            content={
+                "findings": [],
+                "code_excerpts": [{"file": file, "start_line": 1, "end_line": 3, "content": lines}],
+            },
+            usage=Usage(tokens, 3, 5),
+            duration_s=0.25,
+        )
+
+    def run(machine):
+        for _ in range(2):
+            findings, excerpts, usage, duration = machine.l1_provider()
+            assert findings == []
+            assert len(excerpts) == 6
+            assert (usage.input_tokens, usage.output_tokens, usage.cached_input_tokens) == (204, 18, 30)
+            assert duration == 1.5
+            during.append(machine.l1_provider.pass_usage)
+        return Verdict.PASS
+
+    monkeypatch.setenv("FORGE_DIFF_CHUNK_THRESHOLD_KB", "0")
+    monkeypatch.setattr("code_forge.llm_invoke.llm_invoke", invoke)
+    monkeypatch.setattr(StateMachine, "run", run)
+    resolved = ResolvedReview(
+        source_files=["file1.py", "file2.py"],
+        baseline_content=None,
+        git_diff="".join(chunks),
+        mode_hint="git",
+    )
+    spawn = _make_subagent_spawn(None, "", "")
+    assert run_outlet_c(resolved, "a" * 64, tmp_path, spawn, engine="stub") is Verdict.PASS
+    assert len(calls) == 12
+    assert during[0] == during[1] and during[0] is not during[1]
+    assert [(r["chunk"], r["pass_name"], r["input"]) for r in during[0]] == [
+        (chunk, name, tokens)
+        for chunk, tokens in ((1, 27), (2, 41))
+        for name in ("qodo", "expert", "adversarial")
+    ]
+
+
+def test_outlet_c_usage_distinguishes_reported_zero_partial_and_legacy():
+    from code_forge.factories import _L1Call
+    from code_forge.llm_invoke import Usage
+    from code_forge.outlet_c import _SpawnedReview
+
+    raw = TestRunChunkAttemptedCollector._VALID
+    replies = {
+        "qodo": _SpawnedReview(raw, Usage(known_fields=frozenset({"input_tokens"})), 0.1),
+        "expert": _SpawnedReview(raw, Usage(27, known_fields=frozenset({"input_tokens"})), 0.2),
+        "adversarial": raw,
+    }
+    call = _L1Call(lambda _: None)
+    call.pass_usage = []
+    findings, excerpts, usage, _ = _run_chunk(
+        SMALL_DIFF, lambda name, _: replies[name], tuple(replies), rejection_state=call
+    )
+    assert not findings and len(excerpts) == 3
+    assert [(r["input"], r["cached"], r["available"]) for r in call.pass_usage] == [
+        (0, None, False),
+        (27, None, False),
+        (None, None, False),
+    ]
+    assert not usage.known_fields
+
+
+def test_outlet_c_keeps_usage_from_failed_reply_without_changing_infra():
+    from code_forge.factories import _L1Call
+    from code_forge.llm_invoke import LLMInvokeError, Usage
+    from code_forge.outlet_c import _SpawnedReview
+
+    def spawn(name, _):
+        if name == "qodo":
+            raise LLMInvokeError(
+                "failed", observed_usage=Usage(6, known_fields=frozenset({"input_tokens"}))
+            )
+        return _SpawnedReview("not JSON", Usage(8), 0.1)
+
+    call = _L1Call(lambda _: None)
+    call.pass_usage = []
+    findings, excerpts, usage, _ = _run_chunk(
+        SMALL_DIFF, spawn, ("qodo", "expert"), rejection_state=call
+    )
+    assert not excerpts
+    assert [f.id for f in findings] == ["l1-qodo-spawn-fail", "l1-expert-schema-fail"]
+    assert [r["input"] for r in call.pass_usage] == [6, 8]
+    assert usage.input_tokens == 14
