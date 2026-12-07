@@ -31,7 +31,7 @@
 |---|---|---|
 | Phase 56–58：指标、语料、深度和消融 | 已有评测器、150 个基于补丁的样本，以及[深度与证伪消融记录](EVALUATION.zh-CN.md)。 | 这是补丁语料的历史结果，不等于 Phase 60 的完整源码检出。 |
 | Phase 59：判断线（A1–A4） | 畸形证伪回复记为错误，不算「不确定」。[20 条人工标注校准](../tests/calibration/falsify/README.md)记录首轮实测 8/20；[原计划快照](gsd/ROADMAP.md)记录后来达到 13/20。 | 13/20 没达到原定 18/20，本文未登记新的同条件结果。保留基线，不为勾清单拆提示词。 |
-| Phase 59：证据线（B1–B4） | 已有[上下文来源合同](../src/code_forge/context_sources.py)和[提示词接线](../src/code_forge/factories.py)（B1/B2）。[#574](https://github.com/HouMinXi/forge/issues/574) 有限结案：完整盲比中定向补证没多找到独立真问题；签收了一个真实修订样本。 | 试点不替代原 B3/B4 匹配比较或更宽的调查能力验收。不切默认，不算生产 Step 3.5 全量通过。 |
+| Phase 59：证据线（B1–B4） | 已有[上下文来源合同](../src/code_forge/context_sources.py)和[提示词接线](../src/code_forge/factories.py)（B1/B2）。[#574](https://github.com/HouMinXi/forge/issues/574) 有限结案：4 个合成留出样本、24 份有效响应。两组都发现同样的 2 个独立预置回归，在 2 个干净对照上都没有误阻塞；定向组多报的一条是重复项。只签收 1 个真实修订案例，未做独立计时人工对照。 | 在这 4 个合成样本上，未观察到额外的独立真问题，保留基线。这不证明两组等效，不替代 B3/B4，不切默认，也不算生产 Step 3.5 验收。 |
 | Phase 59.1：审查镜头 | [#284](https://github.com/HouMinXi/forge/pull/284) 已交付独立信任、默认关闭的开关。 | 镜头开关对比（LENS-03）还要等 EVAL60-01 冻结语料；只替换补充材料的 A/B 不是这个对比。 |
 | Phase 60：完整检出与对照 | [准备记录](gsd/phases/60-full-checkout-corpus-and-comparison/preparation-20261010/PREPARATION-PROPOSAL.md)显示，当时 75 对里只有 1 对完整源码仅作上下文验收，其余 74 对在当时范围内未获准入。 | 这个修订上没找到已验收的完整检出清单或 Phase 60 匹配结果。历史数量不是今天的盘点。 |
 
@@ -42,8 +42,10 @@
   不算完整 R3、耗时性能回归、多跳或反馈学习。
 - [#70](https://github.com/HouMinXi/forge/issues/70) 和
   [#631](https://github.com/HouMinXi/forge/issues/631) 按各自范围结案。
-  普通 CLI 文本摘要区分代码发现、中断与证据阻断；[手册](manual.md)记录了
-  显式 JSON 路径和 MCP 的旧行为，不代表所有客户端、SARIF 计数或门禁都迁移了。
+  普通单仓 CI CLI 子进程评审在省略报告选择器、且本轮终态与裁决一致时，
+  默认向 stderr 输出分类摘要。
+  JSON 报告仍须显式启用，普通 MCP 默认沿用旧呈现方式。[手册](manual.md)另行记录了
+  单独交付的 LOCAL 文本摘要。SARIF 计数和门禁未改。
   [#400](https://github.com/HouMinXi/forge/issues/400) 是仍开放的变异诊断报告提案。
 - [#537](https://github.com/HouMinXi/forge/issues/537) 仍是仅影子评估的稀疏镜头提案；
   [#572](https://github.com/HouMinXi/forge/issues/572) 另行验收现有用户服务启动。
@@ -52,9 +54,10 @@
 ### 下一步：刷新 Phase 60 的源码盘点
 
 沿用原来的 75 对，不另造一套语料。先复核原来固定的那一对，再在有限范围内试下一对。
-记录基线和派生源码树、补丁方向及源码是否可取；缺失就记缺失，不换样本。
-这是准备语料，不跑模型，也不进入对照实验。先知道实际有多少对可比，再决定
-EVAL60-02 或 LENS-03 值不值得跑。
+交一张可复核的表：原始每对一行，记录基线树、派生树、补丁方向、源码可取性及缺失原因。
+区分「尚未检查」「已检查但不可用」「符合源码准入」；不换样本。
+第二对即使没成功，盘点仍可交付。盘点不等于 EVAL60-01 语料冻结，
+也不授权启动 EVAL60-02 或 LENS-03。
 
 ## 延期或不在范围内
 

@@ -36,7 +36,7 @@ separate accepted milestone. See the [historical phase plan](gsd/ROADMAP.md).
 |---|---|---|
 | Phases 56–58: measurement, corpus, depth and ablation | The evaluator, 150 patch-based cases, and the recorded depth and falsification runs are in [EVALUATION.md](EVALUATION.md). | These are historical results on the patch corpus, not Phase 60 full-checkout results. |
 | Phase 59: judgment (A1–A4) | Malformed falsifier replies are errors, not uncertainty. The [20-case labeled calibration](../tests/calibration/falsify/README.md) records 8/20 in its first real run; the [planning snapshot](gsd/ROADMAP.md) records a later 13/20. | 13/20 did not meet the original 18/20 target. A fresh matched result is not recorded here. Retain the baseline; do not split the prompt merely to finish a checklist. |
-| Phase 59: evidence (B1–B4) | The [context-source contract](../src/code_forge/context_sources.py) and [prompt wiring](../src/code_forge/factories.py) are present (B1/B2). [#574](https://github.com/HouMinXi/forge/issues/574) closed at limited scope: targeted context found no additional distinct real issue in the completed blind comparison; one real revision sample was accepted. | The original B3/B4 matched comparison and broader investigation acceptance are not established by that pilot. No new default or production Step 3.5 sign-off. |
+| Phase 59: evidence (B1–B4) | The [context-source contract](../src/code_forge/context_sources.py) and [prompt wiring](../src/code_forge/factories.py) are present (B1/B2). [#574](https://github.com/HouMinXi/forge/issues/574) closed at limited scope. On four synthetic holdouts (24 valid responses), both arms found the same two distinct seeded regressions, neither reported a false blocker on the two clean controls, and the targeted arm’s extra report was a duplicate. One real revision case was accepted, without an independent timed human comparison. | No extra distinct true issue was observed on these samples; retain the baseline. This does not establish equivalence, complete B3/B4, change defaults, or sign off production Step 3.5. |
 | Phase 59.1: review lenses | [#284](https://github.com/HouMinXi/forge/pull/284) shipped the separately trusted, default-off option. | The lenses on/off comparison (LENS-03) still depends on freezing the EVAL60-01 corpus. A context-only A/B is not that comparison. |
 | Phase 60: full checkouts and comparison | The [preparation record](gsd/phases/60-full-checkout-corpus-and-comparison/preparation-20261010/PREPARATION-PROPOSAL.md) documented 1 of 75 full source pairs, for context only, and 74 not locally admitted at that checkpoint. | No accepted full-checkout manifest or matched Phase 60 result was found on this revision. The historical count is not today's inventory. |
 
@@ -48,11 +48,13 @@ separate accepted milestone. See the [historical phase plan](gsd/ROADMAP.md).
   elapsed-time performance, multi-hop or feedback-learning claim.
 - [#70](https://github.com/HouMinXi/forge/issues/70) and
   [#631](https://github.com/HouMinXi/forge/issues/631) closed at their stated
-  scopes. Ordinary CLI text summaries distinguish code findings from
-  interruptions and evidence blockers. The [manual](manual.md) records
-  opt-in JSON and legacy MCP behavior; this was not a migration of every
-  consumer, SARIF count or gate. [#400](https://github.com/HouMinXi/forge/issues/400)
-  is a separate open mutation-report proposal.
+  scopes. Ordinary single-repository CI CLI subprocess reviews print a
+  classified summary to stderr when the report selector is omitted and the
+  current run's terminal state matches its verdict. JSON reports are opt-in and ordinary MCP still uses legacy presentation by
+  default. The [manual](manual.md) documents the separately delivered LOCAL
+  text summary. SARIF counts and gates did not change.
+  [#400](https://github.com/HouMinXi/forge/issues/400) is a separate open
+  mutation-report proposal.
 - [#537](https://github.com/HouMinXi/forge/issues/537) remains a shadow-only
   sparse-matrix proposal; [#572](https://github.com/HouMinXi/forge/issues/572)
   remains separate existing-user service qualification.
@@ -63,10 +65,12 @@ separate accepted milestone. See the [historical phase plan](gsd/ROADMAP.md).
 
 Start with the original 75 pairs, not a new corpus. Check the previously
 pinned pair, then try one more original pair under finite bounds. Record base
-and derived tree identities, patch direction and source availability; list
-unavailable entries rather than replacing them. This is corpus preparation,
-not a model run or permission to start the comparison. It makes a usable
-denominator visible before anyone spends effort on EVAL60-02 or LENS-03.
+and derived tree identities, patch direction, source availability, and any
+reason for missing evidence in an auditable table with one row per original
+pair. Distinguish not checked, checked but unavailable, and qualified for
+source admission. Keep unsuccessful and unchecked pairs in the table rather
+than replacing them. This inventory can be delivered even if the second pair
+is unavailable; it does not freeze EVAL60-01 or authorize EVAL60-02 or LENS-03.
 
 ## Deferred or out of scope
 
