@@ -25,67 +25,53 @@ The commit ranges and per-phase evidence behind each row are in the milestone
 archive kept with the project's planning files; the rows above are the user
 visible summary.
 
-## Current: v3.0, measured review quality
+## Current status (2026-12-07)
 
-Opened 2026-08-30. Until this milestone, the claim that three convergent
-review cycles beat a single pass had never been measured on this tool's own
-output. The milestone builds the instrument and runs it.
+Verified against [main at `295a7197`](https://github.com/HouMinXi/forge/commit/295a71978748dd13bf8c42383417719147ca6f27).
+The original plan continues as **v3.0 measured review quality**. The older
+“v3.1 decomposed review” heading was a planning label, not a release or a
+separate accepted milestone. See the [historical phase plan](gsd/ROADMAP.md).
 
-| Step | Status | Where to look |
+| Original plan | What is on main | What is still open |
 |---|---|---|
-| Metric aggregation | Merged 2026-08-30 | Precision, recall, F1 and signal-to-noise as `EvalSummary` properties in `src/code_forge/eval/scorer.py`; `None` on a zero denominator instead of a fake 0.0; best-of-N replaced with mean and standard error; ratios gated behind 30 entries in the table. |
-| Evaluation corpus | Merged 2026-08-31 | 150 entries from SWE-bench Verified: 75 defect diffs (the fix reversed) and 75 clean controls (the fix itself), 11 repositories, at most 8 per repo, regenerated from a pinned seed by `python3 -m code_forge.eval.build_corpus`. Clean controls can assert that no finding belongs to them. |
-| Depth sweep | Ledgers complete 2026-09-04 | Same 150 entries at 1, 2 and 3 required clean rounds. Results in [EVALUATION.md](EVALUATION.md). |
-| Falsification ablation | Both arms complete 2026-09-05 | Same corpus with the falsification gate on and off at a three-round cap. Results in [EVALUATION.md](EVALUATION.md). |
-| Resumable, concurrent eval runner | Merged 2026-09-04 | `code-forge eval --jobs N --resume-log FILE`: a bounded process pool, an append-only JSONL ledger written as each entry lands, arm settings passed to each process by value and checked before any review is spent. `scripts/analyse_arms.py` turns ledgers into the reported numbers and prints the line numbers behind each one. |
-| Provider switch | Merged 2026-09-03 | `scripts/forge-provider.py`: one command to point a machine at a review backend across every `gate.yaml` on the host, keeping trust records in step. |
+| Phases 56–58: measurement, corpus, depth and ablation | The evaluator, 150 patch-based cases, and the recorded depth and falsification runs are in [EVALUATION.md](EVALUATION.md). | These are historical results on the patch corpus, not Phase 60 full-checkout results. |
+| Phase 59: judgment (A1–A4) | Malformed falsifier replies are errors, not uncertainty. The [20-case labeled calibration](../tests/calibration/falsify/README.md) records 8/20 in its first real run; the [planning snapshot](gsd/ROADMAP.md) records a later 13/20. | 13/20 did not meet the original 18/20 target. A fresh matched result is not recorded here. Retain the baseline; do not split the prompt merely to finish a checklist. |
+| Phase 59: evidence (B1–B4) | The [context-source contract](../src/code_forge/context_sources.py) and [prompt wiring](../src/code_forge/factories.py) are present (B1/B2). [#574](https://github.com/HouMinXi/forge/issues/574) closed at limited scope: targeted context found no additional distinct real issue in the completed blind comparison; one real revision sample was accepted. | The original B3/B4 matched comparison and broader investigation acceptance are not established by that pilot. No new default or production Step 3.5 sign-off. |
+| Phase 59.1: review lenses | [#284](https://github.com/HouMinXi/forge/pull/284) shipped the separately trusted, default-off option. | The lenses on/off comparison (LENS-03) still depends on freezing the EVAL60-01 corpus. A context-only A/B is not that comparison. |
+| Phase 60: full checkouts and comparison | The [preparation record](gsd/phases/60-full-checkout-corpus-and-comparison/preparation-20261010/PREPARATION-PROPOSAL.md) documented 1 of 75 full source pairs, for context only, and 74 not locally admitted at that checkpoint. | No accepted full-checkout manifest or matched Phase 60 result was found on this revision. The historical count is not today's inventory. |
 
-Also carried in this milestone, not started: containerised execution for the
-execution-before-verdict step. It is waiting on a demonstrated need; the
-native subprocess path has covered every reviewed case so far.
+### Other tracked work
 
-## Next: v3.1, decomposed review
+- [#33](https://github.com/HouMinXi/forge/issues/33) closed with limited
+  acceptance: `# noqa` tracking, fixed-sample execution evidence, registered
+  direct cross-repo callers and a repeat-traversal counter. No general R3,
+  elapsed-time performance, multi-hop or feedback-learning claim.
+- [#70](https://github.com/HouMinXi/forge/issues/70) and
+  [#631](https://github.com/HouMinXi/forge/issues/631) closed at their stated
+  scopes. Ordinary CLI text summaries distinguish code findings from
+  interruptions and evidence blockers. The [manual](manual.md) records
+  opt-in JSON and legacy MCP behavior; this was not a migration of every
+  consumer, SARIF count or gate. [#400](https://github.com/HouMinXi/forge/issues/400)
+  is a separate open mutation-report proposal.
+- [#537](https://github.com/HouMinXi/forge/issues/537) remains a shadow-only
+  sparse-matrix proposal; [#572](https://github.com/HouMinXi/forge/issues/572)
+  remains separate existing-user service qualification.
+  [#85](https://github.com/HouMinXi/forge/issues/85) is active maintainer work;
+  native subprocess mutation qualification is not recorded as complete.
 
-Phase 59, in progress. The depth sweep showed that more rounds raise recall
-but leave precision where it was, so this milestone works on the two levers
-that outside evidence says act on precision: how the falsification judgment is
-posed, and how much source-attributed fact reaches the reviewer. See
-[REFERENCES.md](REFERENCES.md) for the papers behind that framing.
+### Next: refresh the Phase 60 source inventory
 
-Two lines, each landing in small independent merges:
+Start with the original 75 pairs, not a new corpus. Check the previously
+pinned pair, then try one more original pair under finite bounds. Record base
+and derived tree identities, patch direction and source availability; list
+unavailable entries rather than replacing them. This is corpus preparation,
+not a model run or permission to start the comparison. It makes a usable
+denominator visible before anyone spends effort on EVAL60-02 or LENS-03.
 
-Judgment line.
+## Deferred or out of scope
 
-- A1, merged 2026-09-05 (`ee45427`, `bf3cc09`): a malformed falsifier reply
-  (not a dict, no verdict, a verdict outside the enum, or FIXED, which the
-  falsifier may never return) is now a `FalsifyProtocolError` recorded as an
-  infrastructure failure, not silently read as "unsure". Convergence behaviour
-  is unchanged; only the attribution is.
-- A2, planned: a hand-adjudicated calibration set of findings drawn from the
-  Phase 58 ledgers, to measure how often the falsifier itself is right.
-- A3 / A4, conditional on A2: if calibration accuracy is low, split the single
-  ten-step falsification prompt into separate yes/no questions.
-
-Evidence line.
-
-- B1, merged 2026-09-05 (`59dcd03`, `4104e37`): `src/code_forge/context_sources.py`,
-  a contract for external fact providers feeding the reviewer prompt. Every
-  fact carries its source; a provider indexed at a different commit than the
-  one under review is refused unless the operator opts in; a provider that
-  raises is recorded as an error instead of becoming an empty table; and a
-  broken `gate.yaml` is an error, not an empty config.
-- B2, in progress: wire context sources into the prompt builder without
-  changing a single byte of the prompt for configurations that do not use
-  them, so the shared prefix stays cacheable.
-- B3 / B4, planned: one evaluation arm on the same corpus with a context
-  source enabled, and a report.
-
-A null result on either line ships as one.
-
-## Not on the roadmap
-
-Things people ask for that this tool does not do and has no plan to do soon:
-feedback learning from dismissed findings, technical-debt scoring,
-performance regression benchmarking, and multi-repo dependency analysis
-beyond the two-repo joint review that already exists. The README's "Honest
-limitations" section is the authoritative list.
+Containerised execution before verdict (Phase 53b) still needs a demonstrated
+use case. Feedback learning, technical-debt scoring, general performance
+benchmarking and cross-repo analysis beyond registered direct callers are not
+supported. The [README limitations](../README.md#honest-limitations) remain
+the support boundary.
