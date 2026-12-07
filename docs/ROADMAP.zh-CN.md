@@ -33,7 +33,7 @@
 | Phase 59：判断线（A1–A4） | 畸形证伪回复记为错误，不算「不确定」。[20 条人工标注校准](../tests/calibration/falsify/README.md)记录首轮实测 8/20；[原计划快照](gsd/ROADMAP.md)记录后来达到 13/20。 | 13/20 没达到原定 18/20，本文未登记新的同条件结果。保留基线，不为勾清单拆提示词。 |
 | Phase 59：证据线（B1–B4） | 已有[上下文来源合同](../src/code_forge/context_sources.py)和[提示词接线](../src/code_forge/factories.py)（B1/B2）。[#574](https://github.com/HouMinXi/forge/issues/574) 有限结案：4 个合成留出样本、24 份有效响应。两组都发现同样的 2 个独立预置回归，在 2 个干净对照上都没有误阻塞；定向组多报的一条是重复项。只签收 1 个真实修订案例，未做独立计时人工对照。 | 在这 4 个合成样本上，未观察到额外的独立真问题，保留基线。这不证明两组等效，不替代 B3/B4，不切默认，也不算生产 Step 3.5 验收。 |
 | Phase 59.1：审查镜头 | [#284](https://github.com/HouMinXi/forge/pull/284) 已交付独立信任、默认关闭的开关。 | 镜头开关对比（LENS-03）还要等 EVAL60-01 冻结语料；只替换补充材料的 A/B 不是这个对比。 |
-| Phase 60：完整检出与对照 | [准备记录](gsd/phases/60-full-checkout-corpus-and-comparison/preparation-20261010/PREPARATION-PROPOSAL.md)显示，当时 75 对里只有 1 对完整源码仅作上下文验收，其余 74 对在当时范围内未获准入。 | 这个修订上没找到已验收的完整检出清单或 Phase 60 匹配结果。历史数量不是今天的盘点。 |
+| Phase 60：完整检出与对照 | [准备记录](gsd/phases/60-full-checkout-corpus-and-comparison/preparation-20261010/PREPARATION-PROPOSAL.md)显示，当时 75 对里只有 1 对完整源码仅作上下文验收，其余 74 对在当时范围内未获准入。 | 这个修订上没找到已验收的完整检出清单或 Phase 60 匹配结果。历史数量不是今天的盘点。源码盘点可以先做；正式匹配对照（EVAL60-02）须等 EVAL60-01 语料通过验证，并验收 [Phase 59 的调查能力](gsd/ROADMAP.md#phase-59-judgment-and-evidence)：受限源码与调用关系查询、受控实验和调用审计。 |
 
 ### 其他跟踪事项
 
