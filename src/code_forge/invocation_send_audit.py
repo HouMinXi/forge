@@ -220,10 +220,11 @@ class _ActiveSend:
 class OpenAiSendTransport:
     """One format dispatch, with a new attempt for each physical redirect hop."""
 
-    def __init__(self, scope, *, cause, backend_name, model, read_with_deadline):
+    def __init__(self, scope, *, cause, backend_name, model, read_with_deadline, post_budget=None):
         self.scope = scope
         self.cause, self.backend_name, self.model = cause, backend_name, model
         self._read = read_with_deadline
+        self._post_budget = post_budget
         self._transport = urllib.request.build_opener(_NoRedirect())
         self._active = None
         self._deadline = None
@@ -238,7 +239,9 @@ class OpenAiSendTransport:
             opener=_SendOpener(self),
             # A correction is a bounded re-ask: following a redirect would spend
             # another physical send that the allowance never granted.
-            max_hops=0 if self.cause in ("correction", "excerpt_repair") else 10,
+            max_hops=0
+            if self._post_budget is not None or self.cause in ("correction", "excerpt_repair")
+            else 10,
         )
 
     def response_capture(self, response):
@@ -254,6 +257,14 @@ class OpenAiSendTransport:
         active, self._active = self._active, None
         if active is not None:
             active.finish(primary=primary, usage=usage)
+        if (
+            self._post_budget is not None
+            and primary is None
+            and (self.scope.disabled or getattr(self.scope.host, "failed", False) is True)
+        ):
+            # The bounded path needs a usable receipt, not merely a decoded
+            # response. The caller preserves usage while reporting failure.
+            raise CaptureUnavailable("audit_send_unavailable")
 
     def _capture_hop(self, response, hop, deadline):
         captured = (
@@ -304,6 +315,11 @@ class _SendOpener:
             # submitted past its deadline can only expire, and the host reports
             # that as an unavailable service rather than a spent budget.
             raise SendDeadlineBeforeNetwork()
+        budget = parent._post_budget
+        if budget is not None:
+            # Policy rejections never create an audit attempt. START on the
+            # concrete host publishes the reservation before entering transport.
+            budget.check(request)
         parent._active = parent.scope.start(
             request,
             cause=parent.cause if parent._opens == 0 else "redirect",
@@ -320,5 +336,11 @@ class _SendOpener:
         left = remaining()
         if left <= 0:
             raise SendDeadlineBeforeNetwork()
+        if budget is not None and (parent._active is None or parent.scope.disabled):
+            # An opted-in send may not fall back to unrecorded I/O, even with
+            # best-effort audit. No availability of the provider is inferred.
+            raise CaptureUnavailable("audit_send_unavailable")
         parent._opens += 1
+        if budget is not None:
+            return budget.open(parent._transport, request, timeout=left)
         return parent._transport.open(request, timeout=left)

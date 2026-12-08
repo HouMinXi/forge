@@ -398,6 +398,21 @@ code-forge constructs the request URL from `base_url`:
 - `format: vertex` -- `base_url` is not used; the URL is constructed
   from `project_id` and `region`.
 
+#### Limit physical OpenAI POSTs (opt-in)
+
+Set `openai_post_attempt_limit` to an integer from 1 to 3 on an
+`api` backend with `format: openai` to cap physical POST attempts per
+model invocation, not per review or across independent invocations.
+Omit it or set it to 0 to retain the existing behavior.
+
+The bounded path does not follow redirects. It can retry only an HTTP
+503, only with the same URL and request body, and only if attempts remain.
+When host audit is active, the attempt reservation must be recorded
+before the POST. An unreadable or unrecorded 503 response does not
+authorize another POST. A capture failure does not make an exchange a
+successful audited reply. This option does not enable host audit or
+change review policy by itself.
+
 ### CLI Backend Fields
 
 | Field | Required | Description |
