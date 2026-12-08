@@ -26,6 +26,7 @@ from code_forge.mutation_engines.adapters.python_mutmut import (
     ADAPTER_ID,
     MutmutAdapter,
     PLUGIN_ID,
+    _retain_unverified_native_log,
 )
 from code_forge.mutation_engines.schemas import (
     BaselineState,
@@ -987,6 +988,26 @@ def test_registered_return_preserves_host_issued_records(tmp_path):
     assert (host / receipt).read_bytes() == b"{}"
 
 
+def test_registered_native_log_is_bounded_and_separate(tmp_path):
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    run = tmp_path / "run"
+    run.mkdir()
+    log = workspace / "native-command.log"
+    diagnostic = run / "native-command.unverified.log"
+    _retain_unverified_native_log(workspace, run)
+    assert not diagnostic.exists()
+
+    log.write_bytes(b"x" * (65536 + 1))
+    _retain_unverified_native_log(workspace, run)
+    assert not diagnostic.exists()
+
+    log.write_bytes(b"x" * 65536)
+    _retain_unverified_native_log(workspace, run)
+    assert diagnostic.read_bytes() == b"x" * 65536
+    assert tuple(p.name for p in run.iterdir()) == (diagnostic.name,)
+
+
 def test_registered_return_refusal_grants_no_kill_credit(tmp_path, monkeypatch):
     from code_forge.mutation_engines.schemas import CommandReceipt
 
@@ -1022,6 +1043,7 @@ def test_registered_return_refusal_grants_no_kill_credit(tmp_path, monkeypatch):
             (projection / name).write_bytes(raw)
         (projection / "lease-native.json").write_bytes(b"edited lease")
         (projection / "native-result-child-000000.json").write_bytes(b"{}")
+        (workspace / "native-command.log").write_bytes(b"diagnostic only\n")
         return command
 
     monkeypatch.setattr(
@@ -1046,6 +1068,10 @@ def test_registered_return_refusal_grants_no_kill_credit(tmp_path, monkeypatch):
     assert result.outcomes == ()
     assert result.inventory.completed == 0
     assert {p.name: p.read_bytes() for p in host.iterdir()} == sent
+    diagnostic = host.parent / "native-command.unverified.log"
+    assert diagnostic.read_bytes() == b"diagnostic only\n"
+    assert not (host.parent / "native-command.log").exists()
+    assert all(Path(ref.relative_run_path).name != diagnostic.name for ref in result.native_artifacts)
 
 
 def test_registered_missing_native_evidence_cannot_use_ordinary_event(tmp_path):

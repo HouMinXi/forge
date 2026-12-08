@@ -65,6 +65,7 @@ SUPPORTED_MUTMUT_VERSION = "3.8.0"
 _PLUGIN_MODULE = "code_forge.mutation_engines.pytest_report_plugin"
 _PLUGIN_SRC_ROOT = str(Path(__file__).resolve().parents[3])
 _FORGE_SRC_BIND = "/opt/forge-src"
+_NATIVE_DIAGNOSTIC_LIMIT = 64 * 1024
 
 _NO_TESTS_CODES = frozenset({5, 33})
 _TIMEOUT_CODES = frozenset({36, 24, -24})
@@ -88,6 +89,18 @@ def _sha256_file(path: Path) -> str:
 
 def _sha256_text(value: str) -> str:
     return hashlib.sha256(value.encode("utf-8")).hexdigest()
+
+
+def _retain_unverified_native_log(workspace: Path, run_directory: Path) -> None:
+    """Keep optional diagnostics separate from admitted evidence and verdicts."""
+    from code_forge._mutation_native_compat import _publish_file, _read_course_artifact
+
+    try:
+        raw = _read_course_artifact(workspace, "native-command.log", cap=_NATIVE_DIAGNOSTIC_LIMIT)
+        _publish_file(run_directory / "native-command.unverified.log", raw)
+    except (OSError, ValueError):
+        # A missing, oversized, or unavailable diagnostic never changes the result.
+        return
 
 
 def _copy_snapshot_file(snapshot: InputSnapshot, entry: InputEntry, destination: Path) -> None:
@@ -702,8 +715,6 @@ class MutmutAdapter:
                     workspace, events_dir, context, target, snapshot=snapshot, registered=registered
                 )
             receipts.append(mutmut_receipt)
-            if (workspace / "native-command.log").is_file():
-                shutil.copy2(workspace / "native-command.log", run_directory / "native-command.log")
             owner_commands = None
             if baseline_control is not None and registered is not None:
                 baseline_owner = baseline_control.get("owner_cleanup")
@@ -734,6 +745,7 @@ class MutmutAdapter:
                     )
                 except (OSError, ValueError) as exc:
                     projection_error = exc
+                _retain_unverified_native_log(workspace, run_directory)
 
             if registered is not None and (
                 projection_error is not None
