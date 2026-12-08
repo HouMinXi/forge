@@ -34,6 +34,7 @@ import shutil
 import stat
 import subprocess
 import sys
+import tempfile
 from code_forge import host_idle
 from code_forge.baseline_guard import _run_baseline_guard, _strip_venv_from_env, env_retry_record
 from dataclasses import dataclass
@@ -991,7 +992,9 @@ def mutation_review_admission_error(
     )
 
 
-def _mutation_inventory(repo_root: str, py_files: list[str]) -> tuple[dict[str, str], dict[str, str]]:
+def _mutation_inventory(
+    repo_root: str, py_files: list[str], native_root=None, native_run=None, target=None
+) -> tuple[dict[str, str], dict[str, str]]:
     inventory: dict[str, str] = {}
     digests = {}
     root = Path(repo_root)
@@ -1025,6 +1028,19 @@ def _mutation_inventory(repo_root: str, py_files: list[str]) -> tuple[dict[str, 
             if key in inventory or type(code) is not int or code not in _NATIVE_STATUS:
                 raise ValueError(f"incomplete or unknown mutation result: {key}: {code}")
             status = _NATIVE_STATUS[code]
+            if status == "killed" and code == 1 and native_root is not None:
+                from code_forge._mutation_native_compat import (
+                    verified_kill,
+                    verified_legacy_controlled_kill,
+                )
+
+                if not (
+                    verified_kill(native_root, run_id=native_run, key=key, exit_code=code, target=target)
+                    or verified_legacy_controlled_kill(
+                        native_root, run_id=native_run, key=key, exit_code=code, target=target
+                    )
+                ):
+                    raise ValueError(f"mutation kill is not verified: {key}")
             if status not in {"survived", "killed", "caught by type check", "timeout"}:
                 raise ValueError(f"mutation measurement is incomplete: {key}: {status}")
             inventory[key] = status
@@ -1174,6 +1190,9 @@ def _mutation_command_error(phase: str, result: subprocess.CompletedProcess) -> 
 OTHER_ADAPTER_INFRA = "diff has no Python files; other adapters are registered but not invoked here"
 
 
+_UNSET = object()
+
+
 def run_mutation(
     diff_files: list[str],
     baseline_cmd: list[str],
@@ -1187,6 +1206,8 @@ def run_mutation(
     mutation_include_globs: list[str] | None = None,
     *,
     _evidence: dict | None = None,
+    _native_exec_declaration: str | None = _UNSET,
+    _native_exec_launcher: str = "legacy-direct",
 ) -> tuple[list[StateFinding], list[str]]:
     """Measure the selected source with owned processes and an exclusive fresh mirror.
 
@@ -1194,6 +1215,26 @@ def run_mutation(
     evidence dictionary retains measured proof for the detached producer.
     """
     validate_mutation_timeout(timeout)
+    from code_forge._mutation_native_compat import (
+        canonicalize_native_exec_declaration,
+        capture_native_exec_declaration,
+        validate_native_exec_declaration,
+    )
+
+    if _native_exec_declaration is _UNSET:
+        captured = capture_native_exec_declaration(environ=os.environ)
+    else:
+        captured = _native_exec_declaration
+    validated = validate_native_exec_declaration(captured)
+    if validated is None:
+        native_exec = (None, None, None)
+    else:
+        canonical = canonicalize_native_exec_declaration(validated)
+        native_exec = (
+            captured,
+            hashlib.sha256(captured.encode("utf-8")).hexdigest(),
+            hashlib.sha256(canonical).hexdigest(),
+        )
     evidence = {} if _evidence is None else _evidence
     root = Path.cwd() if cwd is None else cwd
     workspace = MutationWorkspace(os.path.abspath(root))
@@ -1247,6 +1288,8 @@ def run_mutation(
                 mutation_include_globs,
                 _evidence=evidence,
                 _workspace=workspace,
+                _native_exec_declaration=native_exec[0],
+                _native_exec_launcher=_native_exec_launcher,
             )
         except MutationProcessError as exc:
             workspace.cleanup_complete &= exc.cleanup_complete
@@ -1322,6 +1365,230 @@ def run_mutation(
     return outcome
 
 
+def _native_binding_context(phase, interpreter_digest=None):
+    digest = "a" * 64
+    return {
+        "run_id": "4" * 32,
+        "reviewed_source_id": None,
+        "input_manifest_digest": None,
+        "selection_digest": None,
+        "existing_config_digest": None,
+        "execution_policy_digest": None,
+        "target_id": None,
+        "native_pin": "14a7230049a5c8abd90c2bb0f7438e30da6471f5",
+        "native_source_digests": {
+            name: digest
+            for name in (
+                "configuration.py",
+                "stats.py",
+                "mutation/trampoline.py",
+                "mutation/trampoline_templates.py",
+                "runners/harness.py",
+                "workers/isolation.py",
+                "__main__.py",
+            )
+        },
+        "implementation_digest": digest,
+        "interpreter_digest": digest if interpreter_digest is None else interpreter_digest,
+        "selected_config_ref": None,
+        "effective_config_ref": None,
+        "generation_ref": None,
+        "producer_registry_ref": {"name": "producer-registry.json", "bytes": 0, "sha256": digest},
+        "baseline_pytest_producer_lease_ref": (
+            {"name": "leases/pytest-00.json", "bytes": 0, "sha256": digest}
+            if phase == "baseline"
+            else None
+        ),
+    }
+
+
+def _native_binding_roots(project=None, host_evidence=None):
+    roots = {
+        name: {"namespace": "host", "absolute_path": "/" + name, "custody_id": str(i) * 32}
+        for i, name in enumerate(("project", "evidence", "outside"), start=1)
+    }
+    roots["project"]["absolute_path"] = str(project if project is not None else Path.cwd().resolve())
+    if host_evidence is not None:
+        roots["evidence"]["absolute_path"] = str(host_evidence)
+    return roots
+
+
+def _native_binding_limits():
+    from code_forge._mutation_native_compat import _LIMITS
+
+    digest = "a" * 64
+    limits = dict(_LIMITS)
+    limits["owner_limits_ref"] = {"name": "owner-limits.json", "bytes": 0, "sha256": digest}
+    return limits
+
+
+def _declared_interpreter_identity(command, *, cwd, env, tool="mutmut"):
+    """Resolve argv[0] with the child cwd/PATH and hash that same entry."""
+    if (
+        not command
+        or not isinstance(command[0], str)
+        or not command[0]
+        or len(command) < 3
+        or command[1] != "-m"
+        or command[2] != tool
+    ):
+        raise ValueError("unsupported-interpreter: declared native argv has no unambiguous interpreter")
+    executable = command[0]
+    child_cwd = os.path.abspath(os.getcwd() if cwd is None else cwd)
+    child_env = os.environ if env is None else env
+    if "/" in executable or "\\" in executable:
+        candidates = [os.path.normpath(os.path.join(child_cwd, executable))]
+    elif os.path.isabs(executable):
+        candidates = [os.path.normpath(executable)]
+    else:
+        candidates = []
+        for directory in child_env.get("PATH", os.defpath).split(os.pathsep):
+            base = directory or child_cwd
+            if not os.path.isabs(base):
+                base = os.path.join(child_cwd, base)
+            candidates.append(os.path.normpath(os.path.join(base, executable)))
+    for resolved in candidates:
+        if os.path.isfile(resolved) and os.access(resolved, os.X_OK):
+            try:
+                with open(resolved, "rb") as stream:
+                    return resolved, hashlib.file_digest(stream, "sha256").hexdigest()
+            except OSError as exc:
+                raise ValueError(
+                    "interpreter-unmeasurable: declared native interpreter bytes are unreadable"
+                ) from exc
+    raise ValueError("interpreter-unmeasurable: declared native interpreter cannot be resolved")
+
+
+def _declared_command(
+    command,
+    declaration,
+    phase,
+    launcher,
+    *,
+    cwd=None,
+    env=None,
+    controlled=None,
+    owner_budget=None,
+    evidence_dir=None,
+    baseline_slot=0,
+):
+    """Keep the old command unless a validated declaration selects bootstrap."""
+    if declaration is None:
+        return command
+    if cwd is None or evidence_dir is None:
+        raise ValueError("legacy native invocation requires a project and evidence directory")
+    project = Path(cwd).resolve()
+    evidence_dir = Path(evidence_dir)
+    child_evidence = str(evidence_dir)
+    if controlled is not None:
+        from ._mutation_legacy_controlled import EVIDENCE_MOUNT
+
+        child_evidence = EVIDENCE_MOUNT
+    tool = "pytest" if phase == "baseline" else "mutmut"
+    if tool not in command or command[0] == tool:
+        raise ValueError("unsupported-command")
+    payload = command[command.index(tool) + 1 :]
+    if controlled is not None and phase == "baseline":
+        payload = list(controlled["binding"]["pytest_argv"])
+    mode = "baseline" if phase == "baseline" else "native"
+    entrypoint = command[0]
+    if phase == "baseline":
+        from code_forge._mutation_native_compat import issue_baseline, measure_native_installation
+
+        measured = None
+        if controlled is not None:
+            entrypoint, digest = _declared_interpreter_identity(command, cwd=cwd, env=env, tool="pytest")
+            measured = measure_native_installation(Path(entrypoint))
+            if measured["interpreter_digest"] != digest:
+                raise ValueError("artifact-mismatch: baseline interpreter changed during measurement")
+        issued = issue_baseline(
+            evidence_dir,
+            slot=baseline_slot,
+            run_dir=child_evidence,
+            declaration=declaration if controlled is not None else None,
+            launcher=launcher,
+            project=project,
+            measured=measured,
+            owner_budget=owner_budget,
+        )["descriptor"]
+    elif phase == "native":
+        from code_forge._mutation_native_compat import (
+            _sandbox_launch_roots,
+            issue_native,
+            legacy_owner_limits,
+            measure_native_installation,
+            prepare_native_binding,
+            publish_native_owner_limits,
+        )
+
+        if owner_budget is None:
+            raise ValueError("artifact-mismatch: legacy native owner budget is unavailable")
+        entrypoint, interpreter_digest = _declared_interpreter_identity(command, cwd=cwd, env=env)
+        measured = measure_native_installation(Path(entrypoint))
+        if measured["interpreter_digest"] != interpreter_digest:
+            raise ValueError("artifact-mismatch: legacy interpreter changed during measurement")
+        issued = json.loads(issue_native(evidence_dir, launcher, run_dir=child_evidence)["descriptor"])
+        limits = _native_binding_limits()
+        owner_bytes = legacy_owner_limits(issued["run_id"], **owner_budget)
+        limits["owner_limits_ref"] = publish_native_owner_limits(evidence_dir, owner_bytes)
+        roots = _native_binding_roots(project, evidence_dir)
+        if controlled is not None:
+            roots = _sandbox_launch_roots(
+                project,
+                evidence_dir,
+                run_dir=child_evidence,
+                run_id=issued["run_id"],
+                producer="native",
+            )
+        binding_context = _native_binding_context(phase)
+        binding_context.update(
+            measured,
+            run_id=issued["run_id"],
+            producer_registry_ref=issued["producer_registry_ref"],
+        )
+        bound = prepare_native_binding(
+            raw=declaration,
+            launcher=launcher,
+            phase_kind=phase,
+            context=binding_context,
+            roots=roots,
+            limits=limits,
+        )
+        if controlled is not None:
+            bound["controlled_input"] = controlled["binding"]
+        issued["binding"] = bound
+        issued = json.dumps(issued, sort_keys=True)
+        descriptor_bytes = json.dumps(bound["run_descriptor"], sort_keys=True).encode() + b"\n"
+        issue_native(evidence_dir, launcher, descriptor_bytes=descriptor_bytes)
+    else:
+        from code_forge._mutation_native_compat import prepare_native_binding
+
+        bound = prepare_native_binding(
+            raw=declaration,
+            launcher=launcher,
+            phase_kind=phase,
+            context=_native_binding_context(phase),
+            roots=_native_binding_roots(project, evidence_dir),
+            limits=_native_binding_limits(),
+        )
+        issued = json.dumps(bound["run_descriptor"], sort_keys=True)
+    argv = [
+        entrypoint,
+        "-m",
+        "code_forge._mutation_native_bootstrap",
+        mode,
+        "--descriptor",
+        issued,
+        "--",
+        *payload,
+    ]
+    if controlled is not None:
+        from code_forge._mutation_legacy_controlled import controlled_argv
+
+        return controlled_argv(argv, controlled, phase)
+    return argv
+
+
 def _run_mutation(
     diff_files: list[str],
     baseline_cmd: list[str],
@@ -1336,6 +1603,8 @@ def _run_mutation(
     *,
     _evidence: dict,
     _workspace: MutationWorkspace,
+    _native_exec_declaration: str | None = None,
+    _native_exec_launcher: str = "legacy-direct",
 ) -> tuple[list[StateFinding], list[str]]:
     """Run mutation testing on diff-scoped files.
 
@@ -1552,6 +1821,80 @@ def _run_mutation(
         if os.path.isdir(project_bin):
             run_env["PATH"] = project_bin + os.pathsep + run_env.get("PATH", "")
 
+    evidence_dir = None
+    controlled_baseline = None
+    if _native_exec_declaration is not None:
+        from ._mutation_legacy_controlled import ControlledInputError, prepare_controlled_input
+
+        from .git import repository_root
+
+        project = Path(repo_root).resolve()
+        try:
+            temp_root = Path(tempfile.gettempdir()).resolve()
+            if temp_root.is_relative_to(project) or temp_root.is_relative_to(
+                repository_root(project).resolve()
+            ):
+                raise ControlledInputError(
+                    "legacy-evidence-root: temporary directory is inside the worktree"
+                )
+            # Retain receipts outside the worktree, separate from input and cache.
+            run_dir = Path(tempfile.mkdtemp(prefix="forge-native-evidence-", dir=temp_root))
+            evidence_dir = run_dir / "receipts"
+            evidence_dir.mkdir(mode=0o700)
+            controlled_baseline = prepare_controlled_input(
+                repo_root,
+                run_env,
+                _native_exec_declaration,
+                "baseline",
+                evidence_dir=evidence_dir,
+            )
+        except ControlledInputError as exc:
+            error = _process_error(str(exc))
+            return _with_other([error], [error.description])
+
+    native_failure_cleanup = None
+
+    def record_refusal(reason):
+        if controlled_baseline is not None:
+            from ._mutation_native_compat import _record_early_course_refusal
+
+            _record_early_course_refusal(
+                evidence_dir,
+                launcher=_native_exec_launcher,
+                reason=reason,
+                native_failure_cleanup=native_failure_cleanup,
+            )
+
+    execute_baseline = run_owned_command
+    if controlled_baseline is not None:
+        next_baseline_slot = 0
+        baseline_owned_slots = []
+        baseline_cleanup = []
+
+        def execute_baseline(command, **kwargs):
+            nonlocal next_baseline_slot
+            slot = next_baseline_slot
+            next_baseline_slot += 1
+            admitted = _declared_command(
+                command,
+                _native_exec_declaration,
+                "baseline",
+                _native_exec_launcher,
+                cwd=repo_root,
+                evidence_dir=evidence_dir,
+                controlled=controlled_baseline,
+                baseline_slot=slot,
+                env=kwargs.get("env", run_env),
+                owner_budget={"timeout_seconds": kwargs.get("timeout", baseline_timeout)},
+            )
+            completed = run_owned_command(admitted, **kwargs)
+            if completed.returncode == 0 and completed.ownership.get("cleanup_complete") is True:
+                from ._mutation_native_compat import _legacy_cleanup
+
+                baseline_owned_slots.append(slot)
+                baseline_cleanup.append(_legacy_cleanup(completed, "baseline", slot=slot))
+            return completed
+
     try:
         status, guard_findings, guard_infra = _run_baseline_guard(
             baseline_cmd,
@@ -1560,7 +1903,7 @@ def _run_mutation(
             allow_strip_retry=True,
             retry_cause=retry_cause,
             timeout=baseline_timeout,
-            run_command=run_owned_command,
+            run_command=execute_baseline,
         )
         if status == "needs_strip_retry":
             # #246: record the strip before retrying so a passing retry (and
@@ -1570,6 +1913,10 @@ def _run_mutation(
             )
             run_env = _strip_venv_from_env(run_env)
             run_env["PYTHONPATH"] = pythonpath
+            if controlled_baseline is not None:
+                from code_forge._mutation_legacy_controlled import controlled_environment
+
+                controlled_baseline["env"] = controlled_environment(run_env)
             status, guard_findings, guard_infra = _run_baseline_guard(
                 baseline_cmd,
                 run_env,
@@ -1577,16 +1924,26 @@ def _run_mutation(
                 allow_strip_retry=False,
                 first_attempt=retry_cause[0] if retry_cause else None,
                 timeout=baseline_timeout,
-                run_command=run_owned_command,
+                run_command=execute_baseline,
             )
     except MutationProcessError as exc:
         _workspace.cleanup_complete = exc.cleanup_complete
+        record_refusal("native-incomplete" if exc.cleanup_complete else "cleanup-incomplete")
         evidence["process_failure"] = exc.report
         error = _process_error(str(exc))
         return _with_other([error], [error.description])
+    except BaseException as exc:
+        record_refusal(
+            "cleanup-incomplete"
+            if getattr(exc, "cleanup_complete", None) is False
+            else "native-incomplete"
+        )
+        raise
     if status == "skip":
+        record_refusal("child-infra")
         return _with_other(guard_findings, guard_infra)
     if status != "passed":
+        record_refusal("native-incomplete")
         error = _process_error(f"baseline guard returned an unknown status: {status}")
         return _with_other([error], [error.description])
     baseline_proven = status == "passed"
@@ -1599,10 +1956,12 @@ def _run_mutation(
         invocation = _resolve_mutmut_invocation(baseline_cmd, cwd=repo_root, env=run_env)
     except MutationProcessError as exc:
         _workspace.cleanup_complete = exc.cleanup_complete
+        record_refusal("native-incomplete" if exc.cleanup_complete else "cleanup-incomplete")
         evidence["process_failure"] = exc.report
         error = _process_error(str(exc))
         return _with_other([error], [error.description])
     except subprocess.TimeoutExpired:
+        record_refusal("native-incomplete")
         findings.append(
             StateFinding(
                 id="MUTATION_SKIPPED",
@@ -1617,7 +1976,15 @@ def _run_mutation(
             )
         )
         return _with_other(findings, [])
+    except BaseException as exc:
+        record_refusal(
+            "cleanup-incomplete"
+            if getattr(exc, "cleanup_complete", None) is False
+            else "native-incomplete"
+        )
+        raise
     if invocation is None:
+        record_refusal("unsupported")
         runner = baseline_cmd[0] if baseline_cmd else ""
         if os.sep in runner:
             desc = f"mutmut not installed in the baseline test env ({runner})"
@@ -1638,6 +2005,22 @@ def _run_mutation(
 
     # The leased workspace owns configuration recovery as well as the
     # fresh native mirror; originals are never overwritten by name alone.
+    controlled_native = None
+    if _native_exec_declaration is not None:
+        from ._mutation_legacy_controlled import ControlledInputError, prepare_controlled_input
+
+        try:
+            controlled_native = prepare_controlled_input(
+                repo_root,
+                run_env,
+                _native_exec_declaration,
+                "native",
+                evidence_dir=evidence_dir,
+            )
+        except ControlledInputError as exc:
+            record_refusal("unsupported")
+            error = _process_error(str(exc))
+            return _with_other([error], [error.description])
     cleanup_complete = True
     try:
         _workspace.prepare()
@@ -1645,9 +2028,12 @@ def _run_mutation(
         # 3.3 does not recognise the new name and falls back to guessing the
         # source tree, which silently widens the run past the diff scope, so
         # pyproject pins >=3.4. Paths stay relative to the project root.
+        config_selection = baseline_cmd
+        if controlled_native is not None:
+            config_selection = ["pytest", *controlled_native["binding"]["pytest_argv"]]
         config_content = _build_mutmut_config(
             py_files,
-            baseline_cmd,
+            config_selection,
             also_copy,
             skip_globs=mutation_skip_globs,
             include_globs=mutation_include_globs,
@@ -1664,7 +2050,8 @@ def _run_mutation(
         # process-local copy, so measurement inside pytest is unaffected.
         # mutmut creates mutants/ itself and only writes the files it copies,
         # so a plugin and a pytest.ini planted here survive.
-        _plant_child_env_plugin(repo_root)
+        if _native_exec_declaration is None:
+            _plant_child_env_plugin(repo_root)
 
         # mutmut 3.x rewrites sys.path itself (inserts mutants/src, then
         # chdir into mutants/ before pytest.main). Pointing PYTHONPATH at
@@ -1679,7 +2066,21 @@ def _run_mutation(
         progress.emit("mutation: running mutants")
         try:
             result = run_owned_command(
-                invocation + ["run", "--max-children", str(children)],
+                _declared_command(
+                    invocation + ["run", "--max-children", str(children)],
+                    _native_exec_declaration,
+                    "native",
+                    _native_exec_launcher,
+                    cwd=repo_root,
+                    env=run_env,
+                    controlled=controlled_native,
+                    evidence_dir=evidence_dir,
+                    owner_budget={
+                        "address_space_bytes": address_space,
+                        "max_children": children,
+                        "timeout": timeout,
+                    },
+                ),
                 capture_output=True,
                 text=True,
                 encoding="utf-8",
@@ -1691,6 +2092,15 @@ def _run_mutation(
                 memory_limit_bytes=address_space,
             )
 
+            if controlled_baseline is not None:
+                cleanup_complete = result.ownership.get("cleanup_complete") is True
+                if cleanup_complete:
+                    from ._mutation_native_compat import _legacy_cleanup
+
+                    native_failure_cleanup = (
+                        baseline_owned_slots,
+                        [*baseline_cleanup, _legacy_cleanup(result, "native")],
+                    )
             # Any non-zero exit is an error (attempt 2 bug: only caught ==2)
             if result.returncode != 0:
                 error = _mutation_command_error("run", result)
@@ -1712,6 +2122,31 @@ def _run_mutation(
 
         # Parse results from repo_root
         try:
+            native_root = None
+            native_run = None
+            if _native_exec_declaration is not None:
+                native_root = evidence_dir
+                descriptor_path = Path(native_root) / f"descriptor-native-{_native_exec_launcher}.json"
+                descriptor = json.loads(descriptor_path.read_bytes())
+                ref = descriptor.get("producer_registry_ref") if isinstance(descriptor, dict) else None
+                if not isinstance(ref, dict):
+                    raise ValueError("native descriptor has no registry reference")
+                registry_path = Path(native_root) / ref["name"]
+                registry_raw = registry_path.read_bytes()
+                if (
+                    len(registry_raw) != ref["bytes"]
+                    or hashlib.sha256(registry_raw).hexdigest() != ref["sha256"]
+                ):
+                    raise ValueError("native registry does not match the issued reference")
+                registry = json.loads(registry_raw)
+                native_run = registry["run_id"] if isinstance(registry, dict) else None
+                if not isinstance(native_run, str) or native_run != descriptor.get("run_id"):
+                    raise ValueError("native evidence run identity disagrees with the issued descriptor")
+                from code_forge._mutation_native_compat import declared_assertion_target
+
+                assertion_target = declared_assertion_target(_native_exec_declaration)
+            else:
+                assertion_target = None
             inventory, metadata_digests = _mutation_inventory(
                 repo_root,
                 [
@@ -1719,9 +2154,14 @@ def _run_mutation(
                     for f in py_files
                     if not _is_test_path(f, mutation_skip_globs, mutation_include_globs, cwd)
                 ],
+                native_root=native_root,
+                native_run=native_run,
+                target=assertion_target,
             )
             evidence["inventory"] = inventory
             evidence["metadata_sha256"] = metadata_digests
+            # The two-phase refusal receipt cannot describe a results attempt.
+            native_failure_cleanup = None
             results_proc = run_owned_command(
                 invocation + ["results", "--all", "true"],
                 capture_output=True,
@@ -1733,6 +2173,10 @@ def _run_mutation(
                 cwd=repo_root,
                 env=run_env,
             )
+            if controlled_baseline is not None:
+                cleanup_complete = (
+                    cleanup_complete and results_proc.ownership.get("cleanup_complete") is True
+                )
             if results_proc.returncode != 0:
                 error = _mutation_command_error("results", results_proc)
                 return _with_other([error], [error.description])
@@ -1742,6 +2186,37 @@ def _run_mutation(
                     "mutmut result transport disagrees with generated inventory: "
                     + "; ".join(parse_warnings)
                 )
+            if native_root is not None:
+                from ._mutation_native_compat import (
+                    _legacy_cleanup,
+                    _publish_outer_cleanup,
+                    _record_departed_course,
+                )
+
+                if (
+                    result.ownership.get("cleanup_complete") is not True
+                    or results_proc.ownership.get("cleanup_complete") is not True
+                ):
+                    raise ValueError("native process owner did not confirm cleanup")
+                try:
+                    _publish_outer_cleanup(
+                        Path(native_root),
+                        launcher=_native_exec_launcher,
+                        baseline_slots=baseline_owned_slots,
+                        commands=[
+                            *baseline_cleanup,
+                            _legacy_cleanup(result, "native"),
+                            _legacy_cleanup(results_proc, "results"),
+                        ],
+                        mutants_root=Path(repo_root) / "mutants",
+                    )
+                    _record_departed_course(
+                        Path(native_root),
+                        launcher=_native_exec_launcher,
+                        baseline_slots=baseline_owned_slots,
+                    )
+                except KeyError as exc:
+                    raise ValueError("incomplete child departure evidence") from exc
             evidence["results_sha256"] = hashlib.sha256(results_proc.stdout.encode("utf-8")).hexdigest()
             if not inventory:
                 findings.append(
@@ -1806,8 +2281,12 @@ def _run_mutation(
         evidence["process_failure"] = exc.report
         error = _process_error(str(exc))
         return _with_other([error], [error.description])
+    except BaseException as exc:
+        cleanup_complete = getattr(exc, "cleanup_complete", cleanup_complete)
+        raise
     finally:
         _workspace.cleanup_complete = _workspace.cleanup_complete and cleanup_complete
+        record_refusal("native-incomplete" if _workspace.cleanup_complete else "cleanup-incomplete")
 
     return _with_other(findings, infra_errors)
 
@@ -1903,6 +2382,23 @@ def launch_detached_mutation(
     import subprocess
     import sys
     import time
+    from code_forge._mutation_native_compat import (
+        canonicalize_native_exec_declaration,
+        capture_native_exec_declaration,
+        validate_native_exec_declaration,
+    )
+
+    captured = capture_native_exec_declaration(environ=os.environ)
+    validated = validate_native_exec_declaration(captured)
+    if validated is None:
+        native_exec_raw = None
+        native_exec_expected_raw_sha256 = None
+        native_exec_expected_canonical_sha256 = None
+    else:
+        canonical = canonicalize_native_exec_declaration(validated)
+        native_exec_raw = captured
+        native_exec_expected_raw_sha256 = hashlib.sha256(captured.encode("utf-8")).hexdigest()
+        native_exec_expected_canonical_sha256 = hashlib.sha256(canonical).hexdigest()
 
     # Write initial data BEFORE launching the child so we never overwrite
     # the child's "done" status. pid=None means "not yet started"; the
@@ -1954,6 +2450,9 @@ also_copy = {also_copy!r}
 mutation_skip_globs = {mutation_skip_globs!r}
 mutation_include_globs = {mutation_include_globs!r}
 review_context = {review_context!r}
+native_exec_raw = {native_exec_raw!r}
+native_exec_expected_raw_sha256 = {native_exec_expected_raw_sha256!r}
+native_exec_expected_canonical_sha256 = {native_exec_expected_canonical_sha256!r}
 
 try:
     with open(result_path, "r", encoding="utf-8") as f:
@@ -1968,8 +2467,14 @@ try:
 except Exception:
     pass
 
+evidence = {{}}
 try:
-    evidence = {{}}
+    from code_forge._mutation_native_compat import validate_native_exec_declaration
+    validate_native_exec_declaration(
+        native_exec_raw,
+        expected_raw_sha256=native_exec_expected_raw_sha256,
+        expected_canonical_sha256=native_exec_expected_canonical_sha256,
+    )
     mm_findings, _infra = run_mutation(
         diff_files=diff_files,
         baseline_cmd=baseline_cmd,
@@ -1982,6 +2487,8 @@ try:
         mutation_skip_globs=mutation_skip_globs,
         mutation_include_globs=mutation_include_globs,
         _evidence=evidence,
+        _native_exec_declaration=native_exec_raw,
+        _native_exec_launcher="legacy-detached",
     )
     data.update(_mutation_outcome(mm_findings, _infra, evidence, review_context=review_context))
     with open(result_path, "w", encoding="utf-8") as f:

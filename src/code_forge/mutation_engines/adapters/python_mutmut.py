@@ -21,6 +21,7 @@ import os
 import shutil
 import subprocess
 import tempfile
+from dataclasses import replace
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -328,6 +329,103 @@ class MutmutAdapter:
             errors=tuple(errors),
         )
 
+    def _capture_registered(
+        self,
+        target: TargetDeclaration,
+        selection: TargetSelection,
+        snapshot: InputSnapshot,
+        context: ExecutionContext,
+        run_directory: Path,
+    ) -> dict | None:
+        """Capture one declaration before creating a workspace or running a tool."""
+        from code_forge._mutation_native_compat import (
+            canonicalize_native_exec_declaration,
+            capture_native_exec_declaration,
+            validate_native_exec_declaration,
+        )
+
+        raw = capture_native_exec_declaration(environ=os.environ)
+        if raw is None:
+            return None
+        declaration = validate_native_exec_declaration(raw)
+        declared = next(item for item in declaration["tests"] if item["role"] == "target")
+        if target.adapter != ADAPTER_ID or selection.target_id != target.id:
+            raise ValueError("target-mismatch: declaration run does not match the selected target")
+        target_source = declared["target_source"]
+        test_source = declared["test_source"]
+        if target_source not in selection.files:
+            raise ValueError("target-mismatch: declared source is outside the selection")
+        if not any(_glob_to_regex(pattern).match(target_source) for pattern in target.sources):
+            raise ValueError("target-mismatch: declared source is outside the target")
+        nodeid = declared["nodeid"]
+        if not nodeid.startswith(test_source + "::"):
+            raise ValueError("invalid-declaration: target nodeid does not match its test source")
+        if not any(
+            _glob_to_regex(pattern).match(nodeid) or _glob_to_regex(pattern).match(test_source)
+            for pattern in target.tests
+        ):
+            raise ValueError("target-mismatch: declared test is outside the target")
+        entries = {entry.path: entry for entry in snapshot.files}
+        for path, digest_name in ((target_source, "target_sha256"), (test_source, "test_sha256")):
+            entry = entries.get(path)
+            if entry is None or entry.digest != declared[digest_name]:
+                raise ValueError(
+                    "snapshot-mismatch: declared artifact is absent from the input snapshot"
+                )
+        canonical = canonicalize_native_exec_declaration(declaration)
+        evidence_dir = run_directory / "native-evidence"
+        if evidence_dir.exists():
+            raise ValueError("registered-evidence-already-exists: run directory is not fresh")
+        evidence_dir.mkdir(mode=0o700)
+        capture = {
+            "original_input_sha256": hashlib.sha256(raw.encode("utf-8")).hexdigest(),
+            "declaration_sha256": hashlib.sha256(canonical).hexdigest(),
+            "target_id": target.id,
+            "selection_target_id": selection.target_id,
+            "selection_files": list(selection.files),
+            "reviewed_source_id": snapshot.reviewed_source_id,
+            "input_manifest_digest": snapshot.manifest_digest,
+            "selection_digest": snapshot.selection_digest,
+            "config_digest": context.config_digest,
+            "execution_policy_digest": context.execution_policy_digest,
+            "toolchain_fingerprint": context.toolchain_fingerprint,
+            "run_id": context.run_id,
+            "artifacts": {
+                "target_source": {"path": target_source, "sha256": declared["target_sha256"]},
+                "test_source": {"path": test_source, "sha256": declared["test_sha256"]},
+            },
+        }
+        state.publish(
+            run_directory,
+            "registered-capture.json",
+            json.dumps(capture, sort_keys=True).encode("utf-8"),
+        )
+        return {
+            "raw": raw,
+            "declaration": declaration,
+            "evidence_dir": evidence_dir,
+            "capture": capture,
+            "descriptor": None,
+            "run_id": None,
+        }
+
+    @staticmethod
+    def _verify_registered_materialized(
+        registered: dict,
+        workspace: Path,
+        sources: list[Path],
+    ) -> None:
+        """Recheck the declared source and test bytes after materialization."""
+        declared = next(item for item in registered["declaration"]["tests"] if item["role"] == "target")
+        for path_key, digest_key in (("target_source", "target_sha256"), ("test_source", "test_sha256")):
+            path = workspace / declared[path_key]
+            if path.is_symlink() or not path.is_file() or _sha256_file(path) != declared[digest_key]:
+                raise ValueError(
+                    "materialized-source-mismatch: declared artifact differs after materialization"
+                )
+        if declared["target_source"] not in {str(source) for source in sources}:
+            raise ValueError("target-mismatch: materialized source is not selected")
+
     # -- run ---------------------------------------------------------------
 
     def run(
@@ -356,17 +454,76 @@ class MutmutAdapter:
             tool_version=SUPPORTED_MUTMUT_VERSION,
         )
 
-        workspace = Path(tempfile.mkdtemp(prefix="forge-mutmut-"))
-        events_dir = workspace / "events"
-        events_dir.mkdir()
+        registered = self._capture_registered(target, selection, snapshot, context, run_directory)
+
+        def record_refusal(reason, *, owner_commands=None):
+            if registered is None:
+                return
+            from code_forge._mutation_native_compat import _record_early_course_refusal
+
+            root = registered["evidence_dir"]
+            ref = _record_early_course_refusal(
+                root,
+                launcher="registered",
+                reason=reason,
+                native_failure_cleanup=((0,), owner_commands) if owner_commands is not None else None,
+            )
+            if ref is not None:
+                try:
+                    artifacts.append(
+                        _artifact(run_directory, ref["name"], (root / ref["name"]).read_bytes())
+                    )
+                except OSError:
+                    pass  # The authoritative copy remains in the evidence directory.
+
+        workspace = None
         baseline_record: BaselineRecord | None = None
         try:
+            workspace = Path(tempfile.mkdtemp(prefix="forge-mutmut-"))
+            events_dir = workspace / "events"
+            events_dir.mkdir()
             self._materialize(snapshot, workspace)
             sources = self._selected_sources(target, snapshot, workspace)
+            if registered is not None:
+                self._verify_registered_materialized(registered, workspace, sources)
             self._write_mutmut_config(target, workspace, sources)
 
+            baseline_control = self._prepare_registered_control(
+                workspace, context, "baseline", registered
+            )
+            if baseline_control is not None and registered is not None:
+                from code_forge._mutation_native_compat import (
+                    issue_baseline,
+                    measure_native_installation,
+                )
+
+                python = Path(shutil.which(context.approved_python) or context.approved_python)
+                baseline_control["baseline_descriptor"] = issue_baseline(
+                    registered["evidence_dir"],
+                    slot=0,
+                    run_dir="/native-evidence",
+                    declaration=registered["raw"],
+                    launcher="registered",
+                    project=workspace,
+                    measured=measure_native_installation(python),
+                    identities={
+                        "reviewed_source_id": snapshot.reviewed_source_id,
+                        "input_manifest_digest": snapshot.manifest_digest,
+                        "selection_digest": snapshot.selection_digest,
+                        "existing_config_digest": context.config_digest,
+                        "execution_policy_digest": context.execution_policy_digest,
+                        "target_id": target.id,
+                    },
+                    owner_budget={
+                        "memory_mb": context.memory_mb,
+                        "pids": context.pids,
+                        "workspace_mb": context.workspace_mb,
+                        "process_headroom_mb": context.process_headroom_mb,
+                        "timeout_seconds": target.budget.baseline_seconds,
+                    },
+                )["descriptor"]
             baseline, baseline_receipt = self._run_baseline(
-                target, selection, workspace, events_dir, context
+                target, selection, workspace, events_dir, context, baseline_control
             )
             receipts.append(baseline_receipt)
             baseline_event_ref = _artifact(
@@ -384,6 +541,7 @@ class MutmutAdapter:
             )
 
             if baseline is not BaselineState.PASSED:
+                record_refusal("child-infra")
                 return TargetResult(
                     identity=identity,
                     target_id=target.id,
@@ -411,8 +569,125 @@ class MutmutAdapter:
                     ),
                 )
 
-            mutmut_receipt = self._run_mutmut(workspace, events_dir, context, target)
+            mutmut_receipt = self._run_mutmut(
+                workspace, events_dir, context, target, snapshot, registered
+            )
             receipts.append(mutmut_receipt)
+            if (workspace / "native-command.log").is_file():
+                shutil.copy2(workspace / "native-command.log", run_directory / "native-command.log")
+            owner_commands = None
+            if baseline_control is not None and registered is not None:
+                baseline_owner = baseline_control.get("owner_cleanup")
+                native_owner = registered.get("owner_cleanup")
+                if (
+                    baseline_owner is not None
+                    and native_owner is not None
+                    and mutmut_receipt.exit_code is not None
+                    and not mutmut_receipt.timeout
+                ):
+                    owner_commands = [
+                        {**baseline_owner, "phase": "baseline", "slot": 0},
+                        {**native_owner, "phase": "native", "slot": None},
+                    ]
+            projection_error = None
+            projection = workspace / "native-evidence"
+            if registered is not None and projection.is_dir():
+                owned_evidence = run_directory / "native-evidence"
+                try:
+                    # A native sandbox never owns the ordinary baseline records.
+                    # Do not let a copied projection silently replace one.
+                    if projection.is_symlink():
+                        raise ValueError("native evidence projection is not an owned directory")
+                    with os.scandir(projection) as entries:
+                        for index, entry in enumerate(entries):
+                            if (
+                                index < 256
+                                and entry.name == "config-candidates"
+                                and entry.is_dir(follow_symlinks=False)
+                            ):
+                                destination = owned_evidence / entry.name
+                                if destination.exists() or destination.is_symlink():
+                                    raise ValueError("native config projection already exists")
+                                with os.scandir(entry.path) as candidates:
+                                    for candidate_index, candidate in enumerate(candidates):
+                                        if candidate_index >= 2 or not candidate.is_file(
+                                            follow_symlinks=False
+                                        ):
+                                            raise ValueError("unbounded native raw config projection")
+                                        if candidate.stat(follow_symlinks=False).st_size > 262144:
+                                            raise ValueError(
+                                                "native raw config projection exceeds limit"
+                                            )
+                                continue
+                            if index >= 256 or not entry.is_file(follow_symlinks=False):
+                                raise ValueError(
+                                    "native evidence projection is not bounded regular files"
+                                )
+                            if entry.name.startswith(
+                                (
+                                    "owner-cleanup-",
+                                    "owner-native-stats-",
+                                    "baseline-verified-",
+                                    "baseline-invocation-",
+                                    "child-complete-child-00-",
+                                    "event-outer-",
+                                    "event-child-00-",
+                                    "event-pytest-00-",
+                                    "descriptor-baseline-",
+                                )
+                            ) or (entry.name.startswith("request-") and "-slot-00-" in entry.name):
+                                raise ValueError("native evidence projection shadows ordinary baseline")
+                    shutil.copytree(projection, owned_evidence, dirs_exist_ok=True, symlinks=True)
+                except (OSError, ValueError) as exc:
+                    projection_error = exc
+
+            if (
+                registered is not None
+                and not (workspace / "native-evidence" / "native-result-child-000000.json").is_file()
+            ):
+                record_refusal(
+                    "native-incomplete",
+                    owner_commands=owner_commands if projection_error is None else None,
+                )
+                diagnosis = _artifact(
+                    run_directory,
+                    "native-incomplete.json",
+                    json.dumps(
+                        {
+                            "status": "incomplete",
+                            "reason": "missing-completion",
+                            "exit_code": mutmut_receipt.exit_code,
+                            "timeout": mutmut_receipt.timeout,
+                        },
+                        sort_keys=True,
+                    ).encode("utf-8"),
+                )
+                return TargetResult(
+                    identity=identity,
+                    target_id=target.id,
+                    adapter_id=ADAPTER_ID,
+                    adapter_version=ADAPTER_VERSION,
+                    tool_version=SUPPORTED_MUTMUT_VERSION,
+                    run_state=RunState.INCOMPLETE,
+                    reason_code="missing-completion",
+                    baseline=baseline_record,
+                    generation=Generation(
+                        inventory_artifact=diagnosis,
+                        completion_evidence=diagnosis,
+                        extractor_version=ADAPTER_VERSION,
+                    ),
+                    inventory=Inventory(generated=0, selected=0, excluded=0, completed=0, manifest=()),
+                    outcomes=(),
+                    native_artifacts=tuple(artifacts) + (diagnosis,),
+                    command_receipts=tuple(receipts),
+                    infrastructure_errors=tuple(infra_errors),
+                    cleanup=Cleanup(
+                        state=CleanupState.COMPLETE,
+                        owned_group_empty=True,
+                        owned_mounts_removed=True,
+                        errors=(),
+                    ),
+                )
 
             meta_by_source, missing_meta = self._collect_meta(workspace, sources)
             meta_bundle = _artifact(
@@ -426,7 +701,7 @@ class MutmutAdapter:
             artifacts.append(meta_bundle)
 
             outcomes, event_artifacts = self._build_outcomes(
-                meta_by_source, events_dir, context.run_id, run_directory, workspace
+                meta_by_source, events_dir, context.run_id, run_directory, workspace, registered
             )
             artifacts.extend(event_artifacts)
 
@@ -461,14 +736,81 @@ class MutmutAdapter:
                         evidence_refs=(meta_bundle,),
                     )
                 )
+            native_incomplete = registered is not None and any(
+                outcome.normalized_status == NormalizedStatus.UNKNOWN for outcome in outcomes
+            )
+            refusal_before_reconciliation = missing_meta or native_incomplete
+            if registered is not None and not refusal_before_reconciliation:
+                from code_forge._mutation_native_compat import (
+                    _publish_outer_cleanup,
+                    _record_departed_course,
+                )
+
+                # Both sandbox commands returned through supervisor.teardown().
+                try:
+                    if projection_error is not None:
+                        raise projection_error
+                    if mutmut_receipt.timeout or mutmut_receipt.exit_code != 0:
+                        raise ValueError("native command did not exit successfully")
+                    owned_evidence = run_directory / "native-evidence"
+                    _publish_outer_cleanup(
+                        owned_evidence,
+                        launcher="registered",
+                        baseline_slots=(0,),
+                        commands=[
+                            {**baseline_control["owner_cleanup"], "phase": "baseline", "slot": 0},
+                            {**registered["owner_cleanup"], "phase": "native", "slot": None},
+                        ],
+                        mutants_root=workspace / "mutants",
+                    )
+                    verdict_ref = _record_departed_course(
+                        owned_evidence, launcher="registered", baseline_slots=(0,)
+                    )
+                    artifacts.extend(
+                        _artifact(run_directory, name, (owned_evidence / name).read_bytes())
+                        for name in ("child-departure-reconciled-child-000000.json", verdict_ref["name"])
+                    )
+                except (KeyError, OSError, TypeError, ValueError) as exc:
+                    native_incomplete = True
+                    completed = 0
+                    outcomes = tuple(
+                        replace(outcome, normalized_status=NormalizedStatus.UNKNOWN)
+                        for outcome in outcomes
+                    )
+                    infra_errors.append(
+                        InfrastructureError(
+                            code="native-evidence-incomplete",
+                            phase="parse",
+                            target_id=target.id,
+                            message=f"native child departure reconciliation failed: {exc}",
+                            retryable=False,
+                            evidence_refs=(meta_bundle,),
+                        )
+                    )
+
+            if registered is not None and (missing_meta or native_incomplete):
+                record_refusal(
+                    "native-incomplete",
+                    owner_commands=(
+                        owner_commands
+                        if refusal_before_reconciliation and projection_error is None
+                        else None
+                    ),
+                )
             return TargetResult(
                 identity=identity,
                 target_id=target.id,
                 adapter_id=ADAPTER_ID,
                 adapter_version=ADAPTER_VERSION,
                 tool_version=SUPPORTED_MUTMUT_VERSION,
-                run_state=RunState.INCOMPLETE if missing_meta else RunState.COMPLETE,
-                reason_code="missing-completion" if missing_meta else "complete",
+                run_state=RunState.INCOMPLETE
+                if missing_meta or native_incomplete
+                else RunState.COMPLETE,
+                reason_code="missing-completion"
+                if missing_meta
+                else "native-evidence-incomplete"
+                if native_incomplete
+                else "complete",
                 baseline=baseline_record,
                 generation=Generation(
                     inventory_artifact=meta_bundle,
@@ -494,11 +836,26 @@ class MutmutAdapter:
                 ),
             )
         except (isolate.CgroupCleanupError, isolate.IsolationUnavailable) as exc:
+            record_refusal(
+                "cleanup-incomplete"
+                if isinstance(exc, isolate.CgroupCleanupError)
+                or getattr(exc, "cleanup_failure", None) is not None
+                or getattr(exc, "probe_cleanup_failure", None) is not None
+                else "unsupported"
+            )
             return sandbox_failure_result(
                 exc, identity, run_directory, baseline_record, receipts, artifacts
             )
+        except BaseException as exc:
+            record_refusal(
+                "cleanup-incomplete"
+                if getattr(exc, "cleanup_failure", None) is not None
+                else "native-incomplete"
+            )
+            raise
         finally:
-            shutil.rmtree(workspace, ignore_errors=True)
+            if workspace is not None:
+                shutil.rmtree(workspace, ignore_errors=True)
 
     def _materialize(self, snapshot: InputSnapshot, workspace: Path) -> None:
         for entry in snapshot.files:
@@ -530,6 +887,90 @@ class MutmutAdapter:
             raise AdapterError("no selected sources for target %r in snapshot" % target.id)
         return sorted(selected)
 
+    def _prepare_registered_control(
+        self, workspace: Path, context: ExecutionContext, arm: str, registered: dict | None = None
+    ) -> dict | None:
+        if registered is None:
+            return None
+        declaration = registered["declaration"]
+        tests = declaration.get("tests")
+        # The current controlled input binds one immutable source file.
+        # Admit its exact declared nodes; never fall back to ordinary argv
+        # for a declaration that cannot be represented by this mount.
+        if (
+            not isinstance(tests, list)
+            or not tests
+            or not all(isinstance(entry, dict) for entry in tests)
+        ):
+            raise ValueError("controlled-input-invalid: registered test list is invalid")
+        [declared] = [entry for entry in tests if entry.get("role") == "target"]
+        test_source = declared["test_source"]
+        nodeid = declared["nodeid"]
+        relative = Path(test_source)
+        if (
+            relative.is_absolute()
+            or ".." in relative.parts
+            or any(
+                entry["nodeid"].split("::", 1)[0] != test_source
+                or entry["test_source"] != test_source
+                or entry["test_sha256"] != declared["test_sha256"]
+                for entry in tests
+            )
+        ):
+            raise ValueError(
+                "controlled-input-invalid: registered nodes must bind one immutable test file"
+            )
+        collection_argv = tuple("/input/" + entry["nodeid"] for entry in tests)
+        original = workspace / relative
+        if not original.is_file():
+            raise ValueError("controlled-input-invalid: registered test file is missing")
+        source_bytes = original.read_bytes()
+        digest = hashlib.sha256(source_bytes).hexdigest()
+        if digest != declared.get("test_sha256"):
+            raise ValueError(
+                "controlled-input-source-mismatch: registered test digest differs from its declaration"
+            )
+        source_root = workspace / ".forge-controlled-input"
+        copied = source_root / relative
+        copied.parent.mkdir(parents=True, exist_ok=True)
+        copied.write_bytes(source_bytes)
+        cache = workspace / (".forge-controlled-cache-" + arm)
+        cache.mkdir()
+        if any(cache.iterdir()):
+            raise ValueError("controlled-input-cache-not-empty: registered cache was not created empty")
+        python = Path(shutil.which(context.approved_python) or context.approved_python)
+        real_prefix = python.resolve().parents[1]
+        alias_prefix = Path(os.readlink(python)).parents[1] if python.is_symlink() else real_prefix
+        ro_binds = [
+            (str(source_root), "/input"),
+            (str(python.parents[1]), str(python.parents[1])),
+            (str(real_prefix), str(real_prefix)),
+        ]
+        if str(alias_prefix) != str(real_prefix):
+            ro_binds.append((str(real_prefix), str(alias_prefix)))
+        return {
+            "binding": {
+                "source_root": "/input",
+                "test_source": test_source,
+                "test_sha256": digest,
+                "input_destination": "/input",
+                "cache_path": "/cache",
+                "cache_destination": "/cache",
+                "pytest_argv": ["/input/" + nodeid],
+            },
+            "selected_node": nodeid,
+            "collection_argv": collection_argv,
+            "ro_binds": tuple(ro_binds),
+            "rw_binds": ((str(cache), "/cache"),),
+            "host": {
+                "source_root": str(source_root),
+                "cache": str(cache),
+                "bytes": len(source_bytes),
+                "sha256": digest,
+            },
+            "evidence_dir": registered["evidence_dir"],
+        }
+
     def _write_mutmut_config(
         self, target: TargetDeclaration, workspace: Path, sources: list[Path]
     ) -> None:
@@ -544,11 +985,13 @@ class MutmutAdapter:
         )
 
     def _sandbox_env(
-        self, context: ExecutionContext, mutant_id: str | None = None
+        self, context: ExecutionContext, mutant_id: str | None = None, control: dict | None = None
     ) -> tuple[tuple[str, str], ...]:
         python_paths = [_FORGE_SRC_BIND] + [
             "/opt/extra-%d" % i for i in range(len(context.extra_python_paths))
         ]
+        if control is not None:
+            python_paths.append("/input")
         env = [
             (
                 "PATH",
@@ -569,6 +1012,8 @@ class MutmutAdapter:
         ]
         if mutant_id:
             env.append(("MUTANT_UNDER_TEST", mutant_id))
+        if control is not None:
+            env.append(("PYTHONPYCACHEPREFIX", "/cache"))
         return tuple(env)
 
     def _extra_binds(self, context: ExecutionContext) -> tuple[tuple[str, str], ...]:
@@ -589,6 +1034,7 @@ class MutmutAdapter:
         mutant_id: str | None = None,
         extra_binds: tuple[tuple[str, str], ...] = (),
         extra_rw_binds: tuple[tuple[str, str], ...] = (),
+        control: dict | None = None,
     ) -> tuple[int, bool, CommandReceipt]:
         spec = isolate.SandboxSpec(
             run_id=context.run_id + "-" + receipt_id[:24],
@@ -597,7 +1043,7 @@ class MutmutAdapter:
             memory_mb=context.memory_mb,
             pids=context.pids,
             workspace_mb=context.workspace_mb,
-            env=self._sandbox_env(context, mutant_id),
+            env=self._sandbox_env(context, mutant_id, control),
             workspace_host=str(workspace),
             extra_ro_binds=self._extra_binds(context) + extra_binds,
             extra_rw_binds=extra_rw_binds,
@@ -668,6 +1114,21 @@ class MutmutAdapter:
             cleanup_failure.exit_code = code
             cleanup_failure.timed_out = timed_out
             raise cleanup_failure
+        if control is not None:
+            try:
+                os.lstat(supervisor.cgroup_path)
+            except FileNotFoundError:
+                group_removed = True
+            else:
+                group_removed = False
+            control["owner_cleanup"] = {
+                "exit_code": code,
+                "timed_out": timed_out,
+                "payload_pid": supervisor.payload_pid,
+                "placement_verified": supervisor.placement_verified,
+                "cgroup_removed": group_removed,
+                "owner_thread_joined": not thread.is_alive(),
+            }
         return code, timed_out, receipt
 
     def _run_baseline(
@@ -677,17 +1138,48 @@ class MutmutAdapter:
         workspace: Path,
         events_dir: Path,
         context: ExecutionContext,
+        control: dict | None = None,
     ) -> tuple[BaselineState, CommandReceipt]:
+        selection_argv = control["collection_argv"] if control is not None else tuple(target.tests)
+        rootdir = ("--rootdir=/input",) if control is not None else ()
         argv = (
-            context.approved_python,
-            "-m",
-            "pytest",
-            "-p",
-            _PLUGIN_MODULE,
-            "-q",
-            "-p",
-            "no:cacheprovider",
-        ) + tuple(target.tests)
+            (
+                context.approved_python,
+                "-m",
+                "pytest",
+                "-p",
+                _PLUGIN_MODULE,
+                "-q",
+                "-p",
+                "no:cacheprovider",
+            )
+            + rootdir
+            + selection_argv
+        )
+        if control is not None:
+            (control["evidence_dir"] / "registered-controlled-input-baseline.json").write_text(
+                json.dumps(
+                    {
+                        "host": control["host"],
+                        "ro_binds": control["ro_binds"],
+                        "rw_binds": control["rw_binds"],
+                        "binding": control["binding"],
+                    },
+                    sort_keys=True,
+                )
+                + "\n"
+            )
+        if control is not None:
+            argv = (
+                argv[0],
+                "-m",
+                "code_forge._mutation_native_bootstrap",
+                "baseline",
+                "--descriptor",
+                control["baseline_descriptor"],
+                "--",
+                *argv[3:],
+            )
         code, timed_out, receipt = self._run_sandboxed(
             context,
             argv,
@@ -695,6 +1187,11 @@ class MutmutAdapter:
             workspace,
             "baseline-" + context.run_id,
             target.id,
+            extra_binds=control["ro_binds"] if control is not None else (),
+            extra_rw_binds=(*control["rw_binds"], (str(control["evidence_dir"]), "/native-evidence"))
+            if control is not None
+            else (),
+            control=control,
         )
         event = _load_event(events_dir, context.run_id, None)
         if timed_out:
@@ -718,14 +1215,170 @@ class MutmutAdapter:
             return 0
         return int(event.get("executed", 0))
 
+    def _admit_native(
+        self,
+        workspace: Path,
+        context: ExecutionContext,
+        target: TargetDeclaration,
+        snapshot,
+        registered: dict,
+        control: dict | None = None,
+    ) -> None:
+        """Issue this invocation's registry and bind its exact owner identities."""
+        import hashlib
+        import json
+
+        from code_forge._mutation_native_compat import (
+            _sandbox_launch_roots,
+            issue_native,
+            measure_native_installation,
+            prepare_native_binding,
+            publish_native_owner_limits,
+            registered_owner_limits,
+            validate_native_binding,
+        )
+        from code_forge.mutation import (
+            _native_binding_context,
+            _native_binding_limits,
+        )
+
+        evidence_dir = registered["evidence_dir"]
+        issue_native(evidence_dir, "registered", run_dir="/workspace/native-evidence")
+        registry_bytes = (evidence_dir / "registry.json").read_bytes()
+        registry = json.loads(registry_bytes)
+        binding_context = _native_binding_context("native")
+        binding_context.update(measure_native_installation(Path(context.approved_python)))
+        payload = registered_owner_limits(
+            registry["run_id"],
+            memory_mb=context.memory_mb,
+            pids=context.pids,
+            workspace_mb=context.workspace_mb,
+            process_headroom_mb=context.process_headroom_mb,
+            timeout=target.budget.total_seconds,
+        )
+        limits = _native_binding_limits()
+        limits["owner_limits_ref"] = publish_native_owner_limits(evidence_dir, payload)
+        binding_context.update(
+            run_id=registry["run_id"],
+            reviewed_source_id=snapshot.reviewed_source_id,
+            input_manifest_digest=snapshot.manifest_digest,
+            selection_digest=snapshot.selection_digest,
+            existing_config_digest=context.config_digest,
+            execution_policy_digest=context.execution_policy_digest,
+            target_id=target.id,
+            producer_registry_ref={
+                "name": "registry.json",
+                "bytes": len(registry_bytes),
+                "sha256": hashlib.sha256(registry_bytes).hexdigest(),
+            },
+        )
+        roots = _sandbox_launch_roots(
+            workspace,
+            workspace / "native-evidence",
+            run_dir="/workspace/native-evidence",
+            run_id=registry["run_id"],
+            producer="native",
+        )
+        bound = prepare_native_binding(
+            raw=registered["raw"],
+            launcher="registered",
+            phase_kind="native",
+            context=binding_context,
+            roots=roots,
+            limits=limits,
+        )
+        descriptor_bytes = json.dumps(bound["run_descriptor"], sort_keys=True).encode() + b"\n"
+        validate_native_binding(bound, roots=roots, phase_kind="native")
+        if control is not None:
+            bound["controlled_input"] = control["binding"]
+        issued = issue_native(
+            evidence_dir,
+            "registered",
+            descriptor_bytes=descriptor_bytes,
+            run_dir="/workspace/native-evidence",
+        )
+        carried = json.loads(issued["descriptor"])
+        carried["binding"] = bound
+        registered["descriptor"] = json.dumps(carried, sort_keys=True)
+        registered["run_id"] = bound["run_descriptor"]["run_id"]
+        published = (evidence_dir / "descriptor-native-registered.json").read_bytes()
+        if hashlib.sha256(published).hexdigest() != hashlib.sha256(descriptor_bytes).hexdigest():
+            raise ValueError("descriptor-mismatch: published bytes differ from the issued descriptor")
+
     def _run_mutmut(
         self,
         workspace: Path,
         events_dir: Path,
         context: ExecutionContext,
         target: TargetDeclaration,
+        snapshot=None,
+        registered: dict | None = None,
     ) -> CommandReceipt:
-        argv = (context.approved_python, "-m", "mutmut", "run")
+        control = None
+        if registered is not None:
+            control = self._prepare_registered_control(workspace, context, "mutmut", registered)
+            if control is not None:
+                (registered["evidence_dir"] / "registered-controlled-input.json").write_text(
+                    json.dumps(
+                        {
+                            "host": control["host"],
+                            "ro_binds": control["ro_binds"],
+                            "rw_binds": control["rw_binds"],
+                            "binding": control["binding"],
+                        },
+                        sort_keys=True,
+                    )
+                    + "\n"
+                )
+            projected = workspace / "native-evidence"
+            projected.mkdir()
+            self._admit_native(workspace, context, target, snapshot, registered, control)
+            names = {
+                "registry.json",
+                "issued-pytest-00-child-000000.json",
+                "issued-pytest-00-digest-child-000000.json",
+                "lease-native.json",
+                "owner-limits-child-000000.json",
+                "issued-native-registered.json",
+                "issued-native-registered-digest-child-000000.json",
+                "descriptor-native-registered.json",
+                "descriptor-native-registered-digest-child-000000.json",
+            }
+            registry = json.loads((registered["evidence_dir"] / "registry.json").read_text())
+            names.update(
+                ref["name"]
+                for ref in registry.get("leases", [])
+                if isinstance(ref, dict) and isinstance(ref.get("name"), str)
+            )
+            for name in sorted(names):
+                source = (registered["evidence_dir"] / name).read_bytes()
+                (projected / name).write_bytes(source)
+                if (
+                    hashlib.sha256((projected / name).read_bytes()).hexdigest()
+                    != hashlib.sha256(source).hexdigest()
+                ):
+                    raise ValueError("descriptor-mismatch: projected bytes differ")
+            descriptor = registered["descriptor"]
+            argv = (
+                context.approved_python,
+                "-m",
+                "code_forge._mutation_native_bootstrap",
+                "native",
+                "--descriptor",
+                descriptor,
+                "--",
+                "run",
+            )
+        else:
+            argv = (context.approved_python, "-m", "mutmut", "run")
+        if control is not None:
+            argv = (
+                "/bin/sh",
+                "-c",
+                'exec "$@" > /workspace/native-command.log 2>&1',
+                "registered-native",
+                *argv,
+            )
         _code, _timed_out, receipt = self._run_sandboxed(
             context,
             argv,
@@ -733,7 +1386,12 @@ class MutmutAdapter:
             workspace,
             "mutmut-" + context.run_id,
             target.id,
+            extra_binds=control["ro_binds"] if control is not None else (),
+            extra_rw_binds=control["rw_binds"] if control is not None else (),
+            control=control,
         )
+        if registered is not None and control is not None:
+            registered["owner_cleanup"] = control["owner_cleanup"]
         return receipt
 
     @staticmethod
@@ -757,16 +1415,28 @@ class MutmutAdapter:
             meta_by_source[src] = meta
         return meta_by_source, missing
 
-    @staticmethod
     def _build_outcomes(
+        self,
         meta_by_source: dict[Path, dict],
         events_dir: Path,
         run_id: str,
         run_directory: Path,
         workspace: Path,
+        registered: dict | None = None,
     ) -> tuple[list[Outcome], list[ArtifactReference]]:
         outcomes: list[Outcome] = []
         artifacts: list[ArtifactReference] = []
+        registered_run = registered is not None and (workspace / "native-evidence").is_dir()
+        declared_target = {}
+        if registered_run:
+            declared_tests = registered["declaration"].get("tests", [])
+            targets = [
+                entry
+                for entry in declared_tests
+                if isinstance(entry, dict) and entry.get("role") == "target"
+            ]
+            if len(targets) == 1:
+                declared_target = targets[0]
         for src, meta in meta_by_source.items():
             for key, exit_code in meta["exit_code_by_key"].items():
                 event = _load_event(events_dir, run_id, key)
@@ -784,6 +1454,22 @@ class MutmutAdapter:
                     )
                     artifacts.append(ref)
                     event_ref = (ref,)
+                if registered_run and exit_code == 1:
+                    from code_forge._mutation_native_compat import verified_kill
+
+                    normalized = (
+                        NormalizedStatus.KILLED
+                        if verified_kill(
+                            workspace / "native-evidence",
+                            run_id=registered["run_id"],
+                            key=key,
+                            exit_code=exit_code,
+                            target=declared_target,
+                        )
+                        else NormalizedStatus.UNKNOWN
+                    )
+                else:
+                    normalized = _map_outcome(exit_code, event, run_id, key)
                 outcomes.append(
                     Outcome(
                         mutant_id=key,
@@ -792,7 +1478,7 @@ class MutmutAdapter:
                         location=key,
                         operator="mutmut",
                         native_status=_native_label(exit_code),
-                        normalized_status=_map_outcome(exit_code, event, run_id, key),
+                        normalized_status=normalized,
                         test_evidence=event_ref,
                         native_evidence=(),
                     )
