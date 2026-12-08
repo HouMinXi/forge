@@ -11,6 +11,7 @@ Reviewer-provided code_excerpts flow: reviewer JSON -> l1_provider
 from __future__ import annotations
 
 import logging
+import math
 import os
 import re
 from pathlib import Path
@@ -21,7 +22,7 @@ from .baseline import ResolvedReview
 from .disposition import Disposition
 from .factories import _L1Call, _snapshot_raw_response
 from .falsify import Falsifier
-from .llm_invoke import Usage
+from .llm_invoke import LLMInvokeError, Usage, _sum_usage
 from .machine import StateMachine
 from .reviewer_json import (
     ExcerptEvidenceError,
@@ -91,6 +92,51 @@ def _split_diff_by_file(diff: str) -> list[str]:
     return []
 
 
+class _SpawnedReview(str):
+    """Existing reply text with host-only invocation accounting."""
+
+    def __new__(cls, text: str, usage: Usage, duration_s: float):
+        reply = super().__new__(cls, text)
+        reply.usage = usage
+        reply.duration_s = duration_s
+        return reply
+
+
+def _observed_duration(value: object) -> float | None:
+    """Only plain, finite elapsed times can enter accounting."""
+    if type(value) not in (int, float):
+        return None
+    try:
+        duration = float(value)
+    except OverflowError:
+        return None
+    return duration if math.isfinite(duration) and duration >= 0.0 else None
+
+
+def _record_pass_usage(
+    call: _L1Call | None,
+    pass_name: str,
+    chunk: int,
+    usage: Usage | None,
+    duration_s: float | None,
+) -> Usage:
+    observed = usage if usage is not None else Usage(known_fields=frozenset())
+    if call is not None and call.pass_usage is not None:
+        known = observed.known_fields
+        call.pass_usage.append(
+            {
+                "pass_name": pass_name,
+                "chunk": chunk,
+                "input": observed.input_tokens if "input_tokens" in known else None,
+                "output": observed.output_tokens if "output_tokens" in known else None,
+                "cached": observed.cached_input_tokens if "cached_input_tokens" in known else None,
+                "duration_s": duration_s,
+                "available": {"input_tokens", "output_tokens", "cached_input_tokens"} <= known,
+            }
+        )
+    return observed
+
+
 def _run_chunk(
     chunk_diff: str,
     spawn_fn: Callable[[str, str], str],
@@ -98,6 +144,7 @@ def _run_chunk(
     *,
     attempted: list[dict] | None = None,
     rejection_state: _L1Call | None = None,
+    chunk: int = 1,
 ) -> tuple[list[StateFinding], list[dict], Usage, float]:
     """Run all passes on one diff chunk.
 
@@ -111,6 +158,8 @@ def _run_chunk(
     """
     findings: list[StateFinding] = []
     all_excerpts: list[dict] = []
+    total_usage = Usage()
+    total_duration = 0.0
     for pass_name in pass_names:
         raw = ""
         try:
@@ -132,7 +181,22 @@ def _run_chunk(
             record_provider_failure(findings[-1], e)
             if rejection_state is not None:
                 rejection_state.acquisition_failures.append(findings[-1])
+            usage = e.observed_usage if isinstance(e, LLMInvokeError) else None
+            duration = _observed_duration(e.duration_s) if isinstance(e, LLMInvokeError) else None
+            observed = _record_pass_usage(rejection_state, pass_name, chunk, usage, duration)
+            total_usage = _sum_usage(total_usage, observed)
+            total_duration += duration if duration is not None else 0.0
             continue
+        if isinstance(raw, _SpawnedReview):
+            duration = _observed_duration(raw.duration_s)
+            usage = raw.usage
+            raw = str(raw)  # Keep the old JSON/evidence contract byte-for-byte.
+        else:
+            duration = None
+            usage = None  # Older text-only spawn callbacks have no usage telemetry.
+        observed = _record_pass_usage(rejection_state, pass_name, chunk, usage, duration)
+        total_usage = _sum_usage(total_usage, observed)
+        total_duration += duration if duration is not None else 0.0
         # C3 rule 2a: one received response, counted before validation.
         if rejection_state is not None:
             rejection_state.record_reviewer_response(pass_name)
@@ -200,7 +264,7 @@ def _run_chunk(
                         sf.source = "UNTRUSTED"
                         sf.id = f"l1-{pass_name}-untrusted-{sf.fingerprint}"
                         findings.append(sf)
-    return (findings, all_excerpts, Usage(), 0.0)
+    return (findings, all_excerpts, total_usage, total_duration)
 
 
 ReviewerSpawnFn = Callable[[str, str], str]
@@ -247,6 +311,7 @@ def run_outlet_c(
 
         attempted: list[dict] = []
         call.attempted_excerpts = attempted
+        call.pass_usage = []
 
         if threshold_kb > 0 and diff_kb <= threshold_kb:
             # Under threshold: single chunk (original behavior).
@@ -281,20 +346,18 @@ def run_outlet_c(
         all_excerpts: list[dict] = []
         total_usage = Usage()
         total_duration = 0.0
-        for chunk in chunks:
+        for chunk_index, chunk in enumerate(chunks, start=1):
             c_findings, c_excerpts, c_usage, c_dur = _run_chunk(
                 chunk,
                 spawn_fn,
                 _PASS_NAMES,
                 attempted=attempted,
                 rejection_state=call,
+                chunk=chunk_index,
             )
             all_findings.extend(c_findings)
             all_excerpts.extend(c_excerpts)
-            total_usage = Usage(
-                input_tokens=(total_usage.input_tokens + c_usage.input_tokens),
-                output_tokens=(total_usage.output_tokens + c_usage.output_tokens),
-            )
+            total_usage = _sum_usage(total_usage, c_usage)
             total_duration += c_dur
 
         # Dedup by fingerprint (shared first-in-wins helper, same fold

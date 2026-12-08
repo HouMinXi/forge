@@ -309,6 +309,100 @@ def test_outlet_c_capacity_retains_error_and_reporting(review_workspace, monkeyp
     assert [r["pass_status"] for r in records] == ["completed", "completed", "error"]
 
 
+def test_outlet_c_persisted_chunk_usage_keeps_zero_missing_and_failed_usage(
+    review_workspace, monkeypatch
+):
+    from code_forge.source import compute_source_hash
+
+    root = review_workspace
+    monkeypatch.setenv("FORGE_DIFF_CHUNK_THRESHOLD_KB", "0")
+    (root / "second.ts").write_text(CONTENT)
+    diff = DIFF + DIFF.replace("control.ts", "second.ts")
+    paths = [Path("control.ts"), Path("second.ts")]
+    resolved = ResolvedReview(paths, None, diff, "git")
+    partial_zero = llm_invoke.Usage(known_fields=frozenset({"input_tokens"}))
+    failed_usage = llm_invoke.Usage(17, 19, 3)
+    observed = [
+        (1, "qodo", 0, None, None, False),
+        (1, "expert", 4, 1, 0, True),
+        (1, "adversarial", 2, 1, 0, True),
+        (2, "qodo", None, None, None, False),
+        (2, "expert", 5, 1, 0, True),
+        (2, "adversarial", 17, 19, 3, True),
+    ]
+    replies = [
+        partial_zero,
+        llm_invoke.Usage(4, 1, 0),
+        llm_invoke.Usage(2, 1, 0),
+        llm_invoke.Usage(known_fields=frozenset()),
+        llm_invoke.Usage(5, 1, 0),
+        failed_usage,
+    ]
+    roles = {
+        "qodo": "structural code reviewer",
+        "expert": "senior engineer",
+        "adversarial": "adversarial QE",
+    }
+    calls = []
+
+    def invoke(prompt, **_kwargs):
+        index = len(calls)
+        chunk, role, *_ = observed[index]
+        path = paths[chunk - 1].as_posix()
+        assert prompt.startswith(f"You are a {roles[role]}")
+        assert f"diff --git a/{path} b/{path}" in prompt
+        calls.append((chunk, role))
+        if index == len(replies) - 1:
+            raise llm_invoke.LLMInvokeError(
+                "typed provider capacity", kind="truncated", retryable=False, usage=failed_usage
+            )
+        response = {"findings": [], "code_excerpts": [dict(VALID["code_excerpts"][0], file=path)]}
+        return llm_invoke.LLMResult(response, replies[index], 0.125)
+
+    monkeypatch.setattr(llm_invoke, "llm_invoke", invoke)
+    assert (
+        run_outlet_c(
+            resolved,
+            compute_source_hash(git_diff=diff),
+            root,
+            cli._make_subagent_spawn(None, "", ""),
+            falsifier=StubFalsifier(),
+            max_total_rounds=1,
+        )
+        is Verdict.FAIL
+    )
+    assert calls == [(chunk, role) for chunk, role, *_ in observed]
+
+    path = root / ".code-forge/state.json"
+    cost = json.loads(path.read_text())["cost"]
+    assert [
+        tuple(row[key] for key in ("chunk", "pass_name", "input", "output", "cached", "available"))
+        for row in cost["per_pass"]
+    ] == observed
+    state = load_state(path)
+    assert state.cost_per_pass == cost["per_pass"]
+    # Legacy totals are observed sums, not evidence that every call reported input.
+    assert state.cost_total_input == 28
+    assert any(row["input"] is None for row in state.cost_per_pass)
+    failure = next(f for f in state.findings if f.id == "l1-adversarial-spawn-fail")
+    assert failure.source == "INFRA" and failure.disposition is Disposition.CONFIRMED
+    summary, report = _reported(root)
+    assert "capacity_incomplete=1" in summary and report["results"] == []
+    diagnostic = next(
+        row for row in report["properties"]["providerDiagnostics"] if row["id"] == failure.id
+    )
+    assert diagnostic["provider_failure"]["usage"] == {
+        "input_tokens": 17,
+        "output_tokens": 19,
+        "cached_input_tokens": 3,
+    }
+    assert [json.loads(p.read_text())["pass_status"] for p in _receipts(root)] == [
+        "completed",
+        "completed",
+        "error",
+    ]
+
+
 @pytest.mark.parametrize("usage", [None, llm_invoke.Usage()])
 def test_available_zero_and_unavailable_usage_remain_distinct(review_workspace, monkeypatch, usage):
     machine = _machine(
@@ -814,8 +908,7 @@ def test_malformed_optional_provider_metadata_does_not_execute_callbacks(
         error.usage = UnsafeDict(input_tokens=1)
     else:
         error.usage = Unsafe()
-    # Duration aggregation is a separate unchanged factory contract. Use the
-    # public spawn route, whose diagnostics must serialize safely.
+    # Use the public spawn route; both diagnostics and accounting must be safe.
     root = review_workspace
 
     def spawn(role, diff):
@@ -846,6 +939,15 @@ def test_malformed_optional_provider_metadata_does_not_execute_callbacks(
     else:
         assert metadata["usage"] is None
     assert "NaN" not in json.dumps(report)
+
+    def reject_nonfinite(value):
+        raise AssertionError(f"non-finite number in persisted state: {value}")
+
+    state = json.loads((root / ".code-forge/state.json").read_text(), parse_constant=reject_nonfinite)
+    if malformed in ("object", "nan"):
+        row = next(row for row in state["cost"]["per_pass"] if row["pass_name"] == "adversarial")
+        assert row["duration_s"] is None
+        assert state["cost"]["total_duration_s"] == 0.0
 
 
 @pytest.mark.parametrize("mode", ["LOCAL", "CI"])
