@@ -165,6 +165,7 @@ def _collect_registered_projection(
 ) -> None:
     """Check the whole return before publishing any new artifact, never replace one."""
     from code_forge._mutation_native_compat import (
+        _LIMITS,
         _bounded_course_entries,
         _course_inventory_budget,
         _publish_file,
@@ -208,7 +209,12 @@ def _collect_registered_projection(
                 continue
             if not (_NATIVE_OUTPUT_NAME.fullmatch(name) or name in request_names):
                 raise ValueError("unexpected native evidence output")
-            outputs[name] = _read_course_artifact(projection, name)
+            if name in ("config-selected-child-000000.json", "config-effective-child-000000.json"):
+                outputs[name] = _read_course_artifact(
+                    projection, name, cap=_LIMITS["config_snapshot_bytes"]
+                )
+            else:
+                outputs[name] = _read_course_artifact(projection, name)
     if config is not None:
         destination = owned / "config-candidates"
         destination.mkdir(mode=0o700)

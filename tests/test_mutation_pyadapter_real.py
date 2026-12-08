@@ -915,6 +915,44 @@ def test_registered_projection_requires_original_issued_bytes(tmp_path, monkeypa
     assert not (tmp_path / "native-evidence").exists()
 
 
+def test_registered_return_keeps_protocol_snapshot_limit(tmp_path):
+    from code_forge.mutation_engines.adapters.python_mutmut import _collect_registered_projection
+
+    returned = tmp_path / "returned"
+    returned.mkdir()
+    selected = returned / "config-selected-child-000000.json"
+    effective = returned / "config-effective-child-000000.json"
+    receipt = returned / "native-result-child-000000.json"
+
+    def payload(size):
+        return b'{"field":"' + b"x" * (size - 13) + b'"}\n'
+
+    snapshots = {selected: payload(20 * 1024), effective: payload(256 * 1024)}
+    assert [len(raw) for raw in snapshots.values()] == [20 * 1024, 256 * 1024]
+    for path, raw in snapshots.items():
+        path.write_bytes(raw)
+    receipt.write_bytes(payload(16 * 1024))
+    host = tmp_path / "host"
+    host.mkdir()
+    _collect_registered_projection(returned, host, {}, ())
+    for path in (*snapshots, receipt):
+        assert (host / path.name).read_bytes() == path.read_bytes()
+
+    rejected = tmp_path / "rejected"
+    rejected.mkdir()
+    for path in snapshots:
+        path.write_bytes(payload(256 * 1024 + 1))
+        with pytest.raises(ValueError, match="artifact has wrong type or size"):
+            _collect_registered_projection(returned, rejected, {}, ())
+        assert not list(rejected.iterdir())
+        path.write_bytes(snapshots[path])
+
+    receipt.write_bytes(payload(16 * 1024 + 1))
+    with pytest.raises(ValueError, match="artifact has wrong type or size"):
+        _collect_registered_projection(returned, rejected, {}, ())
+    assert not list(rejected.iterdir())
+
+
 def test_registered_return_preserves_host_issued_records(tmp_path):
     from code_forge.mutation_engines.adapters.python_mutmut import _collect_registered_projection
 
