@@ -916,6 +916,18 @@ def test_registered_control_resolves_relative_python_alias(tmp_path):
         )
         assert context.approved_python == str(entry)
 
+    # Same-prefix hops are fine, but must not hide a later unmounted alias.
+    entry.unlink()
+    entry.symlink_to("python3")
+    sibling.unlink()
+    sibling.symlink_to("../../alias/bin/python3")
+    assert entry.resolve(strict=True) == interpreter
+    workspace = tmp_path / "unmounted-hop"
+    workspace.mkdir()
+    (workspace / "test_case.py").write_bytes(source)
+    with pytest.raises(ValueError, match="registered interpreter chain is not visible"):
+        adapter._prepare_registered_control(workspace, context, "baseline", registered)
+
     (alias / "bin" / "other-python").symlink_to(interpreter)
     for phase, link, diagnostic in (
         ("missing", "missing-python", "unsupported registered interpreter layout"),

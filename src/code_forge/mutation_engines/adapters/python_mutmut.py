@@ -79,6 +79,47 @@ def _utcnow() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="milliseconds")
 
 
+def _registered_interpreter_visible(
+    entry: Path, executable: Path, binds: tuple[tuple[Path, Path], ...]
+) -> bool:
+    """Resolve the launcher in the planned mounts, without following host-only paths."""
+    mounts = sorted(binds, key=lambda bind: len(bind[1].parts), reverse=True)
+    pending = list(reversed(entry.parts[1:]))
+    current = Path("/")
+    links = 0
+    while pending:
+        component = pending.pop()
+        if component == "..":
+            current = current.parent
+            continue
+        logical = current / component
+        for source, destination in mounts:
+            if logical.is_relative_to(destination):
+                host = source / logical.relative_to(destination)
+                break
+        else:
+            # The sandbox constructs parent directories for bind destinations.
+            if not pending or not any(dst.is_relative_to(logical) for _, dst in mounts):
+                return False
+            current = logical
+            continue
+        if host.is_symlink():
+            links += 1
+            if links > 40:
+                return False
+            target = Path(os.readlink(host))
+            if target.is_absolute():
+                current = Path("/")
+            pending.extend(reversed(target.parts[1:] if target.is_absolute() else target.parts))
+        elif pending:
+            if not host.is_dir():
+                return False
+            current = logical
+        else:
+            return host == executable
+    return False
+
+
 def _sha256_file(path: Path) -> str:
     digest = hashlib.sha256()
     with open(path, "rb") as handle:
@@ -1078,6 +1119,16 @@ class MutmutAdapter:
                     "from the runtime interpreter path"
                 )
             ro_binds.append((str(real_prefix), str(alias_prefix)))
+        interpreter_binds = tuple((Path(src), Path(dst)) for src, dst in ro_binds[1:])
+        try:
+            visible = _registered_interpreter_visible(python, real_python, interpreter_binds)
+        except OSError:
+            visible = False
+        if not visible:
+            raise ValueError(
+                "controlled-input-invalid: registered interpreter chain is not visible "
+                "in the sandbox mounts"
+            )
         return {
             "binding": {
                 "source_root": "/input",
