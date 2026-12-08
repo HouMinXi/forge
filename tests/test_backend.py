@@ -1987,6 +1987,7 @@ class TestParseCliEnvFields:
             "stream": True,
             "outcap_key": "max_tokens",
             "output_ceiling": 65536,
+            "openai_post_attempt_limit": 3,
             "output_token_limit": 65536,
             "params": {"a": 1},
             "headers": {"x-note": "v"},

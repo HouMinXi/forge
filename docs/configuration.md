@@ -398,6 +398,30 @@ code-forge constructs the request URL from `base_url`:
 - `format: vertex` -- `base_url` is not used; the URL is constructed
   from `project_id` and `region`.
 
+#### Limit physical OpenAI POSTs (opt-in)
+
+Set `openai_post_attempt_limit` to an integer from 1 to 3 on an
+`api` backend with `format: openai` to cap physical POST attempts per
+model invocation, not per review or across independent invocations.
+Omit it or set it to 0 to retain the existing behavior.
+
+The bounded path does not follow redirects. It can retry only an HTTP
+503, only with the same URL and request body, and only if attempts remain.
+- **With host audit:** The attempt reservation must be recorded before the
+  POST. An unreadable or unrecorded 503 response does not authorize another
+  POST. A capture failure does not count as a successful audited reply.
+- **Without host audit:** The 503 status makes the request eligible for
+  retry; Forge reads a bounded diagnostic excerpt but does not require a
+  complete body. A short read can still be followed by a retry. If the
+  diagnostic read raises an exception, the call does not retry.
+
+This option does not enable host audit or change review policy by itself.
+
+An upgrade does not refresh a repository's existing
+`.code-forge/gate.schema.json`. If your editor uses that copy, update only the
+schema from the matching Forge package. Do not run `code-forge init --force` for
+a schema refresh: it can overwrite your existing `gate.yaml`.
+
 ### CLI Backend Fields
 
 | Field | Required | Description |
