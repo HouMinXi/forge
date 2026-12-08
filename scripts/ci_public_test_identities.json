@@ -27712,6 +27712,7 @@
     "tests/test_provider_capacity_reporting.py::test_outlet_c_mixed_chunk_acquisition_is_not_capacity_only[capacity-first]",
     "tests/test_provider_capacity_reporting.py::test_outlet_c_mixed_chunk_acquisition_is_not_capacity_only[generic-first]",
     "tests/test_provider_capacity_reporting.py::test_outlet_c_mixed_chunk_acquisition_is_not_capacity_only[unexpected-first]",
+    "tests/test_provider_capacity_reporting.py::test_outlet_c_persisted_chunk_usage_keeps_zero_missing_and_failed_usage",
     "tests/test_provider_capacity_reporting.py::test_outlet_without_diff_counts_only_healthy_rounds[3]",
     "tests/test_provider_capacity_reporting.py::test_outlet_without_diff_counts_only_healthy_rounds[4]",
     "tests/test_provider_capacity_reporting.py::test_public_acquisition_requires_retained_original_identity[absent-CI]",
