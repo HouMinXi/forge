@@ -915,6 +915,101 @@ def test_registered_projection_requires_original_issued_bytes(tmp_path, monkeypa
     assert not (tmp_path / "native-evidence").exists()
 
 
+def test_registered_return_preserves_host_issued_records(tmp_path):
+    from code_forge.mutation_engines.adapters.python_mutmut import _collect_registered_projection
+
+    host = tmp_path / "host"
+    returned = tmp_path / "returned"
+    host.mkdir()
+    returned.mkdir()
+    sent = {"registry.json": b"issued registry", "lease-native.json": b"issued lease"}
+    for name, raw in sent.items():
+        (host / name).write_bytes(raw)
+        (returned / name).write_bytes(raw)
+    receipt = "native-result-child-000000.json"
+    (returned / receipt).write_bytes(b"{}")
+    (returned / "lease-native.json").write_bytes(b"edited lease")
+    with pytest.raises(ValueError, match="changed an issued artifact"):
+        _collect_registered_projection(returned, host, sent, ())
+    assert {p.name: p.read_bytes() for p in host.iterdir()} == sent
+
+    (returned / "lease-native.json").write_bytes(sent["lease-native.json"])
+    cfg = Path("config-candidates") / f"pyproject-{hashlib.sha256(b'').hexdigest()}.toml"
+    (returned / cfg.parent).mkdir()
+    (returned / cfg).write_bytes(b"")
+    _collect_registered_projection(returned, host, sent, ())
+    assert {p.name: p.read_bytes() for p in host.iterdir() if p.is_file()} == {
+        **sent,
+        receipt: b"{}",
+    }
+    assert (host / cfg).read_bytes() == b""
+
+    with pytest.raises(ValueError, match="shadows a host record"):
+        _collect_registered_projection(returned, host, sent, ())
+    assert (host / receipt).read_bytes() == b"{}"
+
+
+def test_registered_return_refusal_grants_no_kill_credit(tmp_path, monkeypatch):
+    from code_forge.mutation_engines.schemas import CommandReceipt
+
+    adapter = MutmutAdapter()
+    source = tmp_path / "source"
+    source.mkdir()
+    (source / "calc.py").write_text(CALC, encoding="utf-8")
+    host = tmp_path / "state" / "runs" / "run-v07" / "native-evidence"
+    sent = {"registry.json": b"issued registry", "lease-native.json": b"issued lease"}
+    command = CommandReceipt(
+        id="fake",
+        run_id="run-v07",
+        target_id="py-t",
+        executable_digest="0" * 64,
+        argv=("pytest",),
+        started_at="2026-01-01T00:00:00Z",
+        finished_at="2026-01-01T00:00:01Z",
+        exit_code=0,
+        signal=None,
+        timeout=False,
+        applied_limits={},
+        resource_events={},
+        evidence_refs=(),
+    )
+
+    def returned(workspace, *_args, registered, **_kwargs):
+        assert registered["evidence_dir"] == host
+        host.mkdir()
+        projection = workspace / "native-evidence"
+        projection.mkdir()
+        for name, raw in sent.items():
+            (host / name).write_bytes(raw)
+            (projection / name).write_bytes(raw)
+        (projection / "lease-native.json").write_bytes(b"edited lease")
+        (projection / "native-result-child-000000.json").write_bytes(b"{}")
+        return command
+
+    monkeypatch.setattr(
+        adapter,
+        "_capture_registered",
+        lambda *a: {
+            "evidence_dir": host,
+            "declaration": {"tests": [{"role": "target", "request_id": "request-1"}]},
+            "projected_inputs": sent,
+        },
+    )
+    monkeypatch.setattr(adapter, "_verify_registered_materialized", lambda *a: None)
+    monkeypatch.setattr(adapter, "_prepare_registered_control", lambda *a: None)
+    monkeypatch.setattr(adapter, "_run_baseline", lambda *a: (BaselineState.PASSED, command))
+    monkeypatch.setattr(adapter, "_run_mutmut", returned)
+    monkeypatch.setattr(
+        adapter, "_collect_meta", lambda *a: pytest.fail("considered native results after refusal")
+    )
+    result = adapter.run(_target(), _selection(), _snapshot(source), _context(str(tmp_path / "state")))
+    assert result.run_state is RunState.INCOMPLETE
+    assert result.reason_code == "native-evidence-incomplete"
+    assert result.outcomes == ()
+    assert result.inventory.completed == 0
+    assert {p.name: p.read_bytes() for p in host.iterdir()} == sent
+
+
 def test_registered_missing_native_evidence_cannot_use_ordinary_event(tmp_path):
     key = "x_calc.add__mutmut_1"
     workspace = tmp_path / "ws"

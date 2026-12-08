@@ -18,6 +18,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
 import shutil
 import subprocess
 import tempfile
@@ -139,6 +140,82 @@ def _registered_projection_inputs(
             raise ValueError("descriptor-mismatch: baseline issuance changed")
         projected[name] = raw
     return projected
+
+
+_NATIVE_OUTPUT_NAME = re.compile(
+    r"(?:event-native-[0-9]{6}\.json"
+    r"|event-(?:pytest|child)-(?:0[1-9]|[12][0-9]|3[01])-[0-9]{6}\.json"
+    r"|lease-pytest-(?:0[1-9]|[12][0-9]|3[01])\.json\.consumed"
+    r"|(?:child-complete|request-consumed)-child-(?:0[1-9]|[12][0-9]|3[01])-child-000000\.json"
+    r"|(?:config-(?:admitted|effective|selected)"
+    r"|generation-(?:initial_meta_ref|inventory_ref|spans_ref|sealed)"
+    r"|controlled-input-(?:start|finish)"
+    r"|native-(?:call|invocation|list-start|list-end|registered-meta|registration|result|submit))"
+    r"-child-[0-9]{6}\.json"
+    r"|receipt-native-registered\.json|generation-source\.py)"
+)
+_NATIVE_CONFIG_NAME = re.compile(r"(?:pyproject-[a-f0-9]{64}\.toml|setup-[a-f0-9]{64}\.cfg)")
+
+
+def _collect_registered_projection(
+    projection: Path,
+    owned: Path,
+    sent: dict[str, bytes],
+    request_ids: tuple[str, ...],
+) -> None:
+    """Check the whole return before publishing any new artifact, never replace one."""
+    from code_forge._mutation_native_compat import (
+        _bounded_course_entries,
+        _course_inventory_budget,
+        _publish_file,
+        _read_course_artifact,
+    )
+
+    if projection.is_symlink() or owned.is_symlink() or not owned.is_dir():
+        raise ValueError("native evidence projection has an invalid root")
+    for name, raw in sent.items():
+        if (
+            _read_course_artifact(projection, name, cap=len(raw)) != raw
+            or _read_course_artifact(owned, name, cap=len(raw)) != raw
+        ):
+            raise ValueError("native evidence projection changed an issued artifact")
+    _course_inventory_budget(projection)
+    request_names = {
+        f"request-{label}-slot-{slot:02d}-child-000000.json"
+        for label in request_ids
+        for slot in range(1, 32)
+    }
+    outputs = {}
+    config = None
+    with os.scandir(projection) as entries:
+        for entry, _ in _bounded_course_entries(entries):
+            name = entry.name
+            if name in sent:
+                continue
+            if os.path.lexists(owned / name):
+                raise ValueError("native evidence projection shadows a host record")
+            if name == "config-candidates":
+                config = {}
+                if not entry.is_dir(follow_symlinks=False):
+                    raise ValueError("native configuration projection is not a directory")
+                with os.scandir(entry.path) as children:
+                    for candidate, _ in _bounded_course_entries(children, config=True):
+                        if not _NATIVE_CONFIG_NAME.fullmatch(candidate.name):
+                            raise ValueError("unexpected native configuration artifact")
+                        config[candidate.name] = _read_course_artifact(
+                            Path(entry.path), candidate.name, cap=262144, allow_empty=True
+                        )
+                continue
+            if not (_NATIVE_OUTPUT_NAME.fullmatch(name) or name in request_names):
+                raise ValueError("unexpected native evidence output")
+            outputs[name] = _read_course_artifact(projection, name)
+    if config is not None:
+        destination = owned / "config-candidates"
+        destination.mkdir(mode=0o700)
+        for name, raw in config.items():
+            _publish_file(destination / name, raw)
+    for name, raw in outputs.items():
+        _publish_file(owned / name, raw)
 
 
 def _artifact(run_directory: Path, name: str, payload: bytes) -> ArtifactReference:
@@ -637,60 +714,26 @@ class MutmutAdapter:
                     ]
             projection_error = None
             projection = workspace / "native-evidence"
-            if registered is not None and projection.is_dir():
-                owned_evidence = run_directory / "native-evidence"
+            if registered is not None:
                 try:
-                    # A native sandbox never owns the ordinary baseline records.
-                    # Do not let a copied projection silently replace one.
-                    if projection.is_symlink():
-                        raise ValueError("native evidence projection is not an owned directory")
-                    with os.scandir(projection) as entries:
-                        for index, entry in enumerate(entries):
-                            if (
-                                index < 256
-                                and entry.name == "config-candidates"
-                                and entry.is_dir(follow_symlinks=False)
-                            ):
-                                destination = owned_evidence / entry.name
-                                if destination.exists() or destination.is_symlink():
-                                    raise ValueError("native config projection already exists")
-                                with os.scandir(entry.path) as candidates:
-                                    for candidate_index, candidate in enumerate(candidates):
-                                        if candidate_index >= 2 or not candidate.is_file(
-                                            follow_symlinks=False
-                                        ):
-                                            raise ValueError("unbounded native raw config projection")
-                                        if candidate.stat(follow_symlinks=False).st_size > 262144:
-                                            raise ValueError(
-                                                "native raw config projection exceeds limit"
-                                            )
-                                continue
-                            if index >= 256 or not entry.is_file(follow_symlinks=False):
-                                raise ValueError(
-                                    "native evidence projection is not bounded regular files"
-                                )
-                            if entry.name.startswith(
-                                (
-                                    "owner-cleanup-",
-                                    "owner-native-stats-",
-                                    "baseline-verified-",
-                                    "baseline-invocation-",
-                                    "child-complete-child-00-",
-                                    "event-outer-",
-                                    "event-child-00-",
-                                    "event-pytest-00-",
-                                    "descriptor-baseline-",
-                                )
-                            ) or (entry.name.startswith("request-") and "-slot-00-" in entry.name):
-                                raise ValueError("native evidence projection shadows ordinary baseline")
-                    shutil.copytree(projection, owned_evidence, dirs_exist_ok=True, symlinks=True)
+                    _collect_registered_projection(
+                        projection,
+                        registered["evidence_dir"],
+                        registered["projected_inputs"],
+                        tuple(
+                            row["request_id"]
+                            for row in registered["declaration"]["tests"]
+                            if row["role"] == "target"
+                        ),
+                    )
                 except (OSError, ValueError) as exc:
                     projection_error = exc
 
-            if (
-                registered is not None
-                and not (workspace / "native-evidence" / "native-result-child-000000.json").is_file()
+            if registered is not None and (
+                projection_error is not None
+                or not (projection / "native-result-child-000000.json").is_file()
             ):
+                reason = "native-evidence-incomplete" if projection_error else "missing-completion"
                 record_refusal(
                     "native-incomplete",
                     owner_commands=owner_commands if projection_error is None else None,
@@ -701,7 +744,7 @@ class MutmutAdapter:
                     json.dumps(
                         {
                             "status": "incomplete",
-                            "reason": "missing-completion",
+                            "reason": reason,
                             "exit_code": mutmut_receipt.exit_code,
                             "timeout": mutmut_receipt.timeout,
                         },
@@ -715,7 +758,7 @@ class MutmutAdapter:
                     adapter_version=ADAPTER_VERSION,
                     tool_version=SUPPORTED_MUTMUT_VERSION,
                     run_state=RunState.INCOMPLETE,
-                    reason_code="missing-completion",
+                    reason_code=reason,
                     baseline=baseline_record,
                     generation=Generation(
                         inventory_artifact=diagnosis,
@@ -794,8 +837,6 @@ class MutmutAdapter:
 
                 # Both sandbox commands returned through supervisor.teardown().
                 try:
-                    if projection_error is not None:
-                        raise projection_error
                     if mutmut_receipt.timeout or mutmut_receipt.exit_code != 0:
                         raise ValueError("native command did not exit successfully")
                     owned_evidence = run_directory / "native-evidence"
@@ -1405,6 +1446,7 @@ class MutmutAdapter:
                     destination.write(raw)
                 if _read_course_artifact(projected, name, cap=len(raw)) != raw:
                     raise ValueError("descriptor-mismatch: projected bytes differ")
+            registered["projected_inputs"] = artifacts
             descriptor = registered["descriptor"]
             argv = (
                 context.approved_python,

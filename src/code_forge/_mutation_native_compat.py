@@ -2370,14 +2370,15 @@ def _seal_native_generation(*, root, run, binding):
     return seal_ref, event_ref
 
 
-def _read_course_artifact(root, name, *, cap=_CALL_READ_LIMIT):
+def _read_course_artifact(root, name, *, cap=_CALL_READ_LIMIT, allow_empty=False):
     """Read a bounded, fixed single-component final artifact without following links."""
     if PurePosixPath(name).name != name or name in (".", ".."):
         _refuse("protocol-invalid", "artifact is not a final name")
     fd = os.open(root / name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
     with os.fdopen(fd, "rb") as stream:
         info = os.fstat(stream.fileno())
-        if not stat.S_ISREG(info.st_mode) or not 0 < info.st_size <= cap:
+        minimum_size = 0 if allow_empty else 1
+        if not stat.S_ISREG(info.st_mode) or not minimum_size <= info.st_size <= cap:
             _refuse("protocol-invalid", "artifact has wrong type or size")
         raw = stream.read(cap + 1)
     if len(raw) != info.st_size:
