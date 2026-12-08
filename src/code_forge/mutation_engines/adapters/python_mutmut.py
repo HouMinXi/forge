@@ -1070,6 +1070,13 @@ class MutmutAdapter:
         # A sibling link is already visible in the entry mount. Do not put
         # the real runtime over that mount: it contains the venv entry files.
         if alias_prefix not in (entry_prefix, real_prefix):
+            # The sandbox sees the runtime tree at this alias, not the host's
+            # alias entry. Only project the executable at its actual path.
+            if alias_python.relative_to(alias_prefix) != real_python.relative_to(real_prefix):
+                raise ValueError(
+                    "controlled-input-invalid: registered interpreter alias path differs "
+                    "from the runtime interpreter path"
+                )
             ro_binds.append((str(real_prefix), str(alias_prefix)))
         return {
             "binding": {

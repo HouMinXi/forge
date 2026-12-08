@@ -916,13 +916,21 @@ def test_registered_control_resolves_relative_python_alias(tmp_path):
         )
         assert context.approved_python == str(entry)
 
-    entry.unlink()
-    entry.symlink_to("missing-python")
-    workspace = tmp_path / "invalid"
-    workspace.mkdir()
-    (workspace / "test_case.py").write_bytes(source)
-    with pytest.raises(ValueError, match="unsupported registered interpreter layout"):
-        adapter._prepare_registered_control(workspace, context, "baseline", registered)
+    (alias / "bin" / "other-python").symlink_to(interpreter)
+    for phase, link, diagnostic in (
+        ("missing", "missing-python", "unsupported registered interpreter layout"),
+        ("different-name", "../../alias/bin/other-python", "registered interpreter alias path"),
+    ):
+        entry.unlink()
+        entry.symlink_to(link)
+        if phase == "different-name":
+            assert entry.resolve(strict=True) == interpreter
+            assert not (runtime / "bin" / "other-python").exists()
+        workspace = tmp_path / phase
+        workspace.mkdir()
+        (workspace / "test_case.py").write_bytes(source)
+        with pytest.raises(ValueError, match=diagnostic):
+            adapter._prepare_registered_control(workspace, context, "baseline", registered)
 
 
 def test_registered_projection_requires_original_issued_bytes(tmp_path, monkeypatch):
