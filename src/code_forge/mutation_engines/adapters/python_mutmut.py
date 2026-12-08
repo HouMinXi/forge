@@ -1043,15 +1043,33 @@ class MutmutAdapter:
         cache.mkdir()
         if any(cache.iterdir()):
             raise ValueError("controlled-input-cache-not-empty: registered cache was not created empty")
-        python = Path(shutil.which(context.approved_python) or context.approved_python)
-        real_prefix = python.resolve().parents[1]
-        alias_prefix = Path(os.readlink(python)).parents[1] if python.is_symlink() else real_prefix
+        python = Path(shutil.which(context.approved_python) or context.approved_python).absolute()
+        try:
+            real_python = python.resolve(strict=True)
+            alias_python = (
+                Path(os.path.abspath(python.parent / os.readlink(python)))
+                if python.is_symlink()
+                else real_python
+            )
+            if any(len(path.parts) < 3 for path in (python, real_python, alias_python)):
+                raise ValueError("missing interpreter directory")
+        except (OSError, RuntimeError, ValueError) as exc:
+            raise ValueError(
+                "controlled-input-invalid: unsupported registered interpreter layout"
+            ) from exc
+
+        entry_prefix = python.parents[1]
+        real_prefix = real_python.parents[1]
+        alias_prefix = alias_python.parents[1]
         ro_binds = [
             (str(source_root), "/input"),
-            (str(python.parents[1]), str(python.parents[1])),
-            (str(real_prefix), str(real_prefix)),
+            (str(entry_prefix), str(entry_prefix)),
         ]
-        if str(alias_prefix) != str(real_prefix):
+        if real_prefix != entry_prefix:
+            ro_binds.append((str(real_prefix), str(real_prefix)))
+        # A sibling link is already visible in the entry mount. Do not put
+        # the real runtime over that mount: it contains the venv entry files.
+        if alias_prefix not in (entry_prefix, real_prefix):
             ro_binds.append((str(real_prefix), str(alias_prefix)))
         return {
             "binding": {

@@ -13,6 +13,7 @@ import os
 import subprocess
 import sys
 import sysconfig
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
@@ -864,6 +865,64 @@ def test_build_outcomes_native_killed_without_event_is_unknown(tmp_path):
     assert outcomes[0].normalized_status is NormalizedStatus.UNKNOWN
     assert outcomes[0].native_status == "killed"
     assert outcomes[0].test_evidence == ()
+
+
+def test_registered_control_resolves_relative_python_alias(tmp_path):
+    adapter = MutmutAdapter()
+    runtime = tmp_path / "runtime"
+    venv = tmp_path / "venv"
+    alias = tmp_path / "alias"
+    for root in (runtime, venv, alias):
+        (root / "bin").mkdir(parents=True)
+    interpreter = runtime / "bin" / "python3"
+    interpreter.touch()
+    entry = venv / "bin" / "python"
+    sibling = venv / "bin" / "python3"
+    sibling.symlink_to(interpreter)
+    (alias / "bin" / "python3").symlink_to(interpreter)
+
+    context = replace(_context(str(tmp_path / "state")), approved_python=str(entry))
+    source = b"def test_case(): pass\n"
+    registered = {
+        "evidence_dir": tmp_path / "evidence",
+        "declaration": {
+            "tests": [
+                {
+                    "role": "target",
+                    "test_source": "test_case.py",
+                    "nodeid": "test_case.py::test_case",
+                    "test_sha256": hashlib.sha256(source).hexdigest(),
+                }
+            ]
+        },
+    }
+
+    for phase, link, extra in (
+        ("baseline", "python3", ()),
+        ("native", "../../alias/bin/python3", ((str(runtime), str(alias)),)),
+    ):
+        if entry.is_symlink():
+            entry.unlink()
+        entry.symlink_to(link)
+        workspace = tmp_path / phase
+        workspace.mkdir()
+        (workspace / "test_case.py").write_bytes(source)
+        control = adapter._prepare_registered_control(workspace, context, phase, registered)
+        assert control["ro_binds"] == (
+            (str(workspace / ".forge-controlled-input"), "/input"),
+            (str(venv), str(venv)),
+            (str(runtime), str(runtime)),
+            *extra,
+        )
+        assert context.approved_python == str(entry)
+
+    entry.unlink()
+    entry.symlink_to("missing-python")
+    workspace = tmp_path / "invalid"
+    workspace.mkdir()
+    (workspace / "test_case.py").write_bytes(source)
+    with pytest.raises(ValueError, match="unsupported registered interpreter layout"):
+        adapter._prepare_registered_control(workspace, context, "baseline", registered)
 
 
 def test_registered_projection_requires_original_issued_bytes(tmp_path, monkeypatch):
