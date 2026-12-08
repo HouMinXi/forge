@@ -23,6 +23,7 @@ from .disposition import Disposition
 from .factories import _L1Call, _snapshot_raw_response
 from .falsify import Falsifier
 from .llm_invoke import LLMInvokeError, Usage, _sum_usage
+from .invocation_review import strict_failure
 from .machine import StateMachine
 from .reviewer_json import (
     ExcerptEvidenceError,
@@ -145,6 +146,7 @@ def _run_chunk(
     attempted: list[dict] | None = None,
     rejection_state: _L1Call | None = None,
     chunk: int = 1,
+    audit_round=None,
 ) -> tuple[list[StateFinding], list[dict], Usage, float]:
     """Run all passes on one diff chunk.
 
@@ -162,9 +164,16 @@ def _run_chunk(
     total_duration = 0.0
     for pass_name in pass_names:
         raw = ""
+        scope = None
         try:
-            raw = spawn_fn(pass_name, chunk_diff)
-        except Exception as e:  # noqa: BLE001 - any spawn failure becomes an INFRA finding
+            if audit_round is None:
+                raw = spawn_fn(pass_name, chunk_diff)
+            else:
+                scope = audit_round.chunk_scope(pass_name, chunk, chunk_diff)
+                raw = spawn_fn(pass_name, chunk_diff, host_audit=scope)
+        except Exception as e:  # noqa: BLE001 - ordinary spawn failure becomes an INFRA finding
+            if audit_round is not None and (isinstance(e, MemoryError) or strict_failure(scope, e)):
+                raise
             findings.append(
                 StateFinding(
                     id="l1-%s-spawn-fail" % pass_name,
@@ -283,6 +292,8 @@ def run_outlet_c(
     advisory_runners: "list | None" = None,
     engine: str = "auto",
     context_rows: "list | None" = None,
+    *,
+    invocation_audit=None,
 ) -> Verdict:
     """Run Outlet C through StateMachine with reviewer excerpt passthrough.
 
@@ -304,7 +315,7 @@ def run_outlet_c(
             context_rows=context_rows,
         )
 
-    def _l1_body(call) -> tuple[list[StateFinding], list[dict], Usage, float]:
+    def _l1_body(call, audit_round=None) -> tuple[list[StateFinding], list[dict], Usage, float]:
         diff = resolved_review.git_diff or ""
         threshold_kb = _read_chunk_threshold_kb()
         diff_kb = len(diff.encode("utf-8")) / 1024
@@ -321,6 +332,7 @@ def run_outlet_c(
                 _PASS_NAMES,
                 attempted=attempted,
                 rejection_state=call,
+                audit_round=audit_round,
             )
             return result
 
@@ -339,6 +351,7 @@ def run_outlet_c(
                 _PASS_NAMES,
                 attempted=attempted,
                 rejection_state=call,
+                audit_round=audit_round,
             )
             return result
 
@@ -353,6 +366,7 @@ def run_outlet_c(
                 _PASS_NAMES,
                 attempted=attempted,
                 rejection_state=call,
+                audit_round=audit_round,
                 chunk=chunk_index,
             )
             all_findings.extend(c_findings)
@@ -375,7 +389,8 @@ def run_outlet_c(
         baseline_spec_repr="outlet-c",
         cwd=cwd,
         registry=registry,
-        l1_provider=_L1Call(_l1_body),
+        l1_provider=_L1Call(_l1_body, audited_body=_l1_body if invocation_audit is not None else None),
+        **({"invocation_audit": invocation_audit} if invocation_audit is not None else {}),
         advisory_runners=advisory_runners,
         max_total_rounds=max_total_rounds,
         clean_round_threshold=clean_round_threshold,

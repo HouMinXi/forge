@@ -1561,7 +1561,7 @@ def _make_subagent_spawn(
         "adversarial": "adversarial QE: assume bugs exist",
     }
 
-    def _spawn(pass_name: str, diff_text: str) -> str:
+    def _spawn(pass_name: str, diff_text: str, *, host_audit=None) -> str:
         from .lenses import LENS_BLOCK, PASS_LENSES, selection_line
         from .llm_invoke import llm_invoke
         from .reviewer_json import REVIEW_JSON_CONTRACT, REVIEW_REPLY_KEYS, _requires_l1_excerpts
@@ -1604,6 +1604,7 @@ def _make_subagent_spawn(
             backend=backend,
             l1_evidence_required=_requires_l1_excerpts(diff_text),
             reply_keys=REVIEW_REPLY_KEYS,
+            **({"host_audit": host_audit} if host_audit is not None else {}),
         )
         from .outlet_c import _SpawnedReview
 
@@ -4326,6 +4327,9 @@ def _dispatch_subagent(
     _focus_file_content="",
     allow_unsnapshotted_context: bool = False,
     review_lenses: bool = False,
+    *,
+    audit_environ=None,
+    audit_diagnostics=None,
 ) -> "Verdict | None":
     """Subagent outlet dispatch. Returns Verdict if outlet=='subagent',
     None otherwise (caller continues to subprocess path)."""
@@ -4396,25 +4400,53 @@ def _dispatch_subagent(
         _c_context_rows = list(_c_ctx.rows)
     except Exception as exc:  # noqa: BLE001 - advisory path, named
         warn("context sources unavailable: %s: %s" % (type(exc).__name__, exc))
-    verdict = run_outlet_c(
-        resolved_review=resolved,
-        source_hash=source_hash,
-        cwd=cwd,
-        spawn_fn=_subagent_spawn,
-        clean_round_threshold=_clean_threshold,
-        registry=registry,
-        backend=backend,
-        engine=engine_choice,
-        context_rows=_c_context_rows,
-        advisory_runners=[
-            _c_taint,
-            _c_runtime,
-            _c_graph,
-            _c_daemon,
-            _c_legacy,
-            _c_rulepack,
-        ],
-    )
+    audit = None
+    # Opt-in only: don't change the old unaudited subagent transport.
+    from .backend import BackendConfig
+
+    if (
+        isinstance(backend, BackendConfig)
+        and backend.type == "api"
+        and backend.format == "openai"
+        and backend.openai_post_attempt_limit > 0
+        and resolved.git_diff
+    ):
+        from .invocation_review import OrdinaryReviewAudit
+
+        audit = OrdinaryReviewAudit(
+            source=resolved.git_diff,
+            environ=audit_environ,
+            diagnostics=audit_diagnostics,
+        )
+        audit.report_partial_coverage()
+    primary = None
+    try:
+        verdict = run_outlet_c(
+            resolved_review=resolved,
+            source_hash=source_hash,
+            cwd=cwd,
+            spawn_fn=_subagent_spawn,
+            clean_round_threshold=_clean_threshold,
+            registry=registry,
+            backend=backend,
+            engine=engine_choice,
+            context_rows=_c_context_rows,
+            **({"invocation_audit": audit} if audit is not None else {}),
+            advisory_runners=[
+                _c_taint,
+                _c_runtime,
+                _c_graph,
+                _c_daemon,
+                _c_legacy,
+                _c_rulepack,
+            ],
+        )
+    except BaseException as exc:  # noqa: BLE001 - preserve escaping primary
+        primary = exc
+        raise
+    finally:
+        if audit is not None:
+            audit.finalize(primary)
     # Advisory findings stay outside the receipt gate.
     if resolved.git_diff:
         assertion_outcome = _run_test_assertion_phase(resolved.git_diff, backend)
@@ -5062,6 +5094,8 @@ def _run(args, env, cwd: Path, *, audit_diagnostics=None) -> Verdict:
         _focus_file_content=_focus_file_content,
         allow_unsnapshotted_context=bool(getattr(args, "allow_unsnapshotted_context", False)),
         review_lenses=review_lenses,
+        audit_environ=env,
+        audit_diagnostics=audit_diagnostics,
     )
     if _subagent_v is not None:
         return _subagent_v

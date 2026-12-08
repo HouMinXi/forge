@@ -7,7 +7,7 @@ select the normal OpenAI L1 and falsifier calls; they confer no review credit.
 from dataclasses import dataclass, field
 import hashlib
 import sys
-from uuid import uuid4
+from uuid import UUID, uuid4, uuid5
 
 
 _UNAVAILABLE = "code-forge: invocation audit unavailable; recording is incomplete"
@@ -71,6 +71,16 @@ class ReviewAuditRound:
             for name in ("qodo", "expert", "adversarial")
         )
 
+    def chunk_scope(self, pass_name, chunk, diff):
+        return self._review._scope(
+            self.round_index,
+            pass_name,
+            "review",
+            provider_send_budget(5, l1=True),
+            group_id=str(uuid5(UUID(self._review._run_id), f"chunk-{chunk}")),
+            group_diff_sha256=hashlib.sha256(diff.encode("utf-8")).hexdigest(),
+        )
+
     def falsifier_scope(self):
         return self._review._scope(self.round_index, None, "falsify", provider_send_budget(5, l1=False))
 
@@ -107,10 +117,11 @@ class _UnavailableSendAudit:
 class OrdinaryReviewAudit:
     """Lazy, fixed-diff lifecycle; public ordinary strict stays unsupported."""
 
-    def __init__(self, *, source, environ, diagnostics=None, strict=False):
+    def __init__(self, *, source, environ, diagnostics=None, strict=False, run_id=None):
         if type(source) is not str or not source or type(strict) is not bool:
             raise ValueError("invalid ordinary audit source")
         self._source, self._environ = source, environ
+        self._run_id = str(uuid4()) if run_id is None else run_id
         self.diagnostics = diagnostics if diagnostics is not None else ReviewAuditDiagnostics()
         self.strict = strict
         self._host = None
@@ -142,7 +153,7 @@ class OrdinaryReviewAudit:
         from .source import compute_source_hash
 
         context = InvocationContext(
-            str(uuid4()),
+            self._run_id,
             compute_source_hash(git_diff=self._source),
             str(uuid4()),
             None,
@@ -171,7 +182,7 @@ class OrdinaryReviewAudit:
             environ=self._environ,
         )
 
-    def _scope(self, round_index, pass_name, purpose, budget):
+    def _scope(self, round_index, pass_name, purpose, budget, **group):
         from .invocation_send_audit import SendLifecycleClosed
 
         if self._closed:
@@ -185,6 +196,7 @@ class OrdinaryReviewAudit:
                     pass_name=pass_name,
                     purpose=purpose,
                     max_provider_sends=budget,
+                    **group,
                 )
             except MemoryError:
                 raise
