@@ -148,7 +148,11 @@ def controlled_argv(argv: list[str], controlled: dict, phase: str) -> list[str]:
     if not python.is_absolute():
         python = Path(controlled["workspace"]) / python
     real_prefix = python.resolve().parents[1]
-    alias_prefix = Path(os.readlink(python)).parents[1] if python.is_symlink() else real_prefix
+    alias_prefix = (
+        Path(os.path.abspath(python.parent / os.readlink(python))).parents[1]
+        if python.is_symlink()
+        else real_prefix
+    )
     ro_binds = [
         (str(controlled["input_root"]), "/input"),
         (str(forge_src), "/opt/forge-src"),

@@ -522,9 +522,14 @@ class MutmutAdapter:
                         "timeout_seconds": target.budget.baseline_seconds,
                     },
                 )["descriptor"]
-            baseline, baseline_receipt = self._run_baseline(
-                target, selection, workspace, events_dir, context, baseline_control
-            )
+            if baseline_control is None:
+                baseline, baseline_receipt = self._run_baseline(
+                    target, selection, workspace, events_dir, context
+                )
+            else:
+                baseline, baseline_receipt = self._run_baseline(
+                    target, selection, workspace, events_dir, context, control=baseline_control
+                )
             receipts.append(baseline_receipt)
             baseline_event_ref = _artifact(
                 run_directory,
@@ -569,9 +574,12 @@ class MutmutAdapter:
                     ),
                 )
 
-            mutmut_receipt = self._run_mutmut(
-                workspace, events_dir, context, target, snapshot, registered
-            )
+            if registered is None:
+                mutmut_receipt = self._run_mutmut(workspace, events_dir, context, target)
+            else:
+                mutmut_receipt = self._run_mutmut(
+                    workspace, events_dir, context, target, snapshot=snapshot, registered=registered
+                )
             receipts.append(mutmut_receipt)
             if (workspace / "native-command.log").is_file():
                 shutil.copy2(workspace / "native-command.log", run_directory / "native-command.log")
@@ -1167,7 +1175,8 @@ class MutmutAdapter:
                     },
                     sort_keys=True,
                 )
-                + "\n"
+                + "\n",
+                encoding="utf-8",
             )
         if control is not None:
             argv = (
@@ -1328,7 +1337,8 @@ class MutmutAdapter:
                         },
                         sort_keys=True,
                     )
-                    + "\n"
+                    + "\n",
+                    encoding="utf-8",
                 )
             projected = workspace / "native-evidence"
             projected.mkdir()
@@ -1344,7 +1354,9 @@ class MutmutAdapter:
                 "descriptor-native-registered.json",
                 "descriptor-native-registered-digest-child-000000.json",
             }
-            registry = json.loads((registered["evidence_dir"] / "registry.json").read_text())
+            registry = json.loads(
+                (registered["evidence_dir"] / "registry.json").read_text(encoding="utf-8")
+            )
             names.update(
                 ref["name"]
                 for ref in registry.get("leases", [])
@@ -1415,8 +1427,8 @@ class MutmutAdapter:
             meta_by_source[src] = meta
         return meta_by_source, missing
 
+    @staticmethod
     def _build_outcomes(
-        self,
         meta_by_source: dict[Path, dict],
         events_dir: Path,
         run_id: str,
@@ -1426,7 +1438,8 @@ class MutmutAdapter:
     ) -> tuple[list[Outcome], list[ArtifactReference]]:
         outcomes: list[Outcome] = []
         artifacts: list[ArtifactReference] = []
-        registered_run = registered is not None and (workspace / "native-evidence").is_dir()
+        registered_run = registered is not None
+        evidence_root = workspace / "native-evidence"
         declared_target = {}
         if registered_run:
             declared_tests = registered["declaration"].get("tests", [])
@@ -1459,8 +1472,9 @@ class MutmutAdapter:
 
                     normalized = (
                         NormalizedStatus.KILLED
-                        if verified_kill(
-                            workspace / "native-evidence",
+                        if evidence_root.is_dir()
+                        and verified_kill(
+                            evidence_root,
                             run_id=registered["run_id"],
                             key=key,
                             exit_code=exit_code,

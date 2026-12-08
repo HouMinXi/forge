@@ -748,7 +748,9 @@ def _descriptor_admitted(descriptor, phase):
         log = root / f"issued-native-{launcher}.json"
         data = log.read_bytes() if log.is_file() and not log.is_symlink() else b""
         pin = root / f"issued-native-{launcher}-digest-child-000000.json"
-        pinned = pin.read_text().strip() if pin.is_file() and not pin.is_symlink() else ""
+        pinned = (
+            pin.read_text(encoding="utf-8").strip() if pin.is_file() and not pin.is_symlink() else ""
+        )
         issued = json.loads(data) if data and hashlib.sha256(data).hexdigest() == pinned else None
     else:
         issued_path = root / f"issued-pytest-{parsed.get('attempt'):02d}-child-000000.json"
@@ -756,7 +758,9 @@ def _descriptor_admitted(descriptor, phase):
         data = (
             issued_path.read_bytes() if issued_path.is_file() and not issued_path.is_symlink() else b""
         )
-        pinned = pin.read_text().strip() if pin.is_file() and not pin.is_symlink() else ""
+        pinned = (
+            pin.read_text(encoding="utf-8").strip() if pin.is_file() and not pin.is_symlink() else ""
+        )
         issued = json.loads(data) if data and hashlib.sha256(data).hexdigest() == pinned else None
     if issued is None:
         return False

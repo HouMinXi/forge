@@ -6082,7 +6082,8 @@ def _arm_pytest_hook():
                     "pid": os.getpid(),
                     "pytest": pytest.__file__,
                 }
-            )
+            ),
+            encoding="utf-8",
         )
         supplied = [] if plugins is None else list(plugins)
         plugins_before = len(supplied)
@@ -6172,7 +6173,7 @@ class _CallReportPlugin:
         if not isinstance(controlled, Mapping):
             return
         mounts = {}
-        for line in Path("/proc/self/mountinfo").read_text().splitlines():
+        for line in Path("/proc/self/mountinfo").read_text(encoding="utf-8").splitlines():
             fields = line.split()
             if len(fields) > 5:
                 mounts[fields[4]] = fields[5].split(",")
@@ -6207,8 +6208,10 @@ class _CallReportPlugin:
             label = self.dispatch["requests_by_node"].get(item.nodeid)
             completion = owner.requests.get(label)
             if completion is not None:
-                expected = ("returned", 7) if phase == "clean" else ("forced-fail", None)
-                if (completion["outcome"], completion["value"]) == expected:
+                outcome, value = completion["outcome"], completion["value"]
+                if (phase == "clean" and outcome == "returned" and type(value) is int) or (
+                    phase == "fail" and outcome == "forced-fail" and value is None
+                ):
                     self.completed_controls.append(item.nodeid)
         native_pytest._set_active_owner(None)
 

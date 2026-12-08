@@ -41,3 +41,12 @@ prefix from before collection through session finish. The completion record
 must match the issued prefix, and the interpreter's previous prefix is restored
 after pytest returns or raises. The bound pytest assertion, not a particular
 integer return value, determines whether a failed mutant earns credit.
+
+The native compatibility contract has a separate CI job pinned to mutmut
+3.8.0 so the ordinary Linux suite can retain its own dependency selection.
+In a fresh virtual environment, run:
+
+    python -m pip install -e '.[dev]' 'pytest==9.2.0' -c scripts/ci-native-contract-constraints.txt
+    python -m pytest tests/contracts/mutation_native_compat.py
+
+This job does not run opt-in route diagnostics or grant qualification.

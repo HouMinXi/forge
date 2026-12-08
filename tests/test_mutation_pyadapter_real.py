@@ -8,6 +8,7 @@ sides from real native artifacts, not fixtures of its own making.
 from __future__ import annotations
 
 import hashlib
+import json
 import os
 import subprocess
 import sys
@@ -24,6 +25,7 @@ from code_forge.mutation_engines.adapters.base import (
 from code_forge.mutation_engines.adapters.python_mutmut import (
     ADAPTER_ID,
     MutmutAdapter,
+    PLUGIN_ID,
 )
 from code_forge.mutation_engines.schemas import (
     BaselineState,
@@ -861,6 +863,39 @@ def test_build_outcomes_native_killed_without_event_is_unknown(tmp_path):
     assert outcomes[0].normalized_status is NormalizedStatus.UNKNOWN
     assert outcomes[0].native_status == "killed"
     assert outcomes[0].test_evidence == ()
+
+
+def test_registered_missing_native_evidence_cannot_use_ordinary_event(tmp_path):
+    key = "x_calc.add__mutmut_1"
+    workspace = tmp_path / "ws"
+    workspace.mkdir()
+    (workspace / "calc.py").write_text(CALC, encoding="utf-8")
+    events = tmp_path / "events"
+    events.mkdir()
+    (events / f"run-x__{key}.json").write_text(
+        json.dumps(
+            {
+                "plugin": PLUGIN_ID,
+                "run_id": "run-x",
+                "mutant_id": key,
+                "final": True,
+                "failed_assertions": 1,
+            }
+        ),
+        encoding="utf-8",
+    )
+    meta = {Path("calc.py"): {"exit_code_by_key": {key: 1}}}
+    [ordinary], _ = _build_outcomes(meta, events, "run-x", tmp_path / "ordinary", workspace)
+    [declared], _ = _build_outcomes(
+        meta,
+        events,
+        "run-x",
+        tmp_path / "declared",
+        workspace,
+        {"run_id": "native-run", "declaration": {"tests": [{"role": "target"}]}},
+    )
+    assert ordinary.normalized_status is NormalizedStatus.KILLED
+    assert declared.normalized_status is NormalizedStatus.UNKNOWN
 
 
 def test_collect_meta_missing_source_is_hold_signal(tmp_path):

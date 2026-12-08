@@ -19,6 +19,7 @@ import tomllib
 from collections.abc import Mapping
 from contextlib import contextmanager
 from dataclasses import fields
+from importlib.metadata import version
 from pathlib import Path
 
 import pytest
@@ -152,6 +153,7 @@ def counted_environment():
 @pytest.fixture
 def native_configuration(tmp_path):
     """Use installed, hash-pinned vendor code; restore state independently."""
+    assert version("mutmut") == "3.8.0", "install the isolated native test requirements"
     configuration = importlib.import_module("mutmut.configuration")
     source_file = configuration.__file__
     assert source_file is not None
@@ -3670,12 +3672,21 @@ def test_legacy_baseline_retry_owns_a_new_slot_and_separate_runs(tmp_path, monke
             return "needs_strip_retry", [], []
         return "skip", [], []
 
+    interpreter_dir = tmp_path / "interpreter" / "bin"
+    interpreter_dir.mkdir(parents=True)
+    native_root = Path(importlib.import_module("mutmut").__file__).resolve().parent
+    fixture_site = interpreter_dir.parent / "lib/python-fixture/site-packages"
+    fixture_site.mkdir(parents=True)
+    (fixture_site / "mutmut").symlink_to(native_root, target_is_directory=True)
+    (interpreter_dir / "python3").symlink_to(Path(sys.executable).resolve())
+    python = interpreter_dir / "python"
+    python.symlink_to("python3")
     monkeypatch.setattr(mutation, "run_owned_command", capture)
     monkeypatch.setattr(mutation, "_run_baseline_guard", guard)
     for _ in range(2):
         assert mutation.run_mutation(
             ["subject.py"],
-            [sys.executable, "-m", "pytest"],
+            [str(python), "-m", "pytest"],
             cwd=project,
             _native_exec_declaration=_raw(declaration),
         ) == ([], [])
@@ -3808,7 +3819,7 @@ def c4_origins():
     from code_forge import _mutation_native_bootstrap, mutation
     from code_forge.mutation_engines.adapters import python_mutmut
 
-    root = Path(__file__).resolve().parents[1]
+    root = Path(__file__).resolve().parents[2]
     rel = (
         "src/code_forge/_mutation_native_bootstrap.py",
         "src/code_forge/mutation.py",
@@ -3949,6 +3960,28 @@ class TestRegisteredBinding:
         ):
             with pytest.raises(ValueError, match="config-mismatch"):
                 compat._map_registered_pytest_nodes(refused, nodes)
+
+    def test_clean_native_control_uses_the_waited_result_not_a_fixture_value(self, compat, monkeypatch):
+        from contextvars import ContextVar
+        from types import SimpleNamespace
+
+        from code_forge import _mutation_native_pytest as native_pytest
+
+        node = "test_example.py::test_target"
+        item = SimpleNamespace(nodeid=node)
+        plugin = compat._CallReportPlugin(
+            {"native_control": "clean", "requests_by_node": {node: "requested"}}
+        )
+        monkeypatch.setattr(native_pytest, "_ACTIVE_OWNER", ContextVar("test-owner"))
+        for result, expected in (
+            ({"outcome": "returned", "value": 17}, [node]),
+            ({"outcome": "forced-fail", "value": None}, []),
+            ({"outcome": "returned", "value": True}, []),
+        ):
+            native_pytest._set_active_owner(SimpleNamespace(requests={"requested": result}))
+            plugin.completed_controls.clear()
+            plugin.pytest_runtest_teardown(item)
+            assert plugin.completed_controls == expected
 
     def test_registered_pytest_observes_and_restores_cache_prefix(self, compat, monkeypatch, tmp_path):
         startup = str(tmp_path / "cache")

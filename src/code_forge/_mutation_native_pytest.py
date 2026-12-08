@@ -276,12 +276,13 @@ class NativeChildFixture:
                     "returncode": process.returncode,
                     "receipt": str(receipt_path),
                 }
-            )
+            ),
+            encoding="utf-8",
         )
 
     def load_request(self, path):
         """Read one published request. A second label is a different request."""
-        record = json.loads(Path(path).read_text())
+        record = json.loads(Path(path).read_text(encoding="utf-8"))
         return record["request"], record
 
     def child_command(self, request_label, *, code, target_args=None):
