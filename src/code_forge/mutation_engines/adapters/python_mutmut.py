@@ -110,6 +110,37 @@ def _copy_snapshot_file(snapshot: InputSnapshot, entry: InputEntry, destination:
         temporary.unlink(missing_ok=True)
 
 
+_REGISTERED_BASELINE_ISSUED = (
+    "issued-pytest-00-child-000000.json",
+    "issued-pytest-00-digest-child-000000.json",
+)
+
+
+def _registered_projection_inputs(
+    root: Path, issued_registry: bytes, baseline_issued: dict[str, bytes]
+) -> dict[str, bytes]:
+    """Read only owner-issued baseline artifacts before admitting native work."""
+    from code_forge._mutation_native_compat import _file_ref, _read_course_artifact
+
+    if root.is_symlink():
+        raise ValueError("registry-mismatch: evidence root is not owned")
+    if _read_course_artifact(root, "registry.json") != issued_registry:
+        raise ValueError("registry-mismatch: issued registry changed after baseline")
+    projected = {"registry.json": issued_registry}
+    for ref in json.loads(issued_registry)["leases"]:
+        name = ref["name"]
+        raw = _read_course_artifact(root, name)
+        if _file_ref(name, raw) != ref:
+            raise ValueError("lease-mismatch: issued lease changed after baseline")
+        projected[name] = raw
+    for name in _REGISTERED_BASELINE_ISSUED:
+        raw = _read_course_artifact(root, name)
+        if raw != baseline_issued[name]:
+            raise ValueError("descriptor-mismatch: baseline issuance changed")
+        projected[name] = raw
+    return projected
+
+
 def _artifact(run_directory: Path, name: str, payload: bytes) -> ArtifactReference:
     state.publish(run_directory, name, payload)
     return ArtifactReference(
@@ -493,12 +524,13 @@ class MutmutAdapter:
             )
             if baseline_control is not None and registered is not None:
                 from code_forge._mutation_native_compat import (
+                    _read_course_artifact,
                     issue_baseline,
                     measure_native_installation,
                 )
 
                 python = Path(shutil.which(context.approved_python) or context.approved_python)
-                baseline_control["baseline_descriptor"] = issue_baseline(
+                issued_baseline = issue_baseline(
                     registered["evidence_dir"],
                     slot=0,
                     run_dir="/native-evidence",
@@ -521,7 +553,13 @@ class MutmutAdapter:
                         "process_headroom_mb": context.process_headroom_mb,
                         "timeout_seconds": target.budget.baseline_seconds,
                     },
-                )["descriptor"]
+                )
+                baseline_control["baseline_descriptor"] = issued_baseline["descriptor"]
+                registered["issued_registry"] = issued_baseline["registry_bytes"]
+                registered["baseline_issued"] = {
+                    name: _read_course_artifact(registered["evidence_dir"], name)
+                    for name in _REGISTERED_BASELINE_ISSUED
+                }
             if baseline_control is None:
                 baseline, baseline_receipt = self._run_baseline(
                     target, selection, workspace, events_dir, context
@@ -1325,6 +1363,12 @@ class MutmutAdapter:
     ) -> CommandReceipt:
         control = None
         if registered is not None:
+            from code_forge._mutation_native_compat import _read_course_artifact
+
+            evidence_dir = registered["evidence_dir"]
+            artifacts = _registered_projection_inputs(
+                evidence_dir, registered["issued_registry"], registered["baseline_issued"]
+            )
             control = self._prepare_registered_control(workspace, context, "mutmut", registered)
             if control is not None:
                 (registered["evidence_dir"] / "registered-controlled-input.json").write_text(
@@ -1340,35 +1384,26 @@ class MutmutAdapter:
                     + "\n",
                     encoding="utf-8",
                 )
-            projected = workspace / "native-evidence"
-            projected.mkdir()
-            self._admit_native(workspace, context, target, snapshot, registered, control)
-            names = {
-                "registry.json",
-                "issued-pytest-00-child-000000.json",
-                "issued-pytest-00-digest-child-000000.json",
-                "lease-native.json",
+            native_names = (
                 "owner-limits-child-000000.json",
                 "issued-native-registered.json",
                 "issued-native-registered-digest-child-000000.json",
                 "descriptor-native-registered.json",
                 "descriptor-native-registered-digest-child-000000.json",
-            }
-            registry = json.loads(
-                (registered["evidence_dir"] / "registry.json").read_text(encoding="utf-8")
             )
-            names.update(
-                ref["name"]
-                for ref in registry.get("leases", [])
-                if isinstance(ref, dict) and isinstance(ref.get("name"), str)
-            )
-            for name in sorted(names):
-                source = (registered["evidence_dir"] / name).read_bytes()
-                (projected / name).write_bytes(source)
-                if (
-                    hashlib.sha256((projected / name).read_bytes()).hexdigest()
-                    != hashlib.sha256(source).hexdigest()
-                ):
+            if any(os.path.lexists(evidence_dir / name) for name in native_names):
+                raise ValueError("descriptor-mismatch: native issuance already exists")
+            projected = workspace / "native-evidence"
+            projected.mkdir()
+            self._admit_native(workspace, context, target, snapshot, registered, control)
+            descriptor_name = "descriptor-native-registered.json"
+            for name in native_names:
+                cap = 524288 if name == descriptor_name else 16384
+                artifacts[name] = _read_course_artifact(evidence_dir, name, cap=cap)
+            for name, raw in artifacts.items():
+                with (projected / name).open("xb") as destination:
+                    destination.write(raw)
+                if _read_course_artifact(projected, name, cap=len(raw)) != raw:
                     raise ValueError("descriptor-mismatch: projected bytes differ")
             descriptor = registered["descriptor"]
             argv = (

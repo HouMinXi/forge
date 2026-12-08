@@ -865,6 +865,56 @@ def test_build_outcomes_native_killed_without_event_is_unknown(tmp_path):
     assert outcomes[0].test_evidence == ()
 
 
+def test_registered_projection_requires_original_issued_bytes(tmp_path, monkeypatch):
+    from code_forge._mutation_native_compat import issue_baseline
+    from code_forge.mutation_engines.adapters.python_mutmut import (
+        _REGISTERED_BASELINE_ISSUED,
+        _registered_projection_inputs,
+    )
+
+    issued = issue_baseline(tmp_path, slot=0)
+    registry = issued["registry_bytes"]
+    baseline = {name: (tmp_path / name).read_bytes() for name in _REGISTERED_BASELINE_ISSUED}
+    artifacts = _registered_projection_inputs(tmp_path, registry, baseline)
+    assert artifacts["registry.json"] == registry
+    assert len(artifacts) == 69
+
+    registry_path = tmp_path / "registry.json"
+    registry_path.write_bytes(registry + b" ")
+    with pytest.raises(ValueError, match="registry-mismatch"):
+        _registered_projection_inputs(tmp_path, registry, baseline)
+    registry_path.write_bytes(registry)
+
+    lease_path = tmp_path / "lease-native.json"
+    lease = artifacts[lease_path.name]
+    lease_path.write_bytes(bytes([lease[0] ^ 1]) + lease[1:])
+    with pytest.raises(ValueError, match="lease-mismatch"):
+        _registered_projection_inputs(tmp_path, registry, baseline)
+    lease_path.write_bytes(lease)
+
+    (tmp_path / _REGISTERED_BASELINE_ISSUED[0]).write_bytes(b"{}")
+    with pytest.raises(ValueError, match="baseline issuance changed"):
+        _registered_projection_inputs(tmp_path, registry, baseline)
+
+    # A failed projection must stop at the adapter entry, before admission or launch.
+    adapter = MutmutAdapter()
+    monkeypatch.setattr(adapter, "_admit_native", lambda *a: pytest.fail("admitted native work"))
+    monkeypatch.setattr(adapter, "_run_sandboxed", lambda *a, **kw: pytest.fail("started native work"))
+    with pytest.raises(ValueError, match="baseline issuance changed"):
+        adapter._run_mutmut(
+            tmp_path,
+            tmp_path,
+            None,
+            None,
+            registered={
+                "evidence_dir": tmp_path,
+                "issued_registry": registry,
+                "baseline_issued": baseline,
+            },
+        )
+    assert not (tmp_path / "native-evidence").exists()
+
+
 def test_registered_missing_native_evidence_cannot_use_ordinary_event(tmp_path):
     key = "x_calc.add__mutmut_1"
     workspace = tmp_path / "ws"
