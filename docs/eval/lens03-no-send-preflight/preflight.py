@@ -10,6 +10,7 @@ import sys
 from collections import Counter
 from contextlib import contextmanager
 from pathlib import Path
+from tempfile import TemporaryDirectory
 
 PLAN = "245f00b41884bce0e311e0fb65eda73e82fb0a4f0e8d5ff7ef927b475eb86554"
 WHEEL = "771e003323ee58170456764c08457aca5cc28dff9cd45b23e271ab14434a7691"
@@ -93,19 +94,29 @@ def pinned(db):
 
 
 def initialize(path):
-    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
-    os.close(fd)
-    with connection(path, write=True) as db:
-        db.execute("BEGIN IMMEDIATE")
-        db.execute("CREATE TABLE identity (scope TEXT, plan TEXT, wheel TEXT, wip TEXT)")
-        db.execute("INSERT INTO identity VALUES (?, ?, ?, ?)", IDENTITY)
-        db.execute("CREATE TABLE reservation (slot TEXT PRIMARY KEY NOT NULL, run TEXT UNIQUE NOT NULL)")
-        db.commit()
-    fd = os.open(path.parent, os.O_DIRECTORY)
-    try:
-        os.fsync(fd)
-    finally:
+    # Stage on the same filesystem. A killed initializer may leave its own
+    # staging directory, but cannot leave a partial ledger at the public name.
+    with TemporaryDirectory(prefix=f".{path.name}-", dir=path.parent) as staging:
+        staged = Path(staging) / path.name
+        fd = os.open(staged, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
         os.close(fd)
+        with connection(staged, write=True) as db:
+            db.execute("BEGIN IMMEDIATE")
+            db.execute("CREATE TABLE identity (scope TEXT, plan TEXT, wheel TEXT, wip TEXT)")
+            db.execute("INSERT INTO identity VALUES (?, ?, ?, ?)", IDENTITY)
+            db.execute(
+                "CREATE TABLE reservation (slot TEXT PRIMARY KEY NOT NULL, run TEXT UNIQUE NOT NULL)"
+            )
+            db.commit()
+
+        # Unlike replace(), link() never overwrites an existing destination.
+        # Publish only after SQLite has committed and closed the staged file.
+        os.link(staged, path)
+        fd = os.open(path.parent, os.O_DIRECTORY)
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
 
 
 def claim(path, slots, slot, run):
