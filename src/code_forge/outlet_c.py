@@ -294,6 +294,8 @@ def run_outlet_c(
     context_rows: "list | None" = None,
     *,
     invocation_audit=None,
+    l2_runner: Callable | None = None,
+    test_config_root: Path | None = None,
 ) -> Verdict:
     """Run Outlet C through StateMachine with reviewer excerpt passthrough.
 
@@ -392,6 +394,8 @@ def run_outlet_c(
         l1_provider=_L1Call(_l1_body, audited_body=_l1_body if invocation_audit is not None else None),
         **({"invocation_audit": invocation_audit} if invocation_audit is not None else {}),
         advisory_runners=advisory_runners,
+        test_config_root=test_config_root,
+        **({"l2_runner": l2_runner} if l2_runner is not None else {}),
         max_total_rounds=max_total_rounds,
         clean_round_threshold=clean_round_threshold,
     )

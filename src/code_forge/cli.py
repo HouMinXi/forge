@@ -4330,6 +4330,8 @@ def _dispatch_subagent(
     *,
     audit_environ=None,
     audit_diagnostics=None,
+    mode: Mode | None = None,
+    test_config_root: Path | None = None,
 ) -> "Verdict | None":
     """Subagent outlet dispatch. Returns Verdict if outlet=='subagent',
     None otherwise (caller continues to subprocess path)."""
@@ -4421,6 +4423,19 @@ def _dispatch_subagent(
         audit.report_partial_coverage()
     primary = None
     try:
+        # C runs its state machine in LOCAL mode. Keep INDEX/COMMIT and
+        # non-LOCAL callers on the existing static path rather than applying
+        # LOCAL mutation trust rules to a different review mode or subject.
+        l2_options = {}
+        if (
+            mode is Mode.LOCAL
+            and getattr(resolved, "target_kind", None) == "WORKING"
+            and resolved.git_diff
+        ):
+            l2_options = {
+                "l2_runner": _l2_runner_for(resolved, cwd),
+                "test_config_root": test_config_root,
+            }
         verdict = run_outlet_c(
             resolved_review=resolved,
             source_hash=source_hash,
@@ -4431,6 +4446,7 @@ def _dispatch_subagent(
             backend=backend,
             engine=engine_choice,
             context_rows=_c_context_rows,
+            **l2_options,
             **({"invocation_audit": audit} if audit is not None else {}),
             advisory_runners=[
                 _c_taint,
@@ -5096,6 +5112,8 @@ def _run(args, env, cwd: Path, *, audit_diagnostics=None) -> Verdict:
         review_lenses=review_lenses,
         audit_environ=env,
         audit_diagnostics=audit_diagnostics,
+        mode=mode,
+        test_config_root=test_config_root,
     )
     if _subagent_v is not None:
         return _subagent_v

@@ -265,3 +265,62 @@ def test_untrusted_finding_text_does_not_create_machine_evidence(monkeypatch, tm
     # Stderr is human-readable and may contain untrusted finding text, not a
     # substrate for projected MCP data or authenticated persisted reports.
     assert not list(tmp_path.iterdir())
+
+
+@pytest.mark.parametrize(
+    "requested_mode,target_kind,wants_l2",
+    [
+        ("local", "WORKING", True),
+        ("ci", "WORKING", False),
+        ("local", "INDEX", False),
+        ("local", "COMMIT", False),
+        ("local", None, False),
+    ],
+    ids=["local-working", "ci-working", "local-index", "local-commit", "non-git"],
+)
+def test_subagent_l2_tracks_local_working_source(
+    monkeypatch, tmp_path, requested_mode, target_kind, wants_l2
+):
+    from functools import partial
+
+    from code_forge import outlet_c
+    from code_forge.falsify import StubFalsifier
+    from code_forge.mutation import is_native_mutation_runner, run_mutation
+    from code_forge.state import Mode
+
+    actual_outlet = outlet_c.run_outlet_c
+    kwargs, _ = prepare_dispatch(monkeypatch, tmp_path)
+    monkeypatch.setattr(outlet_c, "run_outlet_c", actual_outlet)
+    monkeypatch.setattr("code_forge.factories.build_falsifier", lambda *a, **kw: StubFalsifier())
+    monkeypatch.setattr(cli, "_run_test_assertion_phase", lambda *a, **kw: None)
+    root = tmp_path / "checkout"
+    cwd = root / "nested"
+    config = tmp_path / "trusted"
+    kwargs.update(
+        mode=Mode(requested_mode.upper()),
+        cwd=cwd,
+        test_config_root=config,
+        resolved=SimpleNamespace(
+            git_diff=TEST_DIFF if target_kind is not None else None,
+            target_kind=target_kind,
+            repo_root=str(root),
+        ),
+    )
+    factory_roots = []
+    machines = []
+
+    def build(*, cwd):
+        factory_roots.append(cwd)
+        return partial(run_mutation, cwd=cwd)
+
+    def run(machine):
+        machines.append(machine)
+        return Verdict.PASS
+
+    monkeypatch.setattr(cli, "build_l2_runner", build)
+    monkeypatch.setattr(outlet_c.StateMachine, "run", run)
+    assert cli._dispatch_subagent(**kwargs) is Verdict.PASS
+    (machine,) = machines
+    assert factory_roots == ([root] if wants_l2 else [])
+    assert is_native_mutation_runner(machine.l2_runner, source_root=root) is wants_l2
+    assert machine.test_config_root == (config if wants_l2 else None)
