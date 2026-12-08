@@ -407,11 +407,15 @@ Omit it or set it to 0 to retain the existing behavior.
 
 The bounded path does not follow redirects. It can retry only an HTTP
 503, only with the same URL and request body, and only if attempts remain.
-When host audit is active, the attempt reservation must be recorded
-before the POST. An unreadable or unrecorded 503 response does not
-authorize another POST. A capture failure does not make an exchange a
-successful audited reply. This option does not enable host audit or
-change review policy by itself.
+- **With host audit:** The attempt reservation must be recorded before the
+  POST. An unreadable or unrecorded 503 response does not authorize another
+  POST. A capture failure does not count as a successful audited reply.
+- **Without host audit:** The 503 status makes the request eligible for
+  retry; Forge reads a bounded diagnostic excerpt but does not require a
+  complete body. A short read can still be followed by a retry. If the
+  diagnostic read raises an exception, the call does not retry.
+
+This option does not enable host audit or change review policy by itself.
 
 ### CLI Backend Fields
 

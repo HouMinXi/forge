@@ -1,6 +1,7 @@
 """Explicit POST retry policy tests (no external transport)."""
 
 from dataclasses import replace
+from http.client import IncompleteRead
 import importlib
 from io import BytesIO
 from urllib.error import HTTPError
@@ -75,6 +76,47 @@ def test_explicit_status_policy(monkeypatch, status, expected):
         invoke.llm_invoke("benign fixture", b)
     assert error.value.exit_code == status
     assert len(seen) == expected and len(set(seen)) == 1
+    assert invoke._OPENAI_POST_BUDGET.get() is None
+
+
+@pytest.mark.parametrize("broken_read", [False, True], ids=["short-body", "read-error"])
+def test_unaudited_503_body_is_diagnostic_not_a_wire_receipt(monkeypatch, broken_read):
+    from types import SimpleNamespace
+
+    b = read_config(config(openai_post_attempt_limit=2))
+    monkeypatch.setenv("TEST_KEY", "fixture-only")
+    seen = []
+    reads = []
+
+    class ShortBody(BytesIO):
+        def read(self, size=-1):
+            reads.append(size)
+            if broken_read:
+                raise IncompleteRead(b"short", 95)
+            return super().read(size)
+
+    def open_request(req, **_):
+        seen.append((req.full_url, req.data))
+        if len(seen) == 1:
+            # An advertised 100 bytes, with only a five-byte diagnostic prefix.
+            raise HTTPError(req.full_url, 503, "offline", {"Content-Length": "100"}, ShortBody(b"short"))
+        raise HTTPError(req.full_url, 429, "stop", {}, BytesIO(b"fixture"))
+
+    monkeypatch.setattr(
+        invoke.urllib.request, "build_opener", lambda *_: SimpleNamespace(open=open_request)
+    )
+    monkeypatch.setattr(invoke.time, "sleep", lambda *_: None)
+
+    if broken_read:
+        with pytest.raises(IncompleteRead):
+            invoke.llm_invoke("benign fixture", b)
+        assert len(seen) == 1
+    else:
+        with pytest.raises(invoke.LLMInvokeError) as error:
+            invoke.llm_invoke("benign fixture", b)
+        assert error.value.exit_code == 429
+        assert len(seen) == 2 and seen[0] == seen[1]
+    assert len(reads) == 1 and reads[0] > 0
     assert invoke._OPENAI_POST_BUDGET.get() is None
 
 

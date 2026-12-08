@@ -26331,6 +26331,8 @@
     "tests/test_openai_post_budget.py::test_invalid_limit[True]",
     "tests/test_openai_post_budget.py::test_optional_config_default",
     "tests/test_openai_post_budget.py::test_runtime_rejects_unsupported_transport",
+    "tests/test_openai_post_budget.py::test_unaudited_503_body_is_diagnostic_not_a_wire_receipt[read-error]",
+    "tests/test_openai_post_budget.py::test_unaudited_503_body_is_diagnostic_not_a_wire_receipt[short-body]",
     "tests/test_openai_post_budget.py::test_unsupported_configuration",
     "tests/test_openai_response_contract.py::test_abandoned_stream_discards_partial_response_and_can_retry",
     "tests/test_openai_response_contract.py::test_backend_hard_cap_carries_partial_and_advises_switching_models",
