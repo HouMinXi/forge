@@ -164,6 +164,7 @@ _API_ONLY_FIELDS = (
     "reasoning_effort",
     "stream",
     "outcap_key",
+    "openai_post_attempt_limit",
     "output_ceiling",
     "output_token_limit",
     "params",
@@ -243,6 +244,8 @@ class BackendConfig:
     env_unset: Tuple[str, ...] = ()  # var names to remove from child env
     env_set: Tuple[Tuple[str, str], ...] = ()  # (name, value) pairs to set
     output_token_limit: int = 0  # 0 = unknown; >0 = known maximum, including retries
+    # Per llm_invoke, for ordinary OpenAI Chat Completions only. Zero is legacy.
+    openai_post_attempt_limit: int = 0
     # CLI prompt delivery (#108): "auto" = argv up to CLI_ARGV_PROMPT_LIMIT
     # bytes, stdin above; "argv" / "stdin" force one transport.
     prompt_via: str = "auto"
@@ -619,6 +622,12 @@ def _parse_backend_entry(entry: dict) -> BackendConfig:
 
         # Provider-aware fields (shared by all api formats)
         pf = _parse_provider_fields(entry, name)
+        attempt_limit = entry.get("openai_post_attempt_limit", 0)
+        if type(attempt_limit) is not int or not 0 <= attempt_limit <= 3:
+            raise CliError("openai_post_attempt_limit must be an integer from 0 to 3")
+        if attempt_limit and fmt != "openai":
+            raise CliError("openai_post_attempt_limit requires api/openai")
+        pf["openai_post_attempt_limit"] = attempt_limit
 
         if fmt == "vertex":
             project_id = entry.get("project_id")

@@ -29,6 +29,8 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from dataclasses import dataclass
+from functools import wraps
+from hashlib import sha256
 from pathlib import Path
 from collections.abc import Callable, Mapping, Sequence
 from typing import Any, Optional
@@ -632,6 +634,70 @@ def _require_http_scheme(url: str) -> None:
 _IDLE_READ_TIMEOUT_S = 900
 
 
+@dataclass
+class _OpenAIPostBudget:
+    limit: int
+    attempts: int = 0
+    retry_503: bool = False
+    identity: tuple[str, bytes] | None = None
+
+    def check(self, request) -> tuple[str, bytes]:
+        if request.get_method() != "POST" or not isinstance(request.data, bytes):
+            raise LLMInvokeError("bounded OpenAI mode requires a POST with bytes", retryable=False)
+        identity = (request.full_url, sha256(request.data).digest())
+        if self.attempts >= self.limit:
+            raise LLMInvokeError("bounded OpenAI POST attempt limit reached", retryable=False)
+        if self.attempts and (not self.retry_503 or identity != self.identity):
+            raise LLMInvokeError("bounded OpenAI mode refuses this repeated POST", retryable=False)
+        return identity
+
+    def reserve(self, request) -> None:
+        self.identity = self.check(request)
+        self.attempts += 1
+        self.retry_503 = False
+
+    def open(self, opener, request, *, timeout):
+        self.reserve(request)
+        try:
+            return opener.open(request, timeout=timeout)
+        except urllib.error.HTTPError as exc:
+            self.retry_503 = exc.code == 503
+            raise
+
+
+_OPENAI_POST_BUDGET: contextvars.ContextVar[_OpenAIPostBudget | None] = contextvars.ContextVar(
+    "openai_post_budget", default=None
+)
+
+
+def _bounded_openai_posts(func):
+    @wraps(func)
+    def call(prompt, backend=None, *args, **kwargs):
+        if backend is None:
+            return func(prompt, backend, *args, **kwargs)
+        limit = getattr(backend, "openai_post_attempt_limit", 0)
+        if type(limit) is not int or not 0 <= limit <= 3:
+            raise LLMInvokeError(
+                "openai_post_attempt_limit must be an integer from 0 to 3",
+                retryable=False,
+            )
+        if not limit and _OPENAI_POST_BUDGET.get() is None:
+            return func(prompt, backend, *args, **kwargs)
+        if backend.type != "api" or backend.format != "openai":
+            raise LLMInvokeError("openai_post_attempt_limit requires api/openai", retryable=False)
+        current = _OPENAI_POST_BUDGET.get()
+        if current is not None:
+            # A nested recovery call inherits the exact original budget.
+            return func(prompt, backend, *args, **kwargs)
+        token = _OPENAI_POST_BUDGET.set(_OpenAIPostBudget(limit))
+        try:
+            return func(prompt, backend, *args, **kwargs)
+        finally:
+            _OPENAI_POST_BUDGET.reset(token)
+
+    return call
+
+
 def _open_url(req, timeout_s):
     """Open a request without following redirects while a correction is active.
 
@@ -640,16 +706,19 @@ def _open_url(req, timeout_s):
     urllib's default redirect behavior untouched.
     """
     policy = _CORRECTION_READ_POLICY.get()
-    if policy is not None:
+    budget = _OPENAI_POST_BUDGET.get()
+    if policy is not None or budget is not None:
         from .invocation_redirect import _NoRedirect
 
         opener = urllib.request.build_opener(_NoRedirect())
-        if policy.deadline is not None:
+        if policy is not None and policy.deadline is not None:
             remaining = policy.deadline - time.monotonic()
             if remaining <= 0:
                 raise SendDeadlineError()
             timeout_s = min(timeout_s, remaining)
-        return opener.open(req, timeout=timeout_s)
+        if budget is None:
+            return opener.open(req, timeout=timeout_s)
+        return budget.open(opener, req, timeout=timeout_s)
     return urllib.request.urlopen(req, timeout=timeout_s)  # noqa: S310 - scheme allowlist enforced by callers
 
 
@@ -3207,7 +3276,7 @@ def _maybe_correct_literal_excerpts(
         retain_control_cost(control)
         raise
     except Exception as exc:  # noqa: BLE001 - a failed correction keeps the original
-        if _strict_send_audit_failed(audit_scope):
+        if _blocking_send_audit_failed(audit_scope):
             retain_control_cost(exc)
             raise
         failure = exc
@@ -3360,6 +3429,7 @@ def _with_diagnostics(
     )
 
 
+@_bounded_openai_posts
 def llm_invoke(
     prompt: str,
     backend: Optional[BackendConfig] = None,
@@ -3444,6 +3514,9 @@ def llm_invoke(
             retryable=False,
         )
     timeout_s = effective_invoke_timeout_s(backend, timeout_s)
+    budget = _OPENAI_POST_BUDGET.get()
+    if budget is not None:
+        max_attempts = min(max_attempts, budget.limit)
     # The correction path already holds the host audit scope; reuse it instead
     # of deriving a second one, which would double-count the send budget.
     audit_scope = _audit_scope if _audit_scope is not None else _send_audit_scope(host_audit, backend)
@@ -3951,7 +4024,7 @@ def _repair_missing_excerpts(
     except (AuditPersistenceError, SendDeadlineError):
         raise
     except LLMInvokeError as exc:
-        if _strict_send_audit_failed(_audit_scope):
+        if _blocking_send_audit_failed(_audit_scope):
             raise
         duration = max(exc.duration_s, time.monotonic() - repair_start)
         return (
@@ -4133,7 +4206,7 @@ def _continue_truncated(
                 # otherwise fold it into a budgeted failure.
                 raise
             except ProviderRefusalError as exc:
-                if _strict_send_audit_failed(_audit_scope):
+                if _blocking_send_audit_failed(_audit_scope):
                     raise
                 # Leave the refusal's own usage on it. The caller holds the
                 # call ledger and adds what came before, so adding it here
@@ -4144,7 +4217,7 @@ def _continue_truncated(
             except (AuditPersistenceError, SendDeadlineError):
                 raise
             except LLMInvokeError as exc:
-                if _strict_send_audit_failed(_audit_scope):
+                if _blocking_send_audit_failed(_audit_scope):
                     raise
                 # A reasoning runaway is a _TruncatedResponse, so it has to be
                 # counted here, before the truncation branch treats it as one
@@ -4221,7 +4294,7 @@ def _continue_truncated(
             return parsed, observed
         _attempt += 1
     except TruncationBreakerError as exc:
-        if _strict_send_audit_failed(_audit_scope):
+        if _blocking_send_audit_failed(_audit_scope):
             raise
         # Retain this invocation's observations, not the run-wide event count.
         if ledger is not None and ledger.usage is not None:
@@ -4232,7 +4305,7 @@ def _continue_truncated(
     except (ProviderRefusalError, AuditPersistenceError, SendDeadlineError):
         raise
     except LLMInvokeError as exc:
-        if _strict_send_audit_failed(_audit_scope):
+        if _blocking_send_audit_failed(_audit_scope):
             raise
         # A second reasoning runaway is a decision, not a failed attempt: the
         # per-attempt handler already counted it and attached the usage.
@@ -4373,7 +4446,7 @@ def _retry_with_more_headroom(
     except TruncationBreakerError:
         raise
     except LLMInvokeError as exc:
-        if isinstance(exc, (AuditPersistenceError, SendDeadlineError)) or _strict_send_audit_failed(
+        if isinstance(exc, (AuditPersistenceError, SendDeadlineError)) or _blocking_send_audit_failed(
             _audit_scope
         ):
             raise
@@ -4660,7 +4733,7 @@ def _invoke_api(
                     retryable=retry_timeout,
                 ) from exc
         except LLMInvokeError as exc:
-            if isinstance(exc, SendDeadlineError) or _strict_send_audit_failed(_audit_scope):
+            if isinstance(exc, SendDeadlineError) or _blocking_send_audit_failed(_audit_scope):
                 raise
             # Ordinary syntax-correction failures include the first response
             # once. Strict/control exits above retain the raw primary fields.
@@ -4716,7 +4789,7 @@ def _invoke_api(
                 except TruncationBreakerError as tripped:
                     raise ledger.finish(tripped, final=True) from None
                 except ProviderRefusalError as refused:
-                    if _strict_send_audit_failed(_audit_scope):
+                    if _blocking_send_audit_failed(_audit_scope):
                         raise
                     # The refusal carries only its own reply. The ledger holds
                     # every reply before it, each recorded once.
@@ -4727,7 +4800,7 @@ def _invoke_api(
                 except (AuditPersistenceError, SendDeadlineError):
                     raise
                 except LLMInvokeError as spent:
-                    if _strict_send_audit_failed(_audit_scope):
+                    if _blocking_send_audit_failed(_audit_scope):
                         raise
                     # A second runaway raised by the continuation already
                     # carries the call's recorded total. Settling it again
@@ -4790,7 +4863,7 @@ def _invoke_api(
                             ledger=ledger,
                         )
                     except ProviderRefusalError as refused:
-                        if _strict_send_audit_failed(_audit_scope):
+                        if _blocking_send_audit_failed(_audit_scope):
                             raise
                         # The ledger already holds every reply before this
                         # refusal. Adding the spent error's usage on top
@@ -4922,8 +4995,12 @@ def _send_audit_scope(host, backend):
     return SendAuditScope(host)
 
 
-def _strict_send_audit_failed(scope):
-    return scope is not None and scope.strict and scope.disabled
+def _blocking_send_audit_failed(scope):
+    if scope is None:
+        return False
+    if _OPENAI_POST_BUDGET.get() is not None:
+        return scope.disabled or getattr(scope.host, "failed", False) is True
+    return scope.strict and scope.disabled
 
 
 def _invoke_openai(
@@ -4956,6 +5033,7 @@ def _invoke_openai(
         backend_name=backend.name,
         model=backend.model,
         read_with_deadline=_read_with_deadline,
+        post_budget=_OPENAI_POST_BUDGET.get(),
     )
     primary = result = None
     try:
@@ -5057,11 +5135,16 @@ def _invoke_openai_impl(
                 )
                 resp_data = _parse_response_body(raw, backend.name)
     except urllib.error.HTTPError as exc:
+        budget = _OPENAI_POST_BUDGET.get()
         if _audit_transport is not None:
             try:
                 wire_capture = _audit_transport.response_capture(exc)
             except BaseException:  # noqa: BLE001 - HTTP failure remains primary
                 wire_capture = None
+        if _audit_transport is not None and budget is not None:
+            # A status permits recovery only after this response has actually
+            # been read through the audit capture. A cut body cannot re-arm it.
+            budget.retry_503 = False
         if wire_capture is None:
             if _audit_transport is None:
                 # Only the head is ever shown in the error message; a bare
@@ -5082,9 +5165,12 @@ def _invoke_openai_impl(
                 # Status and Retry-After were already observed. A secondary
                 # error-body read must not erase that primary HTTP failure.
                 body_bytes = b"[response body unavailable]"
+            else:
+                if _audit_transport is not None and budget is not None:
+                    budget.retry_503 = exc.code == 503
         body_excerpt = body_bytes.decode("utf-8", errors="replace")[:200]
         retry_after = _parse_retry_after(exc.headers)
-        retryable = exc.code in RETRYABLE_HTTP_STATUSES
+        retryable = budget.retry_503 if budget is not None else exc.code in RETRYABLE_HTTP_STATUSES
         raise LLMInvokeError(
             _format_error_message(backend.name, exc.code, body_excerpt),
             exit_code=exc.code,
@@ -5094,7 +5180,7 @@ def _invoke_openai_impl(
     except urllib.error.URLError as exc:
         raise LLMInvokeError(
             "URLError from %s backend: %s" % (backend.name, exc.reason),
-            retryable=True,
+            retryable=_OPENAI_POST_BUDGET.get() is None,
             # A URLError wrapping a TimeoutError is a connect-phase
             # timeout (black-holed host): keep it retryable like any
             # conn error, but flag is_timeout so failure classifiers
@@ -5110,7 +5196,7 @@ def _invoke_openai_impl(
         # as a reset socket, and it is not an OSError subclass.
         raise LLMInvokeError(
             "connection error from %s backend: %s" % (backend.name, exc),
-            retryable=True,
+            retryable=_OPENAI_POST_BUDGET.get() is None,
             kind="conn",
         ) from exc
 
