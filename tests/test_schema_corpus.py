@@ -293,6 +293,39 @@ def test_valid_extra_field_tolerated() -> None:
     assert _loader_accepts(yaml_text) is True
 
 
+@pytest.mark.parametrize(
+    ("backend_type", "api_format", "limit", "valid"),
+    [
+        pytest.param("api", "openai", None, True, id="openai-null"),
+        pytest.param("api", "openai", 0, True, id="openai-zero"),
+        pytest.param("api", "openai", 1, True, id="openai-one"),
+        pytest.param("api", "openai", 3, True, id="openai-three"),
+        pytest.param("api", "openai", -1, False, id="negative"),
+        pytest.param("api", "openai", 4, False, id="over-limit"),
+        pytest.param("api", "openai", True, False, id="boolean"),
+        pytest.param("api", "openai", "1", False, id="string"),
+        pytest.param("api", "anthropic", 0, True, id="anthropic-zero"),
+        pytest.param("api", "anthropic", 1, False, id="anthropic-positive"),
+        pytest.param("api", "vertex", 0, True, id="vertex-zero"),
+        pytest.param("api", "vertex", 1, False, id="vertex-positive"),
+        pytest.param("cli", None, None, True, id="cli-null"),
+        pytest.param("cli", None, 0, False, id="cli-zero"),
+        pytest.param("cli", None, 1, False, id="cli-positive"),
+    ],
+)
+def test_openai_post_attempt_limit_schema_matches_loader(backend_type, api_format, limit, valid) -> None:
+    entry = {"type": backend_type, "openai_post_attempt_limit": limit}
+    if api_format is not None:
+        entry["format"] = api_format
+        if api_format == "vertex":
+            entry["project_id"] = "fixture-project"
+        else:
+            entry.update(base_url="http://127.0.0.1:9/v1", api_key_env="FIXTURE_KEY")
+    doc = {"backends": {"fixture": entry}}
+    assert Draft202012Validator(SCHEMA).is_valid(doc) is valid
+    assert _backends_accept(doc) is valid
+
+
 def test_schema_covers_every_parser_field() -> None:
     """Every backend field the loader reads is declared in backendEntry.
 

@@ -417,6 +417,11 @@ The bounded path does not follow redirects. It can retry only an HTTP
 
 This option does not enable host audit or change review policy by itself.
 
+An upgrade does not refresh a repository's existing
+`.code-forge/gate.schema.json`. If your editor uses that copy, update only the
+schema from the matching Forge package. Do not run `code-forge init --force` for
+a schema refresh: it can overwrite your existing `gate.yaml`.
+
 ### CLI Backend Fields
 
 | Field | Required | Description |

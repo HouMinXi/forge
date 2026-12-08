@@ -370,6 +370,13 @@
           "minimum": 0,
           "description": "Known maximum output token budget, including retries. For type=api only. Default 0 means unknown and disables automatic budget widening. A positive value must cover the selected initial cap and permits one wider retry only up to this limit."
         },
+        "openai_post_attempt_limit": {
+          "type": ["integer", "null"],
+          "minimum": 0,
+          "maximum": 3,
+          "description": "Maximum physical POST attempts per OpenAI Chat Completions invocation. API backends only. Omit, use null, or set 0 to keep existing behavior; 1 through 3 require format=openai.",
+          "$comment": "The loader also rejects integral floats such as 1.0; JSON Schema treats these as integers."
+        },
         "outcap_key": {
           "type": "string",
           "enum": ["max_tokens", "max_completion_tokens", ""],
@@ -432,6 +439,25 @@
         }
       },
       "allOf": [
+        {
+          "if": {
+            "properties": {"openai_post_attempt_limit": {"type": "integer"}},
+            "required": ["openai_post_attempt_limit"]
+          },
+          "then": {
+            "properties": {"type": {"const": "api"}}
+          }
+        },
+        {
+          "if": {
+            "properties": {"openai_post_attempt_limit": {"type": "integer", "minimum": 1}},
+            "required": ["openai_post_attempt_limit"]
+          },
+          "then": {
+            "properties": {"format": {"const": "openai"}},
+            "required": ["format"]
+          }
+        },
         {
           "if": {
             "properties": {"type": {"const": "api"}},
