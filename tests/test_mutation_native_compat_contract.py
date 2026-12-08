@@ -3949,3 +3949,44 @@ class TestRegisteredBinding:
         ):
             with pytest.raises(ValueError, match="config-mismatch"):
                 compat._map_registered_pytest_nodes(refused, nodes)
+
+    def test_registered_pytest_observes_and_restores_cache_prefix(self, compat, monkeypatch, tmp_path):
+        startup = str(tmp_path / "cache")
+        observed = str(tmp_path / "cache" / "call-000000")
+        monkeypatch.setattr(sys, "pycache_prefix", startup)
+        monkeypatch.setenv("PYTHONPYCACHEPREFIX", observed)
+        monkeypatch.setattr(
+            compat,
+            "_dispatch",
+            {
+                "controlled_input": {"expected_pycache_prefix": observed},
+                "registered_pytest_nodes": ("test_example.py::test_target",),
+                "evidence": str(tmp_path),
+                "name": "pytest-00",
+                "run_id": "run",
+                "slot": 0,
+            },
+        )
+
+        failure = RuntimeError("pytest failure")
+
+        def invoke(args, plugins):
+            assert sys.pycache_prefix == observed
+            if (tmp_path / "raise").exists():
+                raise failure
+            return 0
+
+        monkeypatch.setattr(pytest, "main", invoke)
+        compat._arm_pytest_hook()
+        try:
+            args = ["test_example.py::test_target"]
+            assert pytest.main(args) == 0
+            assert sys.pycache_prefix == startup
+            (tmp_path / "pytest-00.consumed").unlink()
+            (tmp_path / "raise").touch()
+            with pytest.raises(RuntimeError) as caught:
+                pytest.main(args)
+            assert caught.value is failure
+            assert sys.pycache_prefix == startup
+        finally:
+            compat._disarm_pytest_hook()

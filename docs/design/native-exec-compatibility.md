@@ -35,3 +35,9 @@ the exact writer-produced joined selector or individual declared selectors from
 the native runner, retains the recorder and unrelated arguments, and supplies
 the root for that mount. This does not apply to legacy or ordinary registered
 runs or change the native scheduler arguments.
+
+The registered scheduled pytest invocation uses its per-call bytecode cache
+prefix from before collection through session finish. The completion record
+must match the issued prefix, and the interpreter's previous prefix is restored
+after pytest returns or raises. The bound pytest assertion, not a particular
+integer return value, determines whether a failed mutant earns credit.

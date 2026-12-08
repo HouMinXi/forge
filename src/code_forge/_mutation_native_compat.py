@@ -1719,6 +1719,8 @@ def _controlled_proof(facts, *, run_id, target, prefix, version):
         "cache_mount",
         "session_exitstatus",
     }
+    if version == "1.1":
+        finish_keys.add("observed_pycache_prefix")
     if not isinstance(finish, dict) or set(finish) != finish_keys:
         return False
     if finish.get("contract_version") != version or finish.get("kind") != prefix + "-finish":
@@ -1744,6 +1746,8 @@ def _controlled_proof(facts, *, run_id, target, prefix, version):
     if not isinstance(finish_cache, dict) or set(finish_cache) != {"destination", "writable"}:
         return False
     if finish_cache != {"destination": cache_destination, "writable": True}:
+        return False
+    if version == "1.1" and finish.get("observed_pycache_prefix") != cache["path"]:
         return False
     return finish.get("session_exitstatus") == facts["exit_code"]
 
@@ -4172,18 +4176,17 @@ def _verify_native_child_course(*, descriptor, evidence_root: Path) -> dict:
     key = seal["inventory"]["key"]
     if set(receipts) != {"stats", "", "fail", key}:
         _refuse("incomplete", "stats, clean, fail and scheduled child must each be consumed once")
-    for mode, value in (("stats", 7), ("", 7), ("fail", None), (key, 8)):
-        receipt = receipts[mode][0]
-        expected = (
-            (None, "forced-fail", "MutmutProgrammaticFailException", 1)
-            if mode == "fail"
-            else (value, "returned", None, 0)
-        )
-        actual = tuple(
-            receipt.get(field) for field in ("value", "outcome", "exception_type", "returncode")
-        )
-        if any(not _typed_equal(a, b) for a, b in zip(actual, expected, strict=True)):
-            _refuse("incomplete", "native child did not produce the expected fixture outcome")
+    for mode, (receipt, _, _) in receipts.items():
+        value = receipt.get("value")
+        outcome = [receipt.get(field) for field in ("outcome", "exception_type", "returncode")]
+        if mode == "fail":
+            valid = value is None and _typed_equal(
+                outcome, ["forced-fail", "MutmutProgrammaticFailException", 1]
+            )
+        else:
+            valid = type(value) is int and _typed_equal(outcome, ["returned", None, 0])
+        if not valid:
+            _refuse("incomplete", "native child did not complete the required execution mode")
     facts = _native_call_facts(evidence_root, run_id=run["run_id"], key=key, exit_code=1, target=target)
     if facts is None or facts["lease_ref"] != receipts[key][1] or facts["slot"] != receipts[key][2]:
         _refuse("incomplete", "native scheduler and actual assertion do not match the waited child")
@@ -4717,7 +4720,7 @@ def _reconcile_departed_native_children(evidence_root: Path, *, launcher, baseli
             or child.get("effective_config_digest") is not None
             or child.get("native_mode_checks") != []
             or child.get("hits") != []
-            or not _typed_equal(child.get("value"), 7)
+            or type(child.get("value")) is not int
             or not _typed_equal(child.get("returncode"), 0)
             or not _typed_equal(verified.get("wait_returncode"), 0)
             or not _typed_equal(child.get("producer_pid"), verified.get("waited_child_pid"))
@@ -5265,6 +5268,8 @@ class _ObservedRunner:
                 "selected_node": selected_node,
                 "pytest_argv": list(controlled_spec["pytest_argv"]),
             }
+            if per_call_cache and not legacy_controlled:
+                controlled["expected_pycache_prefix"] = str(cache_path.resolve())
             if legacy_controlled:
                 declared_paths = {
                     "/input/" + row["nodeid"] for row in descriptor["declaration"]["tests"]
@@ -6098,12 +6103,19 @@ def _arm_pytest_hook():
                     after=len(supplied),
                     native_start_ref=current["native_start_ref"],
                 )
+        previous_prefix = sys.pycache_prefix
+        prefix = controlled.get("expected_pycache_prefix") if isinstance(controlled, Mapping) else None
         try:
+            if prefix is not None:
+                sys.pycache_prefix = prefix
             result = original(args, supplied)
         except BaseException as exc:
             if observer is not None and observer.course_events is not None:
                 observer.course_events.raised(exc)
             raise
+        finally:
+            if prefix is not None:
+                sys.pycache_prefix = previous_prefix
         if observer is not None:
             observer.publish(result)
         return result
@@ -6169,6 +6181,7 @@ class _CallReportPlugin:
         input_options = mounts.get(input_destination)
         cache_options = mounts.get(cache_destination)
         self.controlled_observation = {
+            "observed_pycache_prefix": sys.pycache_prefix,
             "module_file": str(Path(item.module.__file__).resolve()),
             "nodeid": item.nodeid,
             "input_mount": None
@@ -6311,6 +6324,11 @@ class _CallReportPlugin:
                 "cache_mount": observation.get("cache_mount"),
                 "session_exitstatus": int(exitstatus),
             }
+            if not legacy_controlled:
+                observed_prefix = observation.get("observed_pycache_prefix")
+                finish["observed_pycache_prefix"] = (
+                    observed_prefix if observed_prefix == sys.pycache_prefix else None
+                )
             finish_payload = json.dumps(finish, sort_keys=True).encode() + b"\n"
             finish_owner = (
                 "legacy-controlled-input-finish" if legacy_controlled else "controlled-input-finish"

@@ -34,7 +34,10 @@ def sha(blob):
 
 
 def line(src):
-    return test.decode().splitlines().index(src) + 1
+    [number] = [
+        number for number, text in enumerate(test.decode().splitlines(), 1) if text.startswith(src)
+    ]
+    return number
 
 
 node = "tests/test_exec_child.py::test_exec_child"
@@ -58,8 +61,8 @@ decl = {
             "target_source": "subject.py",
             "target_sha256": sha(subject),
             "import_alias": "skill_evolution_mutants",
-            "value_oracle_line": line('        assert completion["value"] == 7'),
-            "expected_fail_line": line("        assert value == 7"),
+            "value_oracle_line": line('        assert completion["value"] == '),
+            "expected_fail_line": line("        assert value == "),
         }
     ],
 }

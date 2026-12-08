@@ -1120,10 +1120,20 @@ class TestNativeExecCourse:
     def test_ra(self, tmp_path):
         native, env, assets = _route_inputs()
         fixture = assets / "forge85_ld/project"
-        for arm, script in (("value", "ra.py"), ("missing-file", "ra_missing.py")):
+        alternate = tmp_path / "alternate-fixture"
+        shutil.copytree(fixture, alternate)
+        subject = alternate / "subject.py"
+        subject.write_text(subject.read_text().replace("return 7", "return 17"))
+        test = alternate / "tests/test_exec_child.py"
+        test.write_text(test.read_text().replace("== 7", "== 17").replace('== "7"', '== "17"'))
+        for arm, script, case, original in (
+            ("value", "ra.py", fixture, 7),
+            ("different-value", "ra.py", alternate, 17),
+            ("missing-file", "ra_missing.py", fixture, 7),
+        ):
             root = tmp_path / arm
             root.mkdir()
-            _run_route(assets / "routes" / script, env, tmp_path, arm, root, fixture, native)
+            _run_route(assets / "routes" / script, env, tmp_path, arm, root, case, native)
             result = _read(root / "result.json")
             assert result["baseline"]["state"] == "passed"
             assert result["baseline"]["test_count"] == 1
@@ -1137,9 +1147,14 @@ class TestNativeExecCourse:
             assert _read(observed / "subject.py.meta")["exit_code_by_key"] == {_KEY: 1}
             child = _read(observed / "scheduled-observation.json")
             assert child["selector"] == _KEY and child["process_returncode"] == 0
-            assert child["receipt"]["value"] == 8
+            assert child["receipt"]["value"] == original + 1
             evidence_root = root / "state/runs/ra-arithmetic/native-evidence"
-            if arm == "value":
+            if arm != "missing-file":
+                [start] = list(evidence_root.glob("controlled-input-start-child-*.json"))
+                [finish] = list(evidence_root.glob("controlled-input-finish-child-*.json"))
+                prefix = _read(finish)["observed_pycache_prefix"]
+                assert prefix == _read(start)["cache"]["path"]
+                assert prefix.startswith("/cache/call-")
                 _assert_native_child_provenance(evidence_root, "registered")
             if arm == "missing-file":
                 assert (result["run_state"], result["reason_code"]) == (
@@ -1162,8 +1177,8 @@ class TestNativeExecCourse:
                 continue
             assert result["run_state"] == "complete" and mutant["normalized_status"] == "killed"
             assert not result["infrastructure_errors"]
-            _assert_value_failure(_read(observed / "scheduled-call-phase.json"))
-            assert (root / "fixture/subject.py").read_bytes() == (fixture / "subject.py").read_bytes()
+            _assert_value_failure(_read(observed / "scheduled-call-phase.json"), original=original)
+            assert (root / "fixture/subject.py").read_bytes() == (case / "subject.py").read_bytes()
             recovered = subprocess.run(
                 [
                     str(native),
@@ -1193,11 +1208,11 @@ def _read(path):
     return json.loads(path.read_bytes())
 
 
-def _assert_value_failure(call):
+def _assert_value_failure(call, *, original=7):
     assert (call["nodeid"], call["when"], call["selector"]) == (_NODE, "call", _KEY)
     assert (call["exception_type"], call["longrepr"]) == (
         "AssertionError",
-        "assert 8 == 7",
+        f"assert {original + 1} == {original}",
     )
 
 

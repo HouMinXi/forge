@@ -646,7 +646,7 @@ class NativeChildFixture:
             )
 
     def _complete_baseline_child(self, request_label, process, path, raw, receipt):
-        """Match the observed original return and actual wait to the issued request."""
+        """Match a completed original execution and its actual wait to the request."""
         import ast
         import hashlib
         from pathlib import PurePosixPath
@@ -704,7 +704,7 @@ class NativeChildFixture:
                     "role": "original",
                 }
             ],
-            "value": 7,
+            "value": receipt.get("value"),
             "outcome": "returned",
             "exception_type": None,
             "bootstrap_complete": True,
@@ -713,6 +713,7 @@ class NativeChildFixture:
         observed = dict(receipt)
         if (
             process.returncode != 0
+            or type(receipt.get("value")) is not int
             or type(observed.pop("pythonpath_present", None)) is not bool
             or not _typed_equal(observed, expected)
         ):

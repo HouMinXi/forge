@@ -25786,6 +25786,7 @@
     "tests/test_mutation_native_compat_contract.py::TestRegisteredBinding::test_exact_registered_nodes_only",
     "tests/test_mutation_native_compat_contract.py::TestRegisteredBinding::test_registered_bind_destinations_are_namespace_paths",
     "tests/test_mutation_native_compat_contract.py::TestRegisteredBinding::test_registered_environment_does_not_forward_ambient_input",
+    "tests/test_mutation_native_compat_contract.py::TestRegisteredBinding::test_registered_pytest_observes_and_restores_cache_prefix",
     "tests/test_mutation_native_compat_contract.py::TestRequestedSettings::test_binding_consumer_rejects_wrong_settings_digest_without_repair[settings-plus-LF]",
     "tests/test_mutation_native_compat_contract.py::TestRequestedSettings::test_binding_consumer_rejects_wrong_settings_digest_without_repair[whole-declaration]",
     "tests/test_mutation_native_compat_contract.py::TestRequestedSettings::test_canonical_member_known_answer_bytes_and_sha256",
