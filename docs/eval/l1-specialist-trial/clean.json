@@ -1,0 +1,17 @@
+{
+  "base": "def save(open_handle, write):\n    handle = open_handle()\n    try:\n        write(handle)\n    except OSError:\n        return \"retryable\", handle.close()\n    handle.close()\n    return \"saved\", None\n",
+  "callers": [
+    "CLI treats saved as a finished operation.",
+    "Background job retries only on retryable."
+  ],
+  "candidate": "def save(open_handle, write):\n    handle = open_handle()\n    try:\n        write(handle)\n    except OSError:\n        return \"retryable\", handle.close()\n    handle.close()\n    return \"saved\", None\n",
+  "contract": "A successful write returns saved. A write raising OSError returns retryable. Save owns the handle and closes it on either path. One write attempt is allowed.",
+  "diff": "",
+  "groups": {},
+  "results": {
+    "cleanup": [],
+    "failure": [],
+    "result": [],
+    "work": []
+  }
+}

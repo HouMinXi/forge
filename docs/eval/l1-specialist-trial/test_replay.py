@@ -1,0 +1,245 @@
+"""Process, artifact and manual-grouping controls for the offline trial."""
+
+import copy
+import errno
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+from pathlib import Path
+
+import replay
+
+
+def load(path):
+    return json.loads(path.read_bytes())
+
+
+def normalized(report):
+    return {key: value for key, value in report.items() if key != "run_id"}
+
+
+def wait_for(predicate, timeout=4):
+    deadline = time.monotonic() + timeout
+    while not predicate():
+        if time.monotonic() >= deadline:
+            raise AssertionError("the expected event did not arrive before the deadline")
+        time.sleep(0.005)
+
+
+class Rehearsal(unittest.TestCase):
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name)
+        self.fixture = load(replay.HERE / "regression.json")
+
+    def test_public_cli_artifacts_and_clean_control(self):
+        for fixture_name, group_count in (("regression", 2), ("clean", 0)):
+            output = self.root / fixture_name
+            args = [
+                sys.executable,
+                "-I",
+                "-B",
+                str(replay.HERE / "replay.py"),
+                "--fixture",
+                fixture_name,
+                "--output",
+                str(output),
+            ]
+            completed = subprocess.run(args, capture_output=True, timeout=10, check=True)
+            self.assertEqual(completed.stdout.decode().strip(), str(output / "report.json"))
+            report = load(output / "report.json")
+            plan = load(output / "plan.json")
+            self.assertTrue(report["complete"])
+            self.assertEqual(len(report["groups"]), group_count)
+            self.assertEqual(len(report["tasks"]), 4)
+            self.assertEqual({task["category"] for task in plan["tasks"]}, {"behavior", "resources"})
+            self.assertEqual(report["run_id"], plan["run_id"])
+            for task in plan["tasks"]:
+                prefix = task["task_id"]
+                receipt = load(output / f"{prefix}.receipt.json")
+                raw = (output / f"{prefix}.raw.json").read_bytes()
+                request = load(output / f"{prefix}.request.json")
+                self.assertNotIn("reply", request)
+                self.assertEqual(
+                    replay.digest(replay.encoded(request["packet"])), receipt["packet_digest"]
+                )
+                self.assertEqual(receipt["response_sha256"], replay.digest(raw))
+                self.assertEqual(request["identity"], replay.identity(plan, task))
+            if group_count:
+                self.assertEqual(len(report["groups"]["wrong-failure-status"]), 2)
+                self.assertEqual(len(report["groups"]["leaked-handle"]), 1)
+            prior = (output / "report.json").read_bytes()
+            rejected = subprocess.run(args, capture_output=True, timeout=10)
+            self.assertEqual(rejected.returncode, 2)
+            self.assertEqual((output / "report.json").read_bytes(), prior)
+
+    def test_overlap_and_reversed_actual_completion(self):
+        snapshots = {}
+        for control in ("forward", "reverse"):
+            output = self.root / control
+
+            def observe(stage, _workers, _ledger):
+                self.assertTrue((stage / "result.ready").exists())
+                self.assertTrue((stage / "failure.ready").exists())
+
+            snapshots[control] = normalized(
+                replay.run(output, self.fixture, control=control, after_publish=observe)
+            )
+            self.assertTrue(snapshots[control]["complete"])
+        self.assertEqual(snapshots["forward"], snapshots["reverse"])
+
+    def test_missing_never_started_and_empty_are_distinct(self):
+        output = self.root / "partial"
+        report = replay.run(output, self.fixture, omitted=("work",))
+        self.assertFalse(report["complete"])
+        outcomes = {row["task_id"]: row["outcome"] for row in report["tasks"]}
+        self.assertEqual(outcomes["work"], "not_started")
+        self.assertEqual(outcomes["result"], "no_findings")
+        self.assertIn("wrong-failure-status", report["groups"])
+        self.assertFalse((output / "work.receipt.json").exists())
+
+        plan = replay.plan_for(self.fixture)
+        ledger = replay.Ledger(plan, {})
+        ledger.start("work")
+        self.assertEqual(ledger.report()["tasks"][2]["outcome"], "missing")
+
+    def test_identity_evidence_rejection_and_duplicate(self):
+        plan = replay.plan_for(self.fixture)
+        ledger = replay.Ledger(plan, {})
+        task = plan["tasks"][1]
+        reply = {"identity": replay.identity(plan, task), "findings": self.fixture["results"]["failure"]}
+        ledger.start("failure")
+        variants = {"snapshot": "wrong", "packet_digest": "wrong", "attempt": True, "task_id": "work"}
+        for field, bad in variants.items():
+            with self.subTest(field=field):
+                altered = copy.deepcopy(reply)
+                altered["identity"][field] = bad
+                self.assertFalse(ledger.accept("failure", altered))
+        old = copy.deepcopy(reply)
+        old["identity"]["run_id"] = replay.plan_for(self.fixture)["run_id"]
+        self.assertFalse(ledger.accept("failure", old))
+        bad_quote = copy.deepcopy(reply)
+        bad_quote["findings"][0]["quote"] = "different"
+        self.assertFalse(ledger.accept("failure", bad_quote))
+        self.assertTrue(ledger.accept("failure", reply))
+        self.assertFalse(ledger.accept("failure", reply))
+        self.assertFalse(ledger.accept("work", reply))
+        self.assertEqual(len(ledger.report()["tasks"]), 4)
+
+    def test_late_valid_reply_cannot_change_external_report(self):
+        # Test via a separate reader process. It sees the atomic publication
+        # while the held worker still has not produced its response.
+        output = self.root / "late"
+        self.fixture["results"]["result"] = [
+            {**self.fixture["results"]["failure"][0], "id": "late"},
+        ]
+
+        def release(stage, workers, ledger):
+            path = output / "report.json"
+            before = subprocess.check_output(
+                [
+                    sys.executable,
+                    "-I",
+                    "-c",
+                    "import sys; print(open(sys.argv[1]).read(), end='')",
+                    str(path),
+                ],
+                timeout=3,
+            )
+            published = json.loads(before)
+            self.assertEqual(published["tasks"][0]["outcome"], "timeout")
+            self.assertEqual(published["tasks"][1]["outcome"], "findings")
+            self.assertIn("wrong-failure-status", published["groups"])
+            worker, answer, _ = workers["result"]
+            self.assertIsNone(worker.poll())
+            self.assertFalse(answer.exists())
+            (stage / "release-result").touch()
+            worker.wait(timeout=3)
+            received = load(answer)
+            eligibility = replay.Ledger(ledger.plan, ledger.assignments)
+            eligibility.start("result")
+            self.assertTrue(eligibility.accept("result", received))
+            self.assertFalse(ledger.accept("result", received))
+            self.assertEqual(ledger.report(), published)
+            self.assertEqual(path.read_bytes(), before)
+
+        replay.run(
+            output,
+            self.fixture,
+            control="hold",
+            timeout=1.5,
+            omitted=("work", "cleanup"),
+            after_publish=release,
+        )
+
+    def test_held_worker_reclaimed_and_subprocess_exits_without_release(self):
+        output = self.root / "shutdown"
+        stage_parent = self.root / "stage"
+        stage_parent.mkdir()
+        script = (
+            "import json,sys; from pathlib import Path;"
+            "sys.path.insert(0,sys.argv[1]); import replay;"
+            "fixture=json.loads((replay.HERE/'regression.json').read_bytes());"
+            "replay.run(Path(sys.argv[2]), fixture, control='hold', timeout=2,"
+            "staging_parent=Path(sys.argv[3]))"
+        )
+        command = subprocess.Popen(
+            [sys.executable, "-I", "-B", "-c", script, str(replay.HERE), str(output), str(stage_parent)]
+        )
+        try:
+
+            def ready():
+                return next(iter(stage_parent.glob("*/result.ready")), None)
+
+            wait_for(ready)
+            pid = int(ready().read_text())
+            self.assertEqual(command.wait(timeout=7), 0)
+            self.assertEqual(load(output / "report.json")["tasks"][0]["outcome"], "timeout")
+            self.assertFalse(list(stage_parent.iterdir()))
+            with self.assertRaises(ProcessLookupError) as error:
+                os.kill(pid, 0)
+            self.assertEqual(error.exception.errno, errno.ESRCH)
+        finally:
+            if command.poll() is None:
+                command.kill()
+                command.wait(timeout=2)
+
+    def test_two_independent_repairs_for_same_line(self):
+        source = self.fixture["candidate"]
+        variants = [
+            (source, ("saved", False)),
+            (
+                source.replace('return "saved", None', 'return "retryable", None', 1),
+                ("retryable", False),
+            ),
+            (
+                source.replace('return "saved", None', 'return "saved", handle.close()', 1),
+                ("saved", True),
+            ),
+            (self.fixture["base"], ("retryable", True)),
+        ]
+
+        class Handle:
+            closed = False
+
+            def close(self):
+                self.closed = True
+
+        def fail(_handle):
+            raise OSError("synthetic data unavailable")
+
+        for code, expected in variants:
+            scope = {}
+            exec(compile(code, "<repository-owned-fixture>", "exec"), scope)  # noqa: S102
+            handle = Handle()
+            status, _ = scope["save"](lambda handle=handle: handle, fail)
+            self.assertEqual((status, handle.closed), expected)
+
+
+if __name__ == "__main__":
+    unittest.main()
