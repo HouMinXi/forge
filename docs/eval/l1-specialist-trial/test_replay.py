@@ -34,6 +34,24 @@ def wait_for(predicate, timeout=4):
         time.sleep(0.005)
 
 
+def bounded_admission_clock(tick, staging_parent, wall_seconds=5):
+    """Fail the test, not the task, when its fake clock can no longer advance."""
+    wall_deadline = time.monotonic() + wall_seconds
+
+    def clock():
+        if time.monotonic() >= wall_deadline:
+            if not any(staging_parent.glob("*/accepted-failure")):
+                detail = "sibling failure was not accepted or its acceptance marker is missing"
+            elif not any(staging_parent.glob("*/result.answer.json")):
+                detail = "target result reply did not arrive"
+            else:
+                detail = "target result reply arrived but was not processed"
+            raise AssertionError(f"deadline test exceeded its wall-clock limit: {detail}")
+        return tick[0]
+
+    return clock
+
+
 class Rehearsal(unittest.TestCase):
     def setUp(self):
         temporary = tempfile.TemporaryDirectory()
@@ -375,6 +393,8 @@ class Rehearsal(unittest.TestCase):
             with self.subTest(read_finish=read_finish):
                 output = self.root / f"deadline-{read_finish}"
                 tick = [0.0]
+                staging = self.root / f"stage-{read_finish}"
+                staging.mkdir()
 
                 def read(path, *, tick=tick, read_finish=read_finish, output=output):
                     raw = read_bytes(path)
@@ -389,13 +409,57 @@ class Rehearsal(unittest.TestCase):
                         self.fixture,
                         control="reverse",
                         omitted=("work", "cleanup"),
-                        clock=lambda tick=tick: tick[0],
+                        staging_parent=staging,
+                        clock=bounded_admission_clock(tick, staging),
                     )
                 admitted = read_finish < 5
                 self.assertEqual(report["tasks"][0]["outcome"], "no_findings" if admitted else "timeout")
                 self.assertEqual((output / "result.receipt.json").exists(), admitted)
                 self.assertTrue((output / "result.raw.json").is_file())
                 self.assertIn("wrong-failure-status", report["groups"])
+
+    def test_deadline_watchdog_diagnoses_stalls_and_reaps_workers(self):
+        accept = replay.Ledger.accept
+        launch = replay.launch
+        for reject_sibling in (False, True):
+            with self.subTest(reject_sibling=reject_sibling):
+                output = self.root / f"watchdog-{reject_sibling}"
+                staging = self.root / f"watchdog-stage-{reject_sibling}"
+                staging.mkdir()
+                children = []
+
+                def observe_launch(*args, children=children):
+                    worker = launch(*args)
+                    children.append(worker)
+                    return worker
+
+                def accept_or_skip(ledger, key, reply, *, reject_sibling=reject_sibling, **kwargs):
+                    if reject_sibling and key == "failure":
+                        return False
+                    return accept(ledger, key, reply, **kwargs)
+
+                expected = (
+                    "sibling failure was not accepted"
+                    if reject_sibling
+                    else "target result reply did not arrive"
+                )
+                tick = [0.0]
+                with mock.patch.object(replay, "launch", side_effect=observe_launch):
+                    with mock.patch.object(replay.Ledger, "accept", accept_or_skip):
+                        with self.assertRaisesRegex(AssertionError, "wall-clock limit: " + expected):
+                            replay.run(
+                                output,
+                                self.fixture,
+                                control="reverse" if reject_sibling else "hold",
+                                omitted=("work", "cleanup"),
+                                clock=bounded_admission_clock(tick, staging, wall_seconds=2),
+                                staging_parent=staging,
+                            )
+                self.assertEqual(tick, [0.0])
+                self.assertEqual(len(children), 2)
+                self.assertTrue(all(child.returncode is not None for child in children))
+                self.assertFalse((output / "report.json").exists())
+                self.assertFalse(list(staging.iterdir()))
 
     def test_cancel_during_missing_reply_check_is_not_missing(self):
         launch = replay.launch
