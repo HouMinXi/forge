@@ -28,8 +28,36 @@ on that same line. An optional `--fixture clean` control finishes all checks
 with no findings. `complete` is execution accounting, not a code-review pass.
 An incomplete run exits 2 while preserving accepted findings. A worker that
 could not launch is reported as `not_started` with `reason: launch_failed`;
-it emits no request capture or completion receipt and does not stop its siblings. Each invocation
-has a fresh run ID; compare reports across runs after dropping that ID only.
+it emits no request capture or completion receipt and does not stop its
+siblings. A successfully exited worker with no valid reply is `missing`;
+a nonzero worker exit is `failed`. An applicable check with a valid empty
+reply is `no_findings`. An explicit `not_applicable` reply must give a reason;
+it completes the task without claiming a clean result. An explicit
+`insufficient_evidence` reply must also give a reason, but leaves the run
+incomplete. If required source or contract context is absent, or caller
+context for a behavior check is absent, the host records
+`insufficient_evidence` with `reason: context_incomplete` before starting that
+worker and lists the missing inputs. It does not invent a request or receipt.
+
+On Ctrl-C, running tasks without a terminal outcome become `cancelled`;
+tasks still waiting are `not_started`. The command publishes the terminal
+report, preserves already accepted findings, reaps its own workers, and
+exits 2. A reply may already be on disk when cancellation is observed, but it
+does not get a completion receipt unless it was accepted first. This is
+cooperative interruption, not crash or power-loss recovery. The POSIX
+process-group test also sends SIGINT to the coordinator and its workers,
+as a foreground terminal would.
+
+The task deadline is measured by the coordinator's monotonic clock, from
+launch to the final admission check after reading and validating the reply.
+At or after the deadline the reply cannot earn a receipt, even if the worker
+already exited; already-read bytes remain available for inspection. At
+terminal settlement, an already-observed cancellation takes precedence
+over timeout, failure, or a missing reply. Already-settled tasks are not
+reclassified.
+
+Each invocation has a fresh run ID; compare reports after dropping that ID
+only.
 
 Run the acceptance tests without a provider or third-party package:
 
@@ -43,6 +71,8 @@ snapshot/receipt mismatch, an otherwise identical reply from a different
 settings plan, plan-based accounting with a missing task or launch failure,
 terminal publication before a blocked worker returns, a valid late reply
 that cannot change the report, and bounded command exit and process
-reclamation when the worker is never released. Independent repair controls
+reclamation when the worker is never released. They also cover explicit
+abstentions, missing required caller context, worker failure and cancellation
+while a sibling has already completed. Independent repair controls
 show that fixing the status leaves the handle leak and vice versa. The two
 fixtures are already known and cannot be used for a blind comparison.

@@ -4,6 +4,7 @@ import argparse
 import hashlib
 import json
 import os
+import signal
 import subprocess
 import sys
 import tempfile
@@ -18,7 +19,8 @@ CHECKS = {
     "work": ("resources", "Repeated work and call counts; not return values."),
     "cleanup": ("resources", "Release acquired resources; not public status."),
 }
-COMPLETE = {"findings", "no_findings"}
+COMPLETE = {"findings", "no_findings", "not_applicable"}
+REPLY_ABSTENTIONS = {"not_applicable", "insufficient_evidence"}
 POLL = 0.005
 
 
@@ -39,7 +41,7 @@ def atomic_json(path, value):
 def plan_for(fixture, timeout=5.0):
     snapshot = {}
     for key in ("base", "candidate", "diff", "contract", "callers"):
-        snapshot[key] = fixture[key]
+        snapshot[key] = fixture.get(key)
     settings = {
         "provider": "offline-fixture",
         "concurrency": 2,
@@ -50,7 +52,20 @@ def plan_for(fixture, timeout=5.0):
     snapshot_id = digest(encoded(snapshot))
     tasks = []
     for key, (category, rule) in CHECKS.items():
-        packet = {"responsibility": rule, "evidence": snapshot}
+        missing = [
+            field
+            for field in ("base", "candidate", "diff", "contract")
+            if not isinstance(snapshot[field], str)
+            or (field in {"base", "candidate", "contract"} and not snapshot[field].strip())
+        ]
+        callers = snapshot["callers"]
+        if category == "behavior" and (
+            not isinstance(callers, list)
+            or not callers
+            or any(not isinstance(caller, str) or not caller.strip() for caller in callers)
+        ):
+            missing.append("callers")
+        packet = {"responsibility": rule, "evidence": snapshot, "missing_context": missing}
         tasks.append(
             {
                 "task_id": key,
@@ -110,7 +125,9 @@ def fake_worker(request_path, response_path, rendezvous, control):
         while not (rendezvous.joinpath(f"accepted-{dependency}").exists() or not_started(dependency)):
             time.sleep(POLL)
     canned = json.loads(rendezvous.joinpath("fake-results.json").read_bytes())
-    atomic_json(response_path, {"identity": request["identity"], "findings": canned[task]})
+    answer = canned[task]
+    payload = {"findings": answer} if isinstance(answer, list) else answer
+    atomic_json(response_path, {**payload, "identity": request["identity"]})
     return 0
 
 
@@ -122,14 +139,17 @@ class Ledger:
         self.started = set()
         self.launch_failed = set()
         self.terminal = {}
+        self.reasons = {}
         self.accepted = {}
         self.closed = False
 
     def start(self, key):
         self.started.add(key)
 
-    def accept(self, key, reply):
+    def accept(self, key, reply, *, stop_reason=None):
         if self.closed or key not in self.started or key in self.terminal or not isinstance(reply, dict):
+            return False
+        if self.tasks[key]["packet"]["missing_context"]:
             return False
         expected = identity(self.plan, self.tasks[key])
         claimed = reply.get("identity")
@@ -141,6 +161,25 @@ class Ledger:
             return False
         findings = reply.get("findings")
         if not isinstance(findings, list):
+            return False
+        if "outcome" in reply:
+            outcome = reply["outcome"]
+            if not isinstance(outcome, str) or outcome not in REPLY_ABSTENTIONS or findings:
+                return False
+            if set(reply) != {"identity", "findings", "outcome", "reason"}:
+                return False
+            reason = reply["reason"]
+            if not isinstance(reason, str) or not reason.strip():
+                return False
+            reason_to_stop = stop_reason() if stop_reason is not None else None
+            if reason_to_stop:
+                self.terminal[key] = reason_to_stop
+                return False
+            self.terminal[key] = outcome
+            self.accepted[key] = []
+            self.reasons[key] = reason
+            return True
+        if set(reply) != {"identity", "findings"}:
             return False
         seen = set()
         candidate = self.tasks[key]["packet"]["evidence"]["candidate"].splitlines()
@@ -162,6 +201,10 @@ class Ledger:
             ):
                 return False
             seen.add(observation_id)
+        reason_to_stop = stop_reason() if stop_reason is not None else None
+        if reason_to_stop:
+            self.terminal[key] = reason_to_stop
+            return False
         self.accepted[key] = findings
         self.terminal[key] = "findings" if findings else "no_findings"
         return True
@@ -175,6 +218,10 @@ class Ledger:
             row = {"task_id": key, "outcome": outcome}
             if key in self.launch_failed:
                 row["reason"] = "launch_failed"
+            if key in self.reasons:
+                row["reason"] = self.reasons[key]
+            if self.tasks[key]["packet"]["missing_context"]:
+                row["missing_context"] = self.tasks[key]["packet"]["missing_context"]
             rows.append(row)
             for finding in sorted(self.accepted.get(key, []), key=lambda row: row["id"]):
                 observation = f"{key}/{finding['id']}"
@@ -229,6 +276,8 @@ def run(
     omitted=(),
     staging_parent=None,
     after_publish=None,
+    cancel_requested=None,
+    clock=time.monotonic,
 ):
     """Run a fixed fake workload. Test controls are never selected by the public CLI."""
     output.mkdir(mode=0o700)
@@ -237,15 +286,28 @@ def run(
     ledger = Ledger(plan, fixture["groups"])
     workers = {}
     active = {}
-    pending = [task for task in plan["tasks"] if task["task_id"] not in omitted]
+    pending = []
+    for task in plan["tasks"]:
+        key = task["task_id"]
+        if task["packet"]["missing_context"]:
+            ledger.terminal[key] = "insufficient_evidence"
+            ledger.reasons[key] = "context_incomplete"
+        elif key not in omitted:
+            pending.append(task)
     with tempfile.TemporaryDirectory(prefix="specialist-", dir=staging_parent) as stage:
         staging = Path(stage)
         atomic_json(staging / "fake-results.json", fixture["results"])
-        for key in ledger.tasks.keys() & set(omitted):
+        for key in (ledger.tasks.keys() & set(omitted)) | ledger.terminal.keys():
             (staging / f"{key}.not-started").touch()
         try:
             while pending or active:
+                if cancel_requested is not None and cancel_requested():
+                    for key in active:
+                        ledger.terminal.setdefault(key, "cancelled")
+                    break
                 while pending and len(active) < plan["settings"]["concurrency"]:
+                    if cancel_requested is not None and cancel_requested():
+                        break
                     task = pending.pop(0)
                     key = task["task_id"]
                     request = staging / f"{key}.request.json"
@@ -257,13 +319,26 @@ def run(
                         ledger.launch_failed.add(key)
                         (staging / f"{key}.not-started").touch()
                         continue
-                    deadline = time.monotonic() + plan["settings"]["per_task_seconds"]
+                    deadline = clock() + plan["settings"]["per_task_seconds"]
                     workers[key] = active[key] = (worker, answer, deadline)
                     (output / request.name).write_bytes(request.read_bytes())
                     ledger.start(key)
+                if cancel_requested is not None and cancel_requested():
+                    for key in active:
+                        ledger.terminal.setdefault(key, "cancelled")
+                    break
                 for key, (worker, answer, deadline) in list(active.items()):
-                    if time.monotonic() >= deadline:
-                        ledger.terminal[key] = "timeout"
+
+                    def stop_reason(deadline=deadline):
+                        if cancel_requested is not None and cancel_requested():
+                            return "cancelled"
+                        return "timeout" if clock() >= deadline else None
+
+                    reason = stop_reason()
+                    if reason == "cancelled":
+                        break
+                    if reason == "timeout":
+                        ledger.terminal[key] = reason
                         # The test-only hold keeps this one child pending for external observation.
                         # It still occupies a physical slot; the public path always stops it here.
                         if not (key == "result" and control == "hold" and after_publish is not None):
@@ -275,7 +350,7 @@ def run(
                     elif worker.poll() is None:
                         continue
                     elif worker.returncode:
-                        ledger.terminal[key] = "failed"
+                        ledger.terminal[key] = stop_reason() or "failed"
                     elif answer.exists():
                         raw = answer.read_bytes()
                         (output / f"{key}.raw.json").write_bytes(raw)
@@ -283,7 +358,7 @@ def run(
                             reply = json.loads(raw)
                         except (UnicodeError, ValueError):
                             reply = None
-                        if ledger.accept(key, reply):
+                        if ledger.accept(key, reply, stop_reason=stop_reason):
                             atomic_json(
                                 output / f"{key}.receipt.json",
                                 {
@@ -293,6 +368,10 @@ def run(
                                 },
                             )
                             (staging / f"accepted-{key}").touch()
+                        elif key not in ledger.terminal:
+                            ledger.terminal[key] = stop_reason() or "missing"
+                    else:
+                        ledger.terminal[key] = stop_reason() or "missing"
                     active.pop(key)
                 if active:
                     time.sleep(POLL)
@@ -317,10 +396,19 @@ def main(argv=None):
     parser.add_argument("--fixture", choices=("regression", "clean"), default="regression")
     options = parser.parse_args(args)
     fixture = json.loads((HERE / f"{options.fixture}.json").read_bytes())
+    cancelled = False
+
+    def cancel(_signal, _frame):
+        nonlocal cancelled
+        cancelled = True
+
+    previous = signal.signal(signal.SIGINT, cancel)
     try:
-        report = run(options.output, fixture)
+        report = run(options.output, fixture, cancel_requested=lambda: cancelled)
     except FileExistsError:
         parser.exit(2, "Output directory already exists; choose a new one.\n")
+    finally:
+        signal.signal(signal.SIGINT, previous)
     print(options.output / "report.json")
     return 0 if report["complete"] else 2
 
