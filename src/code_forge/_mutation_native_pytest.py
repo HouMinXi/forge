@@ -276,8 +276,19 @@ class NativeChildFixture:
         self._child_count = events.child_count if events else 1
         self._concurrent = events.concurrent if events else False
 
+    def _require_matching_child_result(self, record):
+        from code_forge._mutation_native_compat import _typed_equal
+
+        if any(
+            not _typed_equal(prior[field], record[field])
+            for prior in self._completed
+            for field in ("value", "outcome", "hits")
+        ):
+            raise ValueError("child-pair-results-differ")
+
     def _commit_completion(self, request_label, record):
-        self._completed.append(record)
+        # The fixture returns records to callers; retain the validated values.
+        self._completed.append(copy.deepcopy(record))
         if len(self._completed) == self._child_count:
             self.requests[request_label] = self._completed[0]
 
@@ -520,6 +531,7 @@ class NativeChildFixture:
             record = self._complete_baseline_child(
                 request_label, process, path, raw, receipt, descriptor, descriptor_ref
             )
+            self._require_matching_child_result(record)
             self._record_wait(request_label, process, record, "validated-no-stats", [], event_ref)
             self._commit_completion(request_label, record)
             return record
@@ -625,12 +637,11 @@ class NativeChildFixture:
         ] != _observe_course_config(descriptor):
             raise ValueError("config-mismatch")
         _validate_dispatch_observations(receipt, descriptor)
+        self._require_matching_child_result(receipt)
         self._validated_for_delivery = True
         hits = receipt["hits"]
         delivered = []
         if len(self._completed) + 1 == self._child_count:
-            if any(not _typed_equal(prior["hits"], hits) for prior in self._completed):
-                raise ValueError("sequential-child-hits-differ")
             for hit in hits:
                 record_trampoline_hit(hit)
                 delivered.append(hit)

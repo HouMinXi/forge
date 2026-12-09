@@ -93,9 +93,11 @@ Set `"concurrent_children": 2` instead of `"sequential_children": 2`. The
 owner uses the same declared request label for both children but issues a
 separate `child_command` for each, starts both, and supplies `complete_child`
 with the exact respective waited `Popen` objects in issue order. The
-children may exit in either order. No hit is forwarded until two matched
-receipts are consumed. Missing, swapped or replayed receipts cannot give
-credit. Each child is tied to a distinct reserved producer, descriptor and
+children may exit in either order. The parent checks that both receipts agree
+on value, outcome, and hits before forwarding any hit or completing the
+pair. The baseline applies the same agreement check before completion.
+Missing, swapped, replayed, or inconsistent receipts cannot give credit.
+Each child is tied to a distinct reserved producer, descriptor and
 receipt; the host independently verifies the two registrations precede
 both consumption events. The single-child and sequential modes keep their
 original ordering constraints.

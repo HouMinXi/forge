@@ -4368,3 +4368,158 @@ def test_concurrent_child_bootstrap_checks_each_live_registration_independently(
     write(3, "request-consumed", 1)
     with _refused("protocol-invalid"):
         admitted(1)
+
+
+@pytest.mark.parametrize("concurrent", [False, True], ids=["sequential", "concurrent"])
+@pytest.mark.parametrize("baseline", [False, True], ids=["native-stats", "baseline"])
+@pytest.mark.parametrize("second_value", [17, 18], ids=["matching", "different"])
+def test_waited_pair_compares_results_before_forwarding_or_completion(
+    compat, tmp_path, monkeypatch, concurrent, baseline, second_value
+):
+    from types import SimpleNamespace
+
+    from mutmut.mutation import trampoline
+
+    from code_forge import _mutation_native_pytest as native
+
+    events, delivered = [], []
+    course = SimpleNamespace(
+        child_count=2, concurrent=concurrent, require_open_request=lambda *a, **kw: None
+    )
+    journal = SimpleNamespace(course_events=course, consume=lambda row, **kw: events.append(row))
+    target = tmp_path / "subject.py"
+    target.write_text("def value():\n    return 17\n", encoding="utf-8")
+    hits = [] if baseline else ["subject.x_value"]
+    config = {"dependency_tracking_depth": -1}
+    registration = {
+        "run_id": "pair",
+        "invocation_slot": 1,
+        "nodeid": "tests/test_subject.py::test_value",
+        "request_id": "answer",
+        "requested_settings_digest": "settings",
+        "producer_registry_ref": {},
+        "effective_ref": {"snapshot": {"fields": config}},
+    }
+    owner = native.NativeChildFixture(registration=registration, evidence=tmp_path, journal=journal)
+    monkeypatch.setattr(native, "record_trampoline_hit", delivered.append)
+    monkeypatch.setattr(trampoline, "get_mutant_under_test", lambda: "stats")
+    monkeypatch.setattr(compat, "_read_course_ref", lambda root, ref: ref)
+    monkeypatch.setattr(compat, "_verify_child_event", lambda *a, **kw: None)
+    monkeypatch.setattr(compat, "_check_generation_seal", lambda *a, **kw: None)
+    monkeypatch.setattr(compat, "_observe_course_config", lambda descriptor: "digest")
+
+    descriptors = {}
+
+    def decode(root, ref, *, name):
+        return descriptors[name]
+
+    monkeypatch.setattr(compat, "_decode_baseline_request", decode)
+    monkeypatch.setattr(compat, "_decode_native_request", decode)
+
+    def launch(ordinal, value):
+        producer = f"child-{ordinal:02d}"
+        argv = [sys.executable, "-I", "-B", "-c", f"assert {value} in (17, 18)"]
+        ref = {"name": producer}
+        shared = {
+            k: registration[k]
+            for k in ("run_id", "invocation_slot", "nodeid", "request_id", "requested_settings_digest")
+        }
+        digest = hashlib.sha256(target.read_bytes()).hexdigest()
+        descriptor = {
+            **shared,
+            "phase_kind": "baseline-child" if baseline else "child",
+            "child_producer_id": producer,
+            "child_producer_lease_ref": {},
+            "outside_cwd": str(tmp_path),
+            "project_root": str(tmp_path),
+            "target_source": target.name,
+            "target_sha256": digest,
+            "import_alias": "subject",
+            "native_mode": "stats",
+            "generation": {
+                "canonical": "subject.x_value",
+                "key": "subject.x_value__mutmut_1",
+                "bodies": {"x_value__mutmut_orig": [1, "original"]},
+                "relative": target.name,
+                "sha256": digest,
+            },
+            "generation_seal_ref": {},
+            "config_admission_ref": {},
+        }
+        descriptors[producer] = descriptor
+        owner._issued.append((argv, descriptor, ref))
+        with subprocess.Popen(argv, cwd=tmp_path) as process:
+            assert process.wait(timeout=10) == 0
+        mode = None if baseline else "stats"
+        receipt = {
+            **shared,
+            "version": 1,
+            "kind": "child-complete",
+            "producer_id": producer,
+            "producer_pid": process.pid,
+            "producer_ppid": os.getpid(),
+            "observed_parent_pid": os.getpid(),
+            "request_descriptor_ref": ref,
+            "bootstrap_complete": True,
+            "observed_cwd": str(tmp_path),
+            "observed_alias": "subject",
+            "observed_native_mode_pre_import": mode,
+            "observed_native_mode_at_completion": mode,
+            "native_mode_checks": [],
+            "pythonpath_present": False,
+            "dependency_depth": None if baseline else "-1",
+            "hits": hits,
+            "body_entries": [
+                {
+                    "function_name": "subject.value" if baseline else "subject.x_value",
+                    "source_relative_path": target.name,
+                    "source_sha256": digest,
+                    "first_line": 1,
+                    "role": "original",
+                }
+            ],
+            "effective_config_digest": None if baseline else "digest",
+            "value": value,
+            "outcome": "returned",
+            "exception_type": None,
+            "returncode": 0,
+        }
+        if baseline:
+            receipt["phase_kind"] = "baseline"
+        else:
+            receipt.update(
+                observed_selector="stats",
+                config_readback=config,
+                config_admission_ref={},
+                native_mode_checks=[
+                    {"function_name": "subject.x_value", "observed_mode": "stats", "body_index": 0}
+                ],
+            )
+        (tmp_path / f"child-complete-{producer}-child-000000.json").write_bytes(
+            compat._json_bytes(receipt) + b"\n"
+        )
+        return process
+
+    first = launch(1, 17)
+    if concurrent:
+        second = launch(2, second_value)
+    first_record = owner.complete_child("answer", process=first)
+    assert first_record["recorder_calls"] == 0
+    first_record["value"] = 18  # A caller's returned dict is not the validated first receipt.
+    assert not owner.requests and not delivered
+    if not concurrent:
+        second = launch(2, second_value)
+    if second_value != 17:
+        with pytest.raises(ValueError, match="child-pair-results-differ"):
+            owner.complete_child("answer", process=second)
+        assert not delivered and not owner.requests
+        assert len(owner._completed) == 1
+        assert [row["state"] for row in events] == ["validated-no-stats", "rejected"]
+        assert not events[-1]["merged_hits"]
+        assert not (tmp_path / "request-consumed-child-02-child-000000.json").exists()
+    else:
+        assert owner.complete_child("answer", process=second)["recorder_calls"] == len(hits)
+        assert owner.read_completion("answer")["value"] == 17
+        assert delivered == hits
+        assert len(events) == 2
+        assert events[-1]["state"] == ("validated-no-stats" if baseline else "merged")
