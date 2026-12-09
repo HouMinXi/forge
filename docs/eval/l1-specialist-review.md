@@ -5,7 +5,7 @@ Proposed; no quality result is claimed. See the [design roadmap](../design/l1-sp
 ## Closing criteria for #652
 
 - [ ] Provide one documented, repeatable offline command for the fixed two-category, four-check trial from frozen inputs. A reviewer can inspect the frozen task plan, raw results, experimental receipts, and externally readable terminal report. These minimum artifacts belong to the first slice; richer evidence packaging and reporting can follow.
-- [ ] Reconcile the terminal report against every task in the frozen plan, not just received receipts. If B has a finding and planned task C never starts, retain B's finding, show C as not started, and mark the run incomplete.
+- [ ] Use the frozen plan as the roster for the terminal report: include exactly one final entry per planned task ID, even when no valid receipt arrives. Distinguish a task that never started, a task that started but has no valid result or more specific recorded outcome, and a task that completed with no findings. Rejected, duplicate, or wrong-snapshot receipts must not satisfy a planned task or add report entries. For example, if B completes with a finding and planned task C never starts, retain B's finding, show C as not started, and mark the run incomplete.
 - [ ] Pass the offline acceptance checks below, including timeout, late replies, bounded command exit, and worker resource reclamation. Verify that opting out leaves the legacy path unchanged and emits no experimental receipts.
 
 Close #652 when these offline deliverables and checks are verified. Replacing the legacy passes, proving a bug-finding gain, expanding the catalog, and enabling production are not closing criteria. Track blind evaluation separately; neither it nor rollout approval blocks this issue.
