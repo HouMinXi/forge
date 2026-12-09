@@ -146,7 +146,7 @@ class Ledger:
     def start(self, key):
         self.started.add(key)
 
-    def accept(self, key, reply, *, cancel_requested=None):
+    def accept(self, key, reply, *, stop_reason=None):
         if self.closed or key not in self.started or key in self.terminal or not isinstance(reply, dict):
             return False
         if self.tasks[key]["packet"]["missing_context"]:
@@ -171,7 +171,9 @@ class Ledger:
             reason = reply["reason"]
             if not isinstance(reason, str) or not reason.strip():
                 return False
-            if cancel_requested is not None and cancel_requested():
+            reason_to_stop = stop_reason() if stop_reason is not None else None
+            if reason_to_stop:
+                self.terminal[key] = reason_to_stop
                 return False
             self.terminal[key] = outcome
             self.accepted[key] = []
@@ -199,7 +201,9 @@ class Ledger:
             ):
                 return False
             seen.add(observation_id)
-        if cancel_requested is not None and cancel_requested():
+        reason_to_stop = stop_reason() if stop_reason is not None else None
+        if reason_to_stop:
+            self.terminal[key] = reason_to_stop
             return False
         self.accepted[key] = findings
         self.terminal[key] = "findings" if findings else "no_findings"
@@ -273,6 +277,7 @@ def run(
     staging_parent=None,
     after_publish=None,
     cancel_requested=None,
+    clock=time.monotonic,
 ):
     """Run a fixed fake workload. Test controls are never selected by the public CLI."""
     output.mkdir(mode=0o700)
@@ -298,7 +303,7 @@ def run(
             while pending or active:
                 if cancel_requested is not None and cancel_requested():
                     for key in active:
-                        ledger.terminal[key] = "cancelled"
+                        ledger.terminal.setdefault(key, "cancelled")
                     break
                 while pending and len(active) < plan["settings"]["concurrency"]:
                     if cancel_requested is not None and cancel_requested():
@@ -314,19 +319,26 @@ def run(
                         ledger.launch_failed.add(key)
                         (staging / f"{key}.not-started").touch()
                         continue
-                    deadline = time.monotonic() + plan["settings"]["per_task_seconds"]
+                    deadline = clock() + plan["settings"]["per_task_seconds"]
                     workers[key] = active[key] = (worker, answer, deadline)
                     (output / request.name).write_bytes(request.read_bytes())
                     ledger.start(key)
                 if cancel_requested is not None and cancel_requested():
                     for key in active:
-                        ledger.terminal[key] = "cancelled"
+                        ledger.terminal.setdefault(key, "cancelled")
                     break
                 for key, (worker, answer, deadline) in list(active.items()):
-                    if cancel_requested is not None and cancel_requested():
+
+                    def stop_reason(deadline=deadline):
+                        if cancel_requested is not None and cancel_requested():
+                            return "cancelled"
+                        return "timeout" if clock() >= deadline else None
+
+                    reason = stop_reason()
+                    if reason == "cancelled":
                         break
-                    if time.monotonic() >= deadline:
-                        ledger.terminal[key] = "timeout"
+                    if reason == "timeout":
+                        ledger.terminal[key] = reason
                         # The test-only hold keeps this one child pending for external observation.
                         # It still occupies a physical slot; the public path always stops it here.
                         if not (key == "result" and control == "hold" and after_publish is not None):
@@ -338,7 +350,7 @@ def run(
                     elif worker.poll() is None:
                         continue
                     elif worker.returncode:
-                        ledger.terminal[key] = "failed"
+                        ledger.terminal[key] = stop_reason() or "failed"
                     elif answer.exists():
                         raw = answer.read_bytes()
                         (output / f"{key}.raw.json").write_bytes(raw)
@@ -346,7 +358,7 @@ def run(
                             reply = json.loads(raw)
                         except (UnicodeError, ValueError):
                             reply = None
-                        if ledger.accept(key, reply, cancel_requested=cancel_requested):
+                        if ledger.accept(key, reply, stop_reason=stop_reason):
                             atomic_json(
                                 output / f"{key}.receipt.json",
                                 {
@@ -356,9 +368,10 @@ def run(
                                 },
                             )
                             (staging / f"accepted-{key}").touch()
-                        elif cancel_requested is not None and cancel_requested():
-                            # Leave the task active so the coordinator marks it cancelled.
-                            break
+                        elif key not in ledger.terminal:
+                            ledger.terminal[key] = stop_reason() or "missing"
+                    else:
+                        ledger.terminal[key] = stop_reason() or "missing"
                     active.pop(key)
                 if active:
                     time.sleep(POLL)

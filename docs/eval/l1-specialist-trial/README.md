@@ -44,7 +44,18 @@ tasks still waiting are `not_started`. The command publishes the terminal
 report, preserves already accepted findings, reaps its own workers, and
 exits 2. A reply may already be on disk when cancellation is observed, but it
 does not get a completion receipt unless it was accepted first. This is
-cooperative interruption, not crash or power-loss recovery.
+cooperative interruption, not crash or power-loss recovery. The POSIX
+process-group test also sends SIGINT to the coordinator and its workers,
+as a foreground terminal would.
+
+The task deadline is measured by the coordinator's monotonic clock, from
+launch to the final admission check after reading and validating the reply.
+At or after the deadline the reply cannot earn a receipt, even if the worker
+already exited; already-read bytes remain available for inspection. At
+terminal settlement, an already-observed cancellation takes precedence
+over timeout, failure, or a missing reply. Already-settled tasks are not
+reclassified.
+
 Each invocation has a fresh run ID; compare reports after dropping that ID
 only.
 

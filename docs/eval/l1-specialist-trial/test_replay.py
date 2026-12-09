@@ -369,6 +369,118 @@ class Rehearsal(unittest.TestCase):
                 self.assertTrue((output / "result.raw.json").is_file())
                 self.assertIn("wrong-failure-status", report["groups"])
 
+    def test_reply_crossing_host_deadline_is_not_admitted(self):
+        read_bytes = Path.read_bytes
+        for read_finish in (4.9, 5.0, 5.1):
+            with self.subTest(read_finish=read_finish):
+                output = self.root / f"deadline-{read_finish}"
+                tick = [0.0]
+
+                def read(path, *, tick=tick, read_finish=read_finish, output=output):
+                    raw = read_bytes(path)
+                    if path.name == "result.answer.json":
+                        self.assertTrue((output / "failure.receipt.json").is_file())
+                        tick[0] = read_finish
+                    return raw
+
+                with mock.patch.object(Path, "read_bytes", read):
+                    report = replay.run(
+                        output,
+                        self.fixture,
+                        control="reverse",
+                        omitted=("work", "cleanup"),
+                        clock=lambda tick=tick: tick[0],
+                    )
+                admitted = read_finish < 5
+                self.assertEqual(report["tasks"][0]["outcome"], "no_findings" if admitted else "timeout")
+                self.assertEqual((output / "result.receipt.json").exists(), admitted)
+                self.assertTrue((output / "result.raw.json").is_file())
+                self.assertIn("wrong-failure-status", report["groups"])
+
+    def test_cancel_during_missing_reply_check_is_not_missing(self):
+        launch = replay.launch
+        exists = Path.exists
+
+        def exit_without_reply(request, answer, staging, control):
+            if request.name != "cleanup.request.json":
+                return launch(request, answer, staging, control)
+            worker = subprocess.Popen([sys.executable, "-I", "-B", "-c", "pass"])
+            poll = worker.poll
+
+            def poll_after_finding():
+                return poll() if (staging / "accepted-failure").exists() else None
+
+            worker.poll = poll_after_finding
+            return worker
+
+        for interrupt in (False, True):
+            with self.subTest(interrupt=interrupt):
+                output = self.root / f"no-reply-{interrupt}"
+
+                def check(path, *, interrupt=interrupt):
+                    if interrupt and path.name == "cleanup.answer.json":
+                        os.kill(os.getpid(), signal.SIGINT)
+                    return exists(path)
+
+                with mock.patch.object(replay, "launch", side_effect=exit_without_reply):
+                    with mock.patch.object(Path, "exists", check):
+                        with contextlib.redirect_stdout(io.StringIO()):
+                            self.assertEqual(replay.main(["--output", str(output)]), 2)
+                report = load(output / "report.json")
+                self.assertEqual(report["tasks"][-1]["outcome"], "cancelled" if interrupt else "missing")
+                self.assertFalse((output / "cleanup.receipt.json").exists())
+                self.assertIn("wrong-failure-status", report["groups"])
+
+    @unittest.skipUnless(os.name == "posix", "requires POSIX process groups")
+    def test_terminal_style_group_sigint_reaps_in_flight_children(self):
+        output = self.root / "group"
+        staging = self.root / "group-stage"
+        staging.mkdir()
+        script = """
+import sys
+from pathlib import Path
+sys.path.insert(0, sys.argv[1])
+import replay
+run = replay.run
+def controlled(output, fixture, **kwargs):
+    return run(output, fixture, control="hold", timeout=10,
+               omitted=("work", "cleanup"), staging_parent=Path(sys.argv[3]), **kwargs)
+replay.run = controlled
+raise SystemExit(replay.main(["--output", sys.argv[2]]))
+"""
+        parent = subprocess.Popen(
+            [sys.executable, "-I", "-B", "-c", script, str(replay.HERE), str(output), str(staging)],
+            start_new_session=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+        )
+        try:
+            wait_for((output / "failure.receipt.json").is_file)
+            ready = list(staging.glob("*/result.ready"))
+            self.assertEqual(len(ready), 1)
+            worker = int(ready[0].read_text())
+            sibling = int(ready[0].with_name("failure.ready").read_text())
+            self.assertEqual(os.getpgid(worker), parent.pid)
+            os.killpg(parent.pid, signal.SIGINT)
+            stdout, stderr = parent.communicate(timeout=5)
+            self.assertEqual(parent.returncode, 2, stderr.decode())
+            self.assertEqual(stdout.decode().strip(), str(output / "report.json"))
+            report = load(output / "report.json")
+            self.assertEqual(
+                [row["outcome"] for row in report["tasks"]],
+                ["cancelled", "findings", "not_started", "not_started"],
+            )
+            self.assertIn("wrong-failure-status", report["groups"])
+            self.assertFalse((output / "result.receipt.json").exists())
+            self.assertFalse(list(staging.iterdir()))
+            for pid in (worker, sibling):
+                with self.assertRaises(ProcessLookupError):
+                    os.kill(pid, 0)
+        finally:
+            if parent.poll() is None:
+                os.killpg(parent.pid, signal.SIGKILL)
+                parent.wait(timeout=2)
+
     def test_late_valid_reply_cannot_change_external_report(self):
         # Test via a separate reader process. It sees the atomic publication
         # while the held worker still has not produced its response.
