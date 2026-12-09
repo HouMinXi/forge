@@ -75,9 +75,10 @@ def identity(plan, task):
     return {
         "version": 1,
         "run_id": plan["run_id"],
+        "plan_id": plan["plan_id"],
         "snapshot": plan["snapshot"],
         **{k: task[k] for k in ("task_id", "check_id", "check_version", "packet_digest")},
-        "provider": "offline-fixture",
+        "provider": plan["settings"]["provider"],
         "attempt": 1,
     }
 
@@ -88,9 +89,16 @@ def fake_worker(request_path, response_path, rendezvous, control):
         return 1
     task = request["identity"]["task_id"]
     rendezvous.joinpath(f"{task}.ready").write_text(str(os.getpid()))
+
+    def not_started(key):
+        return rendezvous.joinpath(f"{key}.not-started").exists()
+
     if task in {"result", "failure"}:
-        # Neither of the first pair can reply before both have arrived.
-        while not all(rendezvous.joinpath(f"{key}.ready").exists() for key in ("result", "failure")):
+        # Wait for both workers, or for an explicit never-started peer.
+        while not all(
+            rendezvous.joinpath(f"{key}.ready").exists() or not_started(key)
+            for key in ("result", "failure")
+        ):
             time.sleep(POLL)
     if control == "hold" and task == "result":
         while not rendezvous.joinpath("release-result").exists():
@@ -99,7 +107,7 @@ def fake_worker(request_path, response_path, rendezvous, control):
         (control, task)
     )
     if dependency:
-        while not rendezvous.joinpath(f"accepted-{dependency}").exists():
+        while not (rendezvous.joinpath(f"accepted-{dependency}").exists() or not_started(dependency)):
             time.sleep(POLL)
     canned = json.loads(rendezvous.joinpath("fake-results.json").read_bytes())
     atomic_json(response_path, {"identity": request["identity"], "findings": canned[task]})
@@ -112,6 +120,7 @@ class Ledger:
         self.tasks = {task["task_id"]: task for task in plan["tasks"]}
         self.assignments = assignments
         self.started = set()
+        self.launch_failed = set()
         self.terminal = {}
         self.accepted = {}
         self.closed = False
@@ -163,7 +172,10 @@ class Ledger:
         groups = {}
         for key in self.tasks:
             outcome = self.terminal.get(key, "missing" if key in self.started else "not_started")
-            rows.append({"task_id": key, "outcome": outcome})
+            row = {"task_id": key, "outcome": outcome}
+            if key in self.launch_failed:
+                row["reason"] = "launch_failed"
+            rows.append(row)
             for finding in sorted(self.accepted.get(key, []), key=lambda row: row["id"]):
                 observation = f"{key}/{finding['id']}"
                 # Only pre-recorded human decisions merge observations. No heuristic inference.
@@ -172,6 +184,7 @@ class Ledger:
         return {
             "version": 1,
             "run_id": self.plan["run_id"],
+            "plan_id": self.plan["plan_id"],
             "snapshot": self.plan["snapshot"],
             "complete": all(row["outcome"] in COMPLETE for row in rows),
             "tasks": rows,
@@ -179,11 +192,7 @@ class Ledger:
         }
 
 
-def launch(key, plan, task, staging, control):
-    request = staging / f"{key}.request.json"
-    answer = staging / f"{key}.answer.json"
-    call = identity(plan, task)
-    atomic_json(request, {"identity": call, "packet": task["packet"]})
+def launch(request, answer, staging, control):
     worker = subprocess.Popen(
         [
             sys.executable,
@@ -200,7 +209,7 @@ def launch(key, plan, task, staging, control):
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,
     )
-    return worker, answer
+    return worker
 
 
 def stop_workers(workers):
@@ -232,16 +241,25 @@ def run(
     with tempfile.TemporaryDirectory(prefix="specialist-", dir=staging_parent) as stage:
         staging = Path(stage)
         atomic_json(staging / "fake-results.json", fixture["results"])
+        for key in ledger.tasks.keys() & set(omitted):
+            (staging / f"{key}.not-started").touch()
         try:
             while pending or active:
                 while pending and len(active) < plan["settings"]["concurrency"]:
                     task = pending.pop(0)
                     key = task["task_id"]
-                    worker, answer = launch(key, plan, task, staging, control)
-                    workers[key] = active[key] = (worker, answer, time.monotonic() + timeout)
-                    (output / f"{key}.request.json").write_bytes(
-                        (staging / f"{key}.request.json").read_bytes()
-                    )
+                    request = staging / f"{key}.request.json"
+                    answer = staging / f"{key}.answer.json"
+                    atomic_json(request, {"identity": identity(plan, task), "packet": task["packet"]})
+                    try:
+                        worker = launch(request, answer, staging, control)
+                    except OSError:
+                        ledger.launch_failed.add(key)
+                        (staging / f"{key}.not-started").touch()
+                        continue
+                    deadline = time.monotonic() + plan["settings"]["per_task_seconds"]
+                    workers[key] = active[key] = (worker, answer, deadline)
+                    (output / request.name).write_bytes(request.read_bytes())
                     ledger.start(key)
                 for key, (worker, answer, deadline) in list(active.items()):
                     if time.monotonic() >= deadline:

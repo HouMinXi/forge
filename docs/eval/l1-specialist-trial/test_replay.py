@@ -1,7 +1,9 @@
 """Process, artifact and manual-grouping controls for the offline trial."""
 
+import contextlib
 import copy
 import errno
+import io
 import json
 import os
 import subprocess
@@ -10,6 +12,7 @@ import tempfile
 import time
 import unittest
 from pathlib import Path
+from unittest import mock
 
 import replay
 
@@ -59,6 +62,7 @@ class Rehearsal(unittest.TestCase):
             self.assertEqual(len(report["tasks"]), 4)
             self.assertEqual({task["category"] for task in plan["tasks"]}, {"behavior", "resources"})
             self.assertEqual(report["run_id"], plan["run_id"])
+            self.assertEqual(report["plan_id"], plan["plan_id"])
             for task in plan["tasks"]:
                 prefix = task["task_id"]
                 receipt = load(output / f"{prefix}.receipt.json")
@@ -70,6 +74,10 @@ class Rehearsal(unittest.TestCase):
                 )
                 self.assertEqual(receipt["response_sha256"], replay.digest(raw))
                 self.assertEqual(request["identity"], replay.identity(plan, task))
+                self.assertEqual(json.loads(raw)["identity"], request["identity"])
+                for field, value in request["identity"].items():
+                    self.assertEqual(receipt[field], value)
+                self.assertEqual(receipt["plan_id"], plan["plan_id"])
             if group_count:
                 self.assertEqual(len(report["groups"]["wrong-failure-status"]), 2)
                 self.assertEqual(len(report["groups"]["leaked-handle"]), 1)
@@ -107,6 +115,77 @@ class Rehearsal(unittest.TestCase):
         ledger = replay.Ledger(plan, {})
         ledger.start("work")
         self.assertEqual(ledger.report()["tasks"][2]["outcome"], "missing")
+
+    def test_launch_failure_publishes_incomplete_cli_report(self):
+        real_popen = subprocess.Popen
+        for missing in replay.CHECKS:
+            with self.subTest(task=missing):
+                output = self.root / f"failed-{missing}"
+                attempts = []
+
+                def launch(argv, *, attempts=attempts, missing=missing, **kwargs):
+                    name = Path(argv[5]).name.removesuffix(".request.json")
+                    attempts.append(name)
+                    if name == missing:
+                        raise OSError(errno.EAGAIN, "synthetic spawn failure")
+                    return real_popen(argv, **kwargs)
+
+                stdout = io.StringIO()
+                with mock.patch.object(subprocess, "Popen", side_effect=launch):
+                    with contextlib.redirect_stdout(stdout):
+                        rc = replay.main(["--output", str(output)])
+                self.assertEqual(rc, 2)
+                self.assertEqual(stdout.getvalue().strip(), str(output / "report.json"))
+                report = load(output / "report.json")
+                self.assertFalse(report["complete"])
+                self.assertEqual(attempts, list(replay.CHECKS))
+                self.assertEqual([row["task_id"] for row in report["tasks"]], attempts)
+                for row in report["tasks"]:
+                    key = row["task_id"]
+                    if key == missing:
+                        self.assertEqual(
+                            row,
+                            {"task_id": missing, "outcome": "not_started", "reason": "launch_failed"},
+                        )
+                    else:
+                        expected = "findings" if self.fixture["results"][key] else "no_findings"
+                        self.assertEqual(row["outcome"], expected)
+                    for suffix in ("request", "raw", "receipt"):
+                        self.assertEqual((output / f"{key}.{suffix}.json").exists(), key != missing)
+                expected_groups = {"wrong-failure-status": "failure", "leaked-handle": "cleanup"}
+                self.assertEqual(
+                    set(report["groups"]),
+                    {group for group, task in expected_groups.items() if task != missing},
+                )
+
+    def test_same_run_and_packet_cannot_accept_reply_from_different_settings(self):
+        old = replay.plan_for(self.fixture, timeout=5)
+        new = replay.plan_for(self.fixture, timeout=6)
+        new["run_id"] = old["run_id"]  # Isolate settings from ordinary cross-run rejection.
+        self.assertEqual(new["snapshot"], old["snapshot"])
+        self.assertEqual(new["tasks"], old["tasks"])
+        self.assertNotEqual(new["plan_id"], old["plan_id"])
+        ledger = replay.Ledger(new, {})
+        ledger.start("failure")
+        findings = self.fixture["results"]["failure"]
+        self.assertFalse(
+            ledger.accept(
+                "failure",
+                {
+                    "identity": replay.identity(old, old["tasks"][1]),
+                    "findings": findings,
+                },
+            )
+        )
+        self.assertTrue(
+            ledger.accept(
+                "failure",
+                {
+                    "identity": replay.identity(new, new["tasks"][1]),
+                    "findings": findings,
+                },
+            )
+        )
 
     def test_identity_evidence_rejection_and_duplicate(self):
         plan = replay.plan_for(self.fixture)
