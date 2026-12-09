@@ -5,7 +5,10 @@
 from __future__ import annotations
 
 import asyncio
+import json
+import shutil
 import sys
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -18,6 +21,7 @@ from code_forge.state import Verdict
 from tests.test_assertion_outcome_reporting import OUTCOMES, prepare_consumer
 from tests.test_assertion_outcomes import TEST_DIFF, UNTRUSTED
 from tests.test_local_assertion_report import summary
+from tests.test_mutation_ledger_transport import native_project as native_project
 
 
 ALL_OUTCOMES = [*OUTCOMES, AssertionOutcome(AssertionStatus.COMPLETED_FINDINGS, 37), None]
@@ -31,7 +35,7 @@ def prepare_dispatch(monkeypatch, tmp_path, *, verdict=Verdict.PASS, diff=TEST_D
     monkeypatch.setattr(cli, "_make_subagent_spawn", lambda *args, **kwargs: object())
     monkeypatch.setattr(
         "code_forge.manifest.extract_manifest",
-        lambda *args: SimpleNamespace(to_prompt_block=lambda: ""),
+        lambda *args: SimpleNamespace(to_prompt_block=lambda: "", to_dict=dict),
     )
     monkeypatch.setattr(
         "code_forge.context_sources.gather", lambda *args, **kwargs: SimpleNamespace(rows=[])
@@ -265,3 +269,120 @@ def test_untrusted_finding_text_does_not_create_machine_evidence(monkeypatch, tm
     # Stderr is human-readable and may contain untrusted finding text, not a
     # substrate for projected MCP data or authenticated persisted reports.
     assert not list(tmp_path.iterdir())
+
+
+@pytest.mark.parametrize(
+    "requested_mode,target_kind,diff,wants_l2",
+    [
+        ("local", "WORKING", TEST_DIFF, True),
+        ("ci", "WORKING", TEST_DIFF, False),
+        ("local", "INDEX", TEST_DIFF, False),
+        ("local", "COMMIT", TEST_DIFF, False),
+        ("local", None, None, False),
+        ("local", "WORKING", "", False),
+    ],
+    ids=["local-working", "ci-working", "local-index", "local-commit", "non-git", "local-working-empty"],
+)
+def test_subagent_l2_tracks_local_working_source(
+    monkeypatch, tmp_path, requested_mode, target_kind, diff, wants_l2
+):
+    from functools import partial
+
+    from code_forge import outlet_c
+    from code_forge.falsify import StubFalsifier
+    from code_forge.mutation import is_native_mutation_runner, run_mutation
+    from code_forge.state import Mode
+
+    actual_outlet = outlet_c.run_outlet_c
+    kwargs, _ = prepare_dispatch(monkeypatch, tmp_path)
+    monkeypatch.setattr(outlet_c, "run_outlet_c", actual_outlet)
+    monkeypatch.setattr("code_forge.factories.build_falsifier", lambda *a, **kw: StubFalsifier())
+    monkeypatch.setattr(cli, "_run_test_assertion_phase", lambda *a, **kw: None)
+    root = tmp_path / "checkout"
+    cwd = root / "nested"
+    config = tmp_path / "trusted"
+    kwargs.update(
+        mode=Mode(requested_mode.upper()),
+        cwd=cwd,
+        test_config_root=config,
+        resolved=SimpleNamespace(
+            git_diff=diff,
+            target_kind=target_kind,
+            repo_root=str(root),
+        ),
+    )
+    factory_roots = []
+    machines = []
+
+    def build(*, cwd):
+        factory_roots.append(cwd)
+        return partial(run_mutation, cwd=cwd)
+
+    def run(machine):
+        machines.append(machine)
+        return Verdict.PASS
+
+    monkeypatch.setattr(cli, "build_l2_runner", build)
+    monkeypatch.setattr(outlet_c.StateMachine, "run", run)
+    assert cli._dispatch_subagent(**kwargs) is Verdict.PASS
+    (machine,) = machines
+    assert factory_roots == ([root] if wants_l2 else [])
+    assert is_native_mutation_runner(machine.l2_runner, source_root=root) is wants_l2
+    assert machine.test_config_root == (config if wants_l2 else None)
+
+
+@pytest.mark.parametrize(
+    ("mutation_status", "expected"),
+    [("killed", Verdict.PASS), ("survived", Verdict.FAIL)],
+    ids=["clean-measurement", "surviving-mutant"],
+)
+def test_local_working_subagent_verdict_uses_native_l2(
+    monkeypatch,
+    native_project,
+    mutation_status,
+    expected,
+):
+    from code_forge import outlet_c
+    from code_forge.mutation_findings import is_mutation_survivor
+    from code_forge.state import Mode, load_state
+    from tests.test_mutation_ledger_transport import working_review
+
+    project = native_project
+    resolved = working_review(project.root)
+    assert resolved.target_kind == "WORKING" and resolved.git_diff
+    project.mutants = {"x_example__mutmut_1": mutation_status}
+    actual_outlet = outlet_c.run_outlet_c
+    kwargs, _calls = prepare_dispatch(monkeypatch, project.root)
+    monkeypatch.setattr(outlet_c, "run_outlet_c", actual_outlet)
+    which = shutil.which
+    monkeypatch.setattr(
+        shutil, "which", lambda name: "/fixture/mutmut" if name == "mutmut" else which(name)
+    )
+    response = json.dumps(
+        {
+            "findings": [],
+            "code_excerpts": [
+                {
+                    "file": "calc.py",
+                    "start_line": 1,
+                    "end_line": 2,
+                    "content": project.original.rstrip(),
+                }
+            ],
+        }
+    )
+    monkeypatch.setattr(cli, "_make_subagent_spawn", lambda *a, **kw: lambda *_: response)
+    monkeypatch.setattr(cli, "_run_test_assertion_phase", lambda *_: None)
+    kwargs.update(mode=Mode.LOCAL, resolved=resolved, test_config_root=project.state)
+
+    assert cli._dispatch_subagent(**kwargs) is expected
+    saved = load_state(project.root / ".code-forge/state.json")
+    assert saved.verdict is expected
+    runs = [options for argv, options in project.calls if "run" in argv]
+    assert len(runs) == 3
+    assert all(Path(options["cwd"]) == project.root for options in runs)
+    assert saved.consecutive_survivor_rounds == (3 if mutation_status == "survived" else 0)
+    assert {item.fingerprint for item in saved.findings if is_mutation_survivor(item)} == (
+        {"mutant:calc.x_example__mutmut_1"} if mutation_status == "survived" else set()
+    )
+    assert (project.root / "calc.py").read_text() == project.original

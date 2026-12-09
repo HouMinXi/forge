@@ -4326,6 +4326,9 @@ def _dispatch_subagent(
     _focus_file_content="",
     allow_unsnapshotted_context: bool = False,
     review_lenses: bool = False,
+    *,
+    mode: Mode | None = None,
+    test_config_root: Path | None = None,
 ) -> "Verdict | None":
     """Subagent outlet dispatch. Returns Verdict if outlet=='subagent',
     None otherwise (caller continues to subprocess path)."""
@@ -4396,6 +4399,14 @@ def _dispatch_subagent(
         _c_context_rows = list(_c_ctx.rows)
     except Exception as exc:  # noqa: BLE001 - advisory path, named
         warn("context sources unavailable: %s: %s" % (type(exc).__name__, exc))
+    # Outlet C runs in LOCAL; do not apply its mutation trust rules to
+    # CI, INDEX, COMMIT, or an empty diff.
+    l2_options = {}
+    if mode is Mode.LOCAL and getattr(resolved, "target_kind", None) == "WORKING" and resolved.git_diff:
+        l2_options = {
+            "l2_runner": _l2_runner_for(resolved, cwd),
+            "test_config_root": test_config_root,
+        }
     verdict = run_outlet_c(
         resolved_review=resolved,
         source_hash=source_hash,
@@ -4406,6 +4417,7 @@ def _dispatch_subagent(
         backend=backend,
         engine=engine_choice,
         context_rows=_c_context_rows,
+        **l2_options,
         advisory_runners=[
             _c_taint,
             _c_runtime,
@@ -5062,6 +5074,8 @@ def _run(args, env, cwd: Path, *, audit_diagnostics=None) -> Verdict:
         _focus_file_content=_focus_file_content,
         allow_unsnapshotted_context=bool(getattr(args, "allow_unsnapshotted_context", False)),
         review_lenses=review_lenses,
+        mode=mode,
+        test_config_root=test_config_root,
     )
     if _subagent_v is not None:
         return _subagent_v
