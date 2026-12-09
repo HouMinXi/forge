@@ -2,6 +2,14 @@
 
 Proposed; no quality result is claimed. See the [design roadmap](../design/l1-specialist-review.md) and [issue #652](https://github.com/HouMinXi/forge/issues/652).
 
+## Closing criteria for #652
+
+- [ ] Provide one documented, repeatable offline command for the fixed two-category, four-check trial from frozen inputs. A reviewer can inspect the frozen task plan, raw results, experimental receipts, and externally readable terminal report. These minimum artifacts belong to the first slice; richer evidence packaging and reporting can follow.
+- [ ] Reconcile the terminal report against every task in the frozen plan, not just received receipts. If B has a finding and planned task C never starts, retain B's finding, show C as not started, and mark the run incomplete.
+- [ ] Pass the offline acceptance checks below, including timeout, late replies, bounded command exit, and worker resource reclamation. Verify that opting out leaves the legacy path unchanged and emits no experimental receipts.
+
+Close #652 when these offline deliverables and checks are verified. Replacing the legacy passes, proving a bug-finding gain, expanding the catalog, and enabling production are not closing criteria. Track blind evaluation separately; neither it nor rollout approval blocks this issue.
+
 ## Offline acceptance
 
 - Use a fake provider and barrier to prove overlap. Hold A behind a test-controlled event while B completes and is persisted. Keep A blocked past its deadline until an external report reader observes the published final report with A timed out, B completed, and B's finding grouped. Bound the reader's wait. Only then release A with a valid finding that would change grouping if accepted; assert that terminal states, accepted findings, groups, and the published report do not change. Reverse completion order in a separate case and compare normalized reports.
