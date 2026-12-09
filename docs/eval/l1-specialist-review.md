@@ -19,6 +19,8 @@ Close #652 when these offline deliverables and checks are verified. Replacing th
 
 ## Blind comparison
 
+For the formal run, follow the [blind evaluation protocol](l1-specialist-blind-protocol.md) for outbound request reconciliation, blinded adjudication, and pre-registered decision thresholds. The fake-provider controls below qualify the comparator; they do not establish parity for the formal run or block #652 closure.
+
 Freeze unseen changes, defect labels, clean controls, and scoring criteria. Include caller and cross-boundary cases. Compare the legacy three-pass baseline with specialists for product impact. Separately compare equal numbers of generalist and specialist calls with the same model, settings, scheduler, and evidence.
 
 - Capture the actual serialized requests at a fake provider. Pair requests using the frozen plan and compare effective model settings, the common contract, and the ordered evidence actually sent. Only the designated responsibility instructions may differ in model-visible input. A matching source SHA or plan digest does not establish evidence parity.
