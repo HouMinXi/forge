@@ -995,6 +995,30 @@ def test_registered_projection_requires_original_issued_bytes(tmp_path, monkeypa
     assert not (tmp_path / "native-evidence").exists()
 
 
+def test_registered_return_allows_second_request_for_declared_pairs(tmp_path):
+    from code_forge.mutation_engines.adapters.python_mutmut import _collect_registered_projection
+
+    returned = tmp_path / "returned"
+    returned.mkdir()
+    names = [
+        "request-arithmetic-slot-01-child-000000.json",
+        "request-arithmetic-slot-01-second-child-000000.json",
+    ]
+    for name in names:
+        (returned / name).write_bytes(b"{}\n")
+
+    default = tmp_path / "default"
+    default.mkdir()
+    with pytest.raises(ValueError, match="unexpected native evidence output"):
+        _collect_registered_projection(returned, default, {}, ("arithmetic",))
+    assert list(default.iterdir()) == []
+    for mode in ("sequential_children", "concurrent_children"):
+        host = tmp_path / mode
+        host.mkdir()
+        _collect_registered_projection(returned, host, {}, ("arithmetic",), declaration={mode: 2})
+        assert {f.name: f.read_bytes() for f in host.iterdir()} == dict.fromkeys(names, b"{}\n")
+
+
 def test_registered_return_keeps_protocol_snapshot_limit(tmp_path):
     from code_forge.mutation_engines.adapters.python_mutmut import _collect_registered_projection
 
@@ -1028,6 +1052,48 @@ def test_registered_return_keeps_protocol_snapshot_limit(tmp_path):
         path.write_bytes(snapshots[path])
 
     receipt.write_bytes(payload(16 * 1024 + 1))
+    with pytest.raises(ValueError, match="artifact has wrong type or size"):
+        _collect_registered_projection(returned, rejected, {}, ())
+    assert not list(rejected.iterdir())
+
+
+def test_registered_return_keeps_separate_generated_source_limit(tmp_path):
+    from code_forge._mutation_native_bootstrap import _read_child_script
+    from code_forge._mutation_native_compat import _file_ref, _read_generated_source
+    from code_forge.mutation_engines.adapters.python_mutmut import _collect_registered_projection
+
+    returned = tmp_path / "returned"
+    returned.mkdir()
+    host = tmp_path / "host"
+    host.mkdir()
+    generated = returned / "generation-source.py"
+    receipt = returned / "native-result-child-000000.json"
+    cap = 1024 * 1024
+    payload = b"#" * cap
+    generated.write_bytes(payload)
+    receipt.write_bytes(b"x" * (16 * 1024))
+
+    _collect_registered_projection(returned, host, {}, ())
+    ref = _file_ref(generated.name, payload)
+    assert _read_generated_source(host, ref) == payload
+    context = {"project_root": str(host), "script_sha256": ref["sha256"]}
+    script = host / generated.name
+    assert _read_child_script(context, script, generated_digest=ref["sha256"]) == payload
+    with pytest.raises(ValueError, match="artifact has wrong type or size"):
+        _read_child_script(context, script)
+    assert (host / receipt.name).read_bytes() == receipt.read_bytes()
+    with pytest.raises(ValueError, match="sealed generated artifact digest or size differs"):
+        _read_generated_source(host, _file_ref(generated.name, b"x" + payload[1:]))
+
+    rejected = tmp_path / "rejected"
+    rejected.mkdir()
+    generated.write_bytes(payload + b"x")
+    with pytest.raises(ValueError, match="generated artifact has wrong type or size"):
+        _collect_registered_projection(returned, rejected, {}, ())
+    assert not list(rejected.iterdir())
+    generated.write_bytes(payload)
+
+    receipt.write_bytes(b"x" * (16 * 1024 + 1))
     with pytest.raises(ValueError, match="artifact has wrong type or size"):
         _collect_registered_projection(returned, rejected, {}, ())
     assert not list(rejected.iterdir())

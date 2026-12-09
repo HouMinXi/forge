@@ -9,6 +9,7 @@ import json
 import os
 import re
 import sys
+from contextlib import contextmanager
 from pathlib import Path, PurePosixPath
 
 # The child uses an absolute script path in the admitted source mount, not -m:
@@ -53,6 +54,7 @@ def _install_child_config(effective_ref, request) -> bool:
 def _child_request_admitted(descriptor, request_id, tail):
     """Validate the exact wire record against issued artifacts before target import."""
     from code_forge._mutation_native_compat import (
+        _concurrent_children,
         _decode_baseline_request,
         _decode_native_request,
         _file_ref,
@@ -85,27 +87,89 @@ def _child_request_admitted(descriptor, request_id, tail):
         run = _read_course_ref(root, parsed["run_descriptor_ref"], canonical=baseline, cap=524288)
         producer = admitted["expected_parent_producer_id"] if baseline else "native"
         _verify_sandbox_launch_roots(run, root, producer, child=True)
+        concurrent = _concurrent_children(run["declaration"])
         _require_open_child_registration(
-            root, {**parsed, "producer_ppid": os.getppid()}, _file_ref(path.name, data)
+            root,
+            {**parsed, "producer_ppid": os.getppid()},
+            _file_ref(path.name, data),
+            concurrent=concurrent,
         )
     except (KeyError, OSError, TypeError, ValueError):
         return None
+    if concurrent:
+        admitted = {**admitted, "_concurrent_children": True}
     return admitted
+
+
+def _read_child_script(admitted, filename, *, generated_digest=None):
+    from code_forge._mutation_native_compat import _LIMITS, _read_course_artifact
+
+    path = Path(filename)
+    root = Path(admitted["project_root"])
+    if not path.is_relative_to(root) or path.resolve(strict=True) != path or not path.is_file():
+        raise ValueError("child script path differs from admitted regular file")
+    limit = _LIMITS["test_source_bytes" if generated_digest is None else "generated_file_bytes"]
+    raw = _read_course_artifact(path.parent, path.name, cap=limit)
+    expected = admitted["script_sha256"] if generated_digest is None else generated_digest
+    if hashlib.sha256(raw).hexdigest() != expected:
+        raise ValueError("child script bytes differ from the declared test source")
+    return raw
+
+
+@contextmanager
+def _child_program(admitted, tail, *, baseline=False, inventory=None):
+    if "script_sha256" not in admitted:
+        filename = "<baseline-child>" if baseline else "<child>"
+        namespace = {"__name__": "__main__", "__spec__": None, "__package__": None}
+        if baseline:
+            yield compile(tail[1], filename, "exec"), namespace
+        else:
+            saved_argv, saved_path = sys.argv, sys.path[0]
+            try:
+                sys.argv, sys.path[0] = ["-c", *tail[2:]], ""
+                yield compile(tail[1], filename, "exec"), namespace
+            finally:
+                sys.argv, sys.path[0] = saved_argv, saved_path
+        return
+
+    from types import ModuleType
+
+    filename = tail[0]
+    raw = _read_child_script(admitted, filename)
+    source, source_digest = filename, None
+    if admitted.get("main_target") and not baseline:
+        source, source_digest = inventory["source"], inventory["sha256"]
+        raw = _read_child_script(admitted, source, generated_digest=source_digest)
+    module = ModuleType("__main__")
+    module.__file__ = filename
+    saved_main = sys.modules["__main__"]
+    saved_argv, saved_path = sys.argv, sys.path[0]
+    try:
+        sys.modules["__main__"] = module
+        sys.argv, sys.path[0] = list(tail), str(Path(filename).parent)
+        yield compile(raw, str(source), "exec"), module.__dict__
+    finally:
+        sys.modules["__main__"] = saved_main
+        sys.argv, sys.path[0] = saved_argv, saved_path
+        _read_child_script(admitted, filename)
+        if source_digest is not None:
+            _read_child_script(admitted, source, generated_digest=source_digest)
 
 
 def _run_baseline_child(admitted, descriptor, tail):
     """Run the declared original bytes and observe the actual return from its body."""
     import ast
-    from types import ModuleType
+    from types import CodeType, ModuleType
 
     from code_forge._mutation_native_compat import (
+        _baseline_function,
         _file_ref,
         _publish_child_event,
         _publish_record,
         _relative,
     )
 
-    if len(tail) != 2 or tail[0] != "-c" or sys.getprofile() is not None:
+    if sys.getprofile() is not None:
         return 3
     root = Path(admitted["project_root"])
     relative = _relative(admitted["target_source"], "baseline-source")
@@ -117,18 +181,9 @@ def _run_baseline_child(admitted, descriptor, tail):
     if digest != admitted["target_sha256"]:
         return 3
     tree = ast.parse(raw, filename=str(source))
-    if len(tree.body) != 1 or not isinstance(tree.body[0], ast.FunctionDef):
-        return 3
-    function = tree.body[0]
-    if function.decorator_list:
-        return 3
+    main_target = admitted.get("main_target", False)
+    function = _baseline_function(tree, main_target=main_target)
     alias = admitted["import_alias"]
-    if alias in sys.modules:
-        return 3
-    module = ModuleType(alias)
-    module.__file__ = str(source)
-    exec(compile(tree, str(source), "exec"), module.__dict__)  # noqa: S102 - verified original bytes
-    code = module.__dict__[function.name].__code__
     observed = []
 
     def observe(frame, event, value):
@@ -137,13 +192,35 @@ def _run_baseline_child(admitted, descriptor, tail):
             if len(observed) > 2:
                 raise ValueError("baseline-body-count")
 
-    sys.modules[alias] = module
-    sys.setprofile(observe)
-    try:
-        exec(compile(tail[1], "<baseline-child>", "exec"), {"__name__": "__main__"})  # noqa: S102
-    finally:
-        sys.setprofile(None)
-        del sys.modules[alias]
+    if main_target:
+        with _child_program(admitted, tail, baseline=True) as (program, namespace):
+            [code] = [
+                item
+                for item in program.co_consts
+                if isinstance(item, CodeType)
+                and item.co_name == function.name
+                and item.co_firstlineno == function.lineno
+            ]
+            sys.setprofile(observe)
+            try:
+                exec(program, namespace)  # noqa: S102 - verified declared target script
+            finally:
+                sys.setprofile(None)
+    else:
+        if alias in sys.modules:
+            return 3
+        module = ModuleType(alias)
+        module.__file__ = str(source)
+        exec(compile(tree, str(source), "exec"), module.__dict__)  # noqa: S102 - verified original bytes
+        code = module.__dict__[function.name].__code__
+        sys.modules[alias] = module
+        sys.setprofile(observe)
+        try:
+            with _child_program(admitted, tail, baseline=True) as (program, namespace):
+                exec(program, namespace)  # noqa: S102 - verified admitted child program
+        finally:
+            sys.setprofile(None)
+            del sys.modules[alias]
     if (
         len(observed) != 2
         or observed[0] != ("call", None)
@@ -171,7 +248,7 @@ def _run_baseline_child(admitted, descriptor, tail):
         "observed_cwd": os.getcwd(),
         "pythonpath_present": "PYTHONPATH" in os.environ,
         "dependency_depth": None,
-        "observed_alias": module.__name__,
+        "observed_alias": alias,
         "observed_native_mode_pre_import": None,
         "observed_native_mode_at_completion": None,
         "native_mode_checks": [],
@@ -218,8 +295,6 @@ def _run_child_command(*, descriptor, request_id, tail, effective_ref):
         return 3
     if not _install_child_config(admitted_ref, admitted):
         return 3
-    if not tail or tail[0] != "-c" or len(tail) < 2:
-        return 2
     from mutmut.mutation.trampoline import get_mutant_under_test
 
     from mutmut.core import MutmutProgrammaticFailException
@@ -251,27 +326,21 @@ def _run_child_command(*, descriptor, request_id, tail, effective_ref):
 
     observed_cwd = os.getcwd()
     pythonpath_present = "PYTHONPATH" in os.environ
-    code, args = tail[1], tail[2:]
-    namespace = {"__name__": "__main__", "__spec__": None, "__package__": None}
-    saved_argv = sys.argv
-    saved_path = sys.path[0]
-    sys.argv = ["-c", *args]
-    sys.path[0] = ""
     forced_fail = False
     try:
-        with install_child_runtime(binding=binding, request=admitted) as runtime:
-            exec(compile(code, "<child>", "exec"), namespace)  # noqa: S102 - admitted command
+        with (
+            _child_program(admitted, tail, inventory=binding["inventory"]) as (program, namespace),
+            install_child_runtime(binding=binding, request=admitted) as runtime,
+        ):
+            exec(program, namespace)  # noqa: S102 - verified admitted child program
     except MutmutProgrammaticFailException:
         if observed_mode != "fail" or not runtime["native_mode_checks"] or runtime["body_entries"]:
             return 3
         forced_fail = True
-    except (OSError, ValueError):
+    except (OSError, SyntaxError, ValueError):
         return 3
     except SystemExit as exc:
         return int(exc.code) if isinstance(exc.code, int) else 1
-    finally:
-        sys.argv = saved_argv
-        sys.path[0] = saved_path
     if os.getcwd() != admitted["outside_cwd"]:
         return 3
     descriptor_path = Path(descriptor)
@@ -620,7 +689,11 @@ def _run_baseline(*, descriptor, tail):
     journal.returned(result)
     course_events.returned(result)
     if result == 0:
-        from code_forge._mutation_native_compat import _CALL_READ_LIMIT, _baseline_invocation_matches
+        from code_forge._mutation_native_compat import (
+            _CALL_READ_LIMIT,
+            _baseline_invocation_matches,
+            _concurrent_children,
+        )
 
         completion = owner.requests.get(contract["request_id"])
         invocation = {
@@ -648,6 +721,16 @@ def _run_baseline(*, descriptor, tail):
             "wait_owner_pid": completion["observed_parent_pid"],
             "wait_returncode": 0,
         }
+        extras = []
+        for child in owner._completed[1:]:
+            extra = {
+                "request_id": contract["request_id"],
+                "waited_child_pid": child["producer_pid"],
+                "wait_owner_pid": child["observed_parent_pid"],
+                "wait_returncode": child["returncode"],
+                "receipt_ref": child["receipt_ref"],
+            }
+            extras.append((child["receipt_ref"], child["request_descriptor_ref"], extra))
         if (
             plugin.overflow
             or journal.overflow
@@ -657,6 +740,8 @@ def _run_baseline(*, descriptor, tail):
                 receipt_ref=completion["receipt_ref"],
                 request_ref=completion["request_descriptor_ref"],
                 waited=waited,
+                extras=extras,
+                concurrent=_concurrent_children(parsed["declaration"]),
             )
         ):
             print("baseline-child-receipt-missing", file=sys.stderr)
@@ -675,6 +760,8 @@ def _run_baseline(*, descriptor, tail):
             "receipt_ref": completion["receipt_ref"],
             "invocation_ref": _file_ref(f"{invocation_owner}-child-000000.json", invocation_data),
         }
+        if extras:
+            verified["sequential_waits"] = [extra for _, _, extra in extras]
         _publish_record(
             root,
             _json_bytes(verified) + b"\n",

@@ -5,6 +5,9 @@ import subprocess
 import sys
 
 
+INJECT_RECORDER_FAILURE = False
+
+
 def _project_root():
     cwd = Path.cwd()
     return cwd.parent if cwd.name == "mutants" else cwd
@@ -68,6 +71,38 @@ def _require(condition, message):
         raise RuntimeError(message)
 
 
+def _complete_with_recorder_failure(request_id, process, receipt_path):
+    from code_forge import _mutation_native_pytest as native
+    from mutmut.stats import state
+
+    real_recorder = native.record_trampoline_hit
+    attempts = []
+    fault = OSError("injected recorder failure after recording hit")
+
+    def record_then_raise(hit):
+        real_recorder(hit)
+        attempts.append(hit)
+        raise fault
+
+    native.record_trampoline_hit = record_then_raise
+    try:
+        native.complete_child(request_id, process=process, receipt_path=receipt_path)
+    except OSError as exc:
+        if exc is not fault:
+            raise
+        _write_observation(
+            "caught-recorder-failure.json",
+            {
+                "attempts": attempts,
+                "recorded": "subject.x_canonical" in state()._stats,
+            },
+        )
+    else:
+        raise AssertionError("fault did not reach the fixture")
+    finally:
+        native.record_trampoline_hit = real_recorder
+
+
 def test_exec_child():
     selector = os.environ.get("MUTANT_UNDER_TEST", "")
     from code_forge._mutation_native_pytest import has_active_child_request, is_baseline_child_request
@@ -106,6 +141,10 @@ def test_exec_child():
         _require(completion["value"] == 7, "native clean did not return the original value")
         return
     if selector == "stats":
+        if INJECT_RECORDER_FAILURE:
+            _complete_with_recorder_failure(request_id, process, receipt_path)
+            return
+
         from code_forge._mutation_native_pytest import complete_child
 
         completion = complete_child(request_id, process=process, receipt_path=receipt_path)

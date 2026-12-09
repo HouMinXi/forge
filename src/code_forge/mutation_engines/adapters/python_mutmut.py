@@ -198,9 +198,10 @@ def _registered_projection_inputs(
 
 _NATIVE_OUTPUT_NAME = re.compile(
     r"(?:event-native-[0-9]{6}\.json"
-    r"|event-(?:pytest|child)-(?:0[1-9]|[12][0-9]|3[01])-[0-9]{6}\.json"
+    r"|event-pytest-(?:0[1-9]|[12][0-9]|3[01])-[0-9]{6}\.json"
+    r"|event-child-(?:0[1-9]|[1-5][0-9]|6[0-3])-[0-9]{6}\.json"
     r"|lease-pytest-(?:0[1-9]|[12][0-9]|3[01])\.json\.consumed"
-    r"|(?:child-complete|request-consumed)-child-(?:0[1-9]|[12][0-9]|3[01])-child-000000\.json"
+    r"|(?:child-complete|request-consumed)-child-(?:0[1-9]|[1-5][0-9]|6[0-3])-child-000000\.json"
     r"|(?:config-(?:admitted|effective|selected)"
     r"|generation-(?:initial_meta_ref|inventory_ref|spans_ref|sealed)"
     r"|controlled-input-(?:start|finish)"
@@ -216,11 +217,15 @@ def _collect_registered_projection(
     owned: Path,
     sent: dict[str, bytes],
     request_ids: tuple[str, ...],
+    *,
+    declaration: dict | None = None,
 ) -> None:
     """Check the whole return before publishing any new artifact, never replace one."""
     from code_forge._mutation_native_compat import (
+        _GENERATED_SOURCE_ARTIFACT,
         _LIMITS,
         _bounded_course_entries,
+        _child_count,
         _course_inventory_budget,
         _publish_file,
         _read_course_artifact,
@@ -235,10 +240,12 @@ def _collect_registered_projection(
         ):
             raise ValueError("native evidence projection changed an issued artifact")
     _course_inventory_budget(projection)
+    count = _child_count({"declaration": declaration or {}})
     request_names = {
-        f"request-{label}-slot-{slot:02d}-child-000000.json"
+        f"request-{label}-slot-{slot:02d}{suffix}-child-000000.json"
         for label in request_ids
         for slot in range(1, 32)
+        for suffix in (("", "-second") if count == 2 else ("",))
     }
     outputs = {}
     config = None
@@ -266,6 +273,10 @@ def _collect_registered_projection(
             if name in ("config-selected-child-000000.json", "config-effective-child-000000.json"):
                 outputs[name] = _read_course_artifact(
                     projection, name, cap=_LIMITS["config_snapshot_bytes"]
+                )
+            elif name == _GENERATED_SOURCE_ARTIFACT:
+                outputs[name] = _read_course_artifact(
+                    projection, name, cap=_LIMITS["generated_file_bytes"]
                 )
             else:
                 outputs[name] = _read_course_artifact(projection, name)
@@ -783,6 +794,7 @@ class MutmutAdapter:
                             for row in registered["declaration"]["tests"]
                             if row["role"] == "target"
                         ),
+                        declaration=registered["declaration"],
                     )
                 except (OSError, ValueError) as exc:
                     projection_error = exc

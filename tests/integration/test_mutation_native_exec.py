@@ -1254,6 +1254,68 @@ def _run_route(script, env, directory, label, *args):
     assert run.returncode == 0, log.read_text()
 
 
+def test_ld_caught_recorder_failure_rejects_measurement(tmp_path):
+    native, env, assets = _route_inputs()
+    template = tmp_path / "template"
+    shutil.copytree(assets / "forge85_ld/project", template)
+    fixture = template / "tests/test_exec_child.py"
+    source = fixture.read_text()
+    switch = "INJECT_RECORDER_FAILURE = False"
+    assert source.count(switch) == 1
+    fixture.write_text(source.replace(switch, "INJECT_RECORDER_FAILURE = True"))
+    run = tmp_path / "run"
+    report_path = tmp_path / "result.json"
+    _run_route(
+        assets / "forge85_ld/driver.py",
+        env,
+        tmp_path,
+        "recorder-failure",
+        "--native-python",
+        native,
+        "--template",
+        template,
+        "--run-root",
+        run,
+        "--result",
+        report_path,
+    )
+
+    # The fixture caught this exact exception after calling the real recorder.
+    observation = _read(run / "project/observations/caught-recorder-failure.json")
+    assert observation == {"attempts": ["subject.x_canonical"], "recorded": True}
+
+    # The production host must not turn the partial runtime hit into credit.
+    result = _read(report_path)
+    assert result["status"] == "RETURNED"
+    assert result["evidence"]["completed_measurement"] is False, result["evidence"]["inventory"]
+    assert result["evidence"]["inventory"] == {}
+    assert any("incomplete: native hit recorder failed" in error for error in result["infra_errors"])
+
+    (receipts,) = (run / "retained").glob("forge-native-evidence-*/receipts")
+    (verdict,) = [_read(path)["payload"] for path in receipts.glob("event-outer-*.json")]
+    assert (verdict["accepted"], verdict["reason_code"]) == (False, "native-incomplete")
+    assert verdict["stats_ref"] is None and verdict["terminal_meta_ref"] is None
+    native_events = [_read(path) for path in receipts.glob("event-native-*.json")]
+    (stats,) = [
+        row["payload"]
+        for row in native_events
+        if row["kind"] == "native-operation-start" and row["payload"]["operation"] == "stats"
+    ]
+    lease = _read(receipts / stats["pytest_producer_lease_ref"]["name"])
+    events = [_read(path) for path in receipts.glob(f"event-{lease['producer_id']}-*.json")]
+    (call,) = [
+        row["payload"]
+        for row in events
+        if row["kind"] == "test-phase-report"
+        and row["nodeid"] == _NODE
+        and row["payload"]["when"] == "call"
+    ]
+    (finish,) = [row["payload"] for row in events if row["kind"] == "pytest-finish"]
+    (returned,) = [row["payload"] for row in events if row["kind"] == "pytest-return"]
+    assert call["outcome"] == "passed" and finish["session_exitstatus"] == 0
+    assert returned["error_type"] == "ValueError" and returned["return_code"] is None
+
+
 @pytest.mark.parametrize(
     "arm, target_first",
     [
