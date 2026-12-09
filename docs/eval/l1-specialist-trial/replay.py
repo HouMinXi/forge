@@ -146,7 +146,7 @@ class Ledger:
     def start(self, key):
         self.started.add(key)
 
-    def accept(self, key, reply):
+    def accept(self, key, reply, *, cancel_requested=None):
         if self.closed or key not in self.started or key in self.terminal or not isinstance(reply, dict):
             return False
         if self.tasks[key]["packet"]["missing_context"]:
@@ -170,6 +170,8 @@ class Ledger:
                 return False
             reason = reply["reason"]
             if not isinstance(reason, str) or not reason.strip():
+                return False
+            if cancel_requested is not None and cancel_requested():
                 return False
             self.terminal[key] = outcome
             self.accepted[key] = []
@@ -197,6 +199,8 @@ class Ledger:
             ):
                 return False
             seen.add(observation_id)
+        if cancel_requested is not None and cancel_requested():
+            return False
         self.accepted[key] = findings
         self.terminal[key] = "findings" if findings else "no_findings"
         return True
@@ -319,6 +323,8 @@ def run(
                         ledger.terminal[key] = "cancelled"
                     break
                 for key, (worker, answer, deadline) in list(active.items()):
+                    if cancel_requested is not None and cancel_requested():
+                        break
                     if time.monotonic() >= deadline:
                         ledger.terminal[key] = "timeout"
                         # The test-only hold keeps this one child pending for external observation.
@@ -340,7 +346,7 @@ def run(
                             reply = json.loads(raw)
                         except (UnicodeError, ValueError):
                             reply = None
-                        if ledger.accept(key, reply):
+                        if ledger.accept(key, reply, cancel_requested=cancel_requested):
                             atomic_json(
                                 output / f"{key}.receipt.json",
                                 {
@@ -350,6 +356,9 @@ def run(
                                 },
                             )
                             (staging / f"accepted-{key}").touch()
+                        elif cancel_requested is not None and cancel_requested():
+                            # Leave the task active so the coordinator marks it cancelled.
+                            break
                     active.pop(key)
                 if active:
                     time.sleep(POLL)

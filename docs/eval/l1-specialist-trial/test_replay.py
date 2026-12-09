@@ -319,6 +319,56 @@ class Rehearsal(unittest.TestCase):
         self.assertIsNotNone(observed[1].poll())
         self.assertFalse((output / "result.receipt.json").exists())
 
+    def test_sigint_during_final_reply_read_does_not_accept_it(self):
+        launch = replay.launch
+        read_bytes = Path.read_bytes
+
+        def make_result_last(request, answer, staging, control):
+            worker = launch(request, answer, staging, control)
+            if request.name == "result.request.json":
+                poll = worker.poll
+
+                def poll_after_siblings():
+                    siblings = ("failure", "work", "cleanup")
+                    if all((staging / f"accepted-{key}").exists() for key in siblings):
+                        return poll()
+                    return None
+
+                worker.poll = poll_after_siblings
+            return worker
+
+        for interrupt in (False, True):
+            with self.subTest(interrupt=interrupt):
+                output = self.root / f"last-reply-{interrupt}"
+                observed = []
+
+                def read(path, *, output=output, observed=observed, interrupt=interrupt):
+                    raw = read_bytes(path)
+                    if path.name == "result.answer.json":
+                        for sibling in ("failure", "work", "cleanup"):
+                            self.assertTrue((output / f"{sibling}.receipt.json").is_file())
+                        observed.append(True)
+                        if interrupt:
+                            os.kill(os.getpid(), signal.SIGINT)
+                    return raw
+
+                with mock.patch.object(replay, "launch", side_effect=make_result_last):
+                    with mock.patch.object(Path, "read_bytes", read):
+                        with contextlib.redirect_stdout(io.StringIO()):
+                            self.assertEqual(
+                                replay.main(["--output", str(output)]), 2 if interrupt else 0
+                            )
+                self.assertEqual(observed, [True])
+                report = load(output / "report.json")
+                self.assertEqual(report["complete"], not interrupt)
+                self.assertEqual(
+                    report["tasks"][0]["outcome"], "cancelled" if interrupt else "no_findings"
+                )
+                self.assertEqual(report["tasks"][1]["outcome"], "findings")
+                self.assertEqual((output / "result.receipt.json").exists(), not interrupt)
+                self.assertTrue((output / "result.raw.json").is_file())
+                self.assertIn("wrong-failure-status", report["groups"])
+
     def test_late_valid_reply_cannot_change_external_report(self):
         # Test via a separate reader process. It sees the atomic publication
         # while the held worker still has not produced its response.

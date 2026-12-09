@@ -42,7 +42,9 @@ worker and lists the missing inputs. It does not invent a request or receipt.
 On Ctrl-C, running tasks without a terminal outcome become `cancelled`;
 tasks still waiting are `not_started`. The command publishes the terminal
 report, preserves already accepted findings, reaps its own workers, and
-exits 2. This is cooperative interruption, not crash or power-loss recovery.
+exits 2. A reply may already be on disk when cancellation is observed, but it
+does not get a completion receipt unless it was accepted first. This is
+cooperative interruption, not crash or power-loss recovery.
 Each invocation has a fresh run ID; compare reports after dropping that ID
 only.
 
