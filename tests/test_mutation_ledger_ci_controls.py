@@ -4924,14 +4924,25 @@ def test_tree_listing_failure_is_reported(ci_project, monkeypatch):
 def test_cli_binds_every_runner_through_the_review_root():
     tree = ast.parse((Path(__file__).resolve().parents[1] / "src" / "code_forge" / "cli.py").read_text())
 
-    calls = [
-        node for node in ast.walk(tree) if isinstance(node, ast.Call) and isinstance(node.func, ast.Name)
-    ]
-    names = [node.func.id for node in calls]
-    assert names.count("_l2_runner_for") == 2
-    # Only the helper may build the runner; a call site doing it itself is the
-    # rebinding this pins.
-    assert names.count("build_l2_runner") == 1
+    owners = {
+        node: function.name
+        for function in tree.body
+        if isinstance(function, ast.FunctionDef | ast.AsyncFunctionDef)
+        for node in ast.walk(function)
+        if isinstance(node, ast.Call)
+    }
+    calls = [node for node in ast.walk(tree) if isinstance(node, ast.Call)]
+
+    def call_owners(name):
+        return sorted(
+            owners.get(node, "<module>")
+            for node in calls
+            if isinstance(node.func, ast.Name) and node.func.id == name
+        )
+
+    assert call_owners("_l2_runner_for") == ["_dispatch_subagent", "_run", "_run_hold_loop"]
+    # Every entry point binds through the review-root helper, never directly.
+    assert call_owners("build_l2_runner") == ["_l2_runner_for"]
 
 
 def test_relative_diff_config_does_not_change_the_reviewed_paths(ci_project):
