@@ -34,12 +34,12 @@ def wait_for(predicate, timeout=4):
         time.sleep(0.005)
 
 
-def bounded_admission_clock(tick, staging_parent, wall_seconds=5):
+def bounded_admission_clock(tick, staging_parent, wall_seconds=5, *, wall_clock=time.monotonic):
     """Fail the test, not the task, when its fake clock can no longer advance."""
-    wall_deadline = time.monotonic() + wall_seconds
+    wall_deadline = wall_clock() + wall_seconds
 
     def clock():
-        if time.monotonic() >= wall_deadline:
+        if wall_clock() >= wall_deadline:
             if not any(staging_parent.glob("*/accepted-failure")):
                 detail = "sibling failure was not accepted or its acceptance marker is missing"
             elif not any(staging_parent.glob("*/result.answer.json")):
@@ -50,6 +50,16 @@ def bounded_admission_clock(tick, staging_parent, wall_seconds=5):
         return tick[0]
 
     return clock
+
+
+def reap_owned_test_group(parent):
+    # A failed test may have reaped the leader but still own live children.
+    try:
+        os.killpg(parent.pid, signal.SIGKILL)
+    except ProcessLookupError:
+        pass
+    finally:
+        parent.wait(timeout=2)
 
 
 class Rehearsal(unittest.TestCase):
@@ -418,48 +428,65 @@ class Rehearsal(unittest.TestCase):
                 self.assertTrue((output / "result.raw.json").is_file())
                 self.assertIn("wrong-failure-status", report["groups"])
 
-    def test_deadline_watchdog_diagnoses_stalls_and_reaps_workers(self):
-        accept = replay.Ledger.accept
+    def test_deadline_watchdog_diagnosis_is_independent_of_startup_time(self):
+        staging = self.root / "diagnosis"
+        worker_stage = staging / "fake-run"
+        worker_stage.mkdir(parents=True)
+        tick = [0.0]
+        for marker, expected in (
+            (None, "sibling failure was not accepted"),
+            ("accepted-failure", "target result reply did not arrive"),
+            ("result.answer.json", "target result reply arrived but was not processed"),
+        ):
+            with self.subTest(marker=marker):
+                if marker is not None:
+                    (worker_stage / marker).touch()
+                ticks = iter((0.0, 1.9, 2.0))
+                clock = bounded_admission_clock(tick, staging, 2, wall_clock=ticks.__next__)
+                self.assertEqual(clock(), 0.0)
+                with self.assertRaisesRegex(AssertionError, "wall-clock limit: " + expected):
+                    clock()
+
+    def test_deadline_watchdog_reaps_workers_after_confirmed_hold(self):
+        output = self.root / "watchdog"
+        staging = self.root / "watchdog-stage"
+        staging.mkdir()
+        children = []
         launch = replay.launch
-        for reject_sibling in (False, True):
-            with self.subTest(reject_sibling=reject_sibling):
-                output = self.root / f"watchdog-{reject_sibling}"
-                staging = self.root / f"watchdog-stage-{reject_sibling}"
-                staging.mkdir()
-                children = []
+        startup_limit = time.monotonic() + 8
+        tick = [0.0]
 
-                def observe_launch(*args, children=children):
-                    worker = launch(*args)
-                    children.append(worker)
-                    return worker
+        def observe_launch(*args):
+            worker = launch(*args)
+            children.append(worker)
+            return worker
 
-                def accept_or_skip(ledger, key, reply, *, reject_sibling=reject_sibling, **kwargs):
-                    if reject_sibling and key == "failure":
-                        return False
-                    return accept(ledger, key, reply, **kwargs)
+        def wall_clock():
+            if time.monotonic() >= startup_limit:
+                raise AssertionError("watchdog setup exceeded its real-time limit")
+            started = any(staging.glob("*/result.ready"))
+            accepted = any(staging.glob("*/accepted-failure"))
+            # Only trigger the simulated watchdog after the hold is established.
+            return 2.0 if started and accepted else 0.0
 
-                expected = (
-                    "sibling failure was not accepted"
-                    if reject_sibling
-                    else "target result reply did not arrive"
+        with mock.patch.object(replay, "launch", side_effect=observe_launch):
+            with self.assertRaisesRegex(
+                AssertionError, "wall-clock limit: target result reply did not arrive"
+            ):
+                replay.run(
+                    output,
+                    self.fixture,
+                    control="hold",
+                    omitted=("work", "cleanup"),
+                    clock=bounded_admission_clock(tick, staging, 2, wall_clock=wall_clock),
+                    staging_parent=staging,
                 )
-                tick = [0.0]
-                with mock.patch.object(replay, "launch", side_effect=observe_launch):
-                    with mock.patch.object(replay.Ledger, "accept", accept_or_skip):
-                        with self.assertRaisesRegex(AssertionError, "wall-clock limit: " + expected):
-                            replay.run(
-                                output,
-                                self.fixture,
-                                control="reverse" if reject_sibling else "hold",
-                                omitted=("work", "cleanup"),
-                                clock=bounded_admission_clock(tick, staging, wall_seconds=2),
-                                staging_parent=staging,
-                            )
-                self.assertEqual(tick, [0.0])
-                self.assertEqual(len(children), 2)
-                self.assertTrue(all(child.returncode is not None for child in children))
-                self.assertFalse((output / "report.json").exists())
-                self.assertFalse(list(staging.iterdir()))
+        self.assertEqual(tick, [0.0])
+        self.assertEqual(len(children), 2)
+        self.assertTrue(all(child.returncode is not None for child in children))
+        self.assertTrue((output / "failure.receipt.json").is_file())
+        self.assertFalse((output / "report.json").exists())
+        self.assertFalse(list(staging.iterdir()))
 
     def test_cancel_during_missing_reply_check_is_not_missing(self):
         launch = replay.launch
@@ -541,9 +568,21 @@ raise SystemExit(replay.main(["--output", sys.argv[2]]))
                 with self.assertRaises(ProcessLookupError):
                     os.kill(pid, 0)
         finally:
-            if parent.poll() is None:
-                os.killpg(parent.pid, signal.SIGKILL)
-                parent.wait(timeout=2)
+            reap_owned_test_group(parent)
+
+    @unittest.skipUnless(os.name == "posix", "requires POSIX process groups")
+    def test_group_cleanup_attempts_reap_even_after_leader_exit(self):
+        parent = mock.Mock(pid=123)
+        parent.poll.return_value = 1
+        for gone in (False, True):
+            with self.subTest(group_already_gone=gone):
+                parent.reset_mock()
+                with mock.patch.object(
+                    os, "killpg", side_effect=ProcessLookupError if gone else None
+                ) as kill:
+                    reap_owned_test_group(parent)
+                kill.assert_called_once_with(parent.pid, signal.SIGKILL)
+                parent.wait.assert_called_once_with(timeout=2)
 
     def test_late_valid_reply_cannot_change_external_report(self):
         # Test via a separate reader process. It sees the atomic publication
