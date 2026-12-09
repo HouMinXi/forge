@@ -4380,6 +4380,7 @@ def test_concurrent_child_bootstrap_checks_each_live_registration_independently(
         pytest.param(True, 18, None, id="baseline-different"),
         pytest.param(False, 17, "artifact", id="native-stats-consumed-artifact-fails"),
         pytest.param(False, 17, "event", id="native-stats-wait-event-fails"),
+        pytest.param(False, 17, "recorder", id="native-stats-recorder-fails"),
     ],
 )
 def test_waited_pair_checks_and_commits_before_forwarding(
@@ -4519,7 +4520,22 @@ def test_waited_pair_checks_and_commits_before_forwarding(
     if not concurrent:
         second = launch(2, second_value)
     consumed_path = tmp_path / "request-consumed-child-02-child-000000.json"
-    if fault:
+    if fault == "recorder":
+
+        def recorder_fault(hit):
+            delivered.append(hit)
+            raise OSError("recorder failed after adding the hit")
+
+        monkeypatch.setattr(native, "record_trampoline_hit", recorder_fault)
+        with pytest.raises(OSError, match="recorder failed after adding the hit"):
+            owner.complete_child("answer", process=second)
+        assert not owner.requests and len(owner._completed) == 1
+        assert journal.hit_delivery_failed
+        assert consumed_path.is_file()
+        with pytest.raises(ValueError, match="child-hit-delivery-failed"):
+            owner.complete_child("answer", process=second)
+        assert delivered == hits
+    elif fault:
         if fault == "artifact":
 
             def publish_fault(*_args, **_kwargs):
@@ -4554,7 +4570,7 @@ def test_waited_pair_checks_and_commits_before_forwarding(
         def record_hit(hit):
             assert consumed_path.is_file()
             assert events[-1]["state"] == "merged"
-            assert owner.read_completion("answer")["value"] == 17
+            assert not owner.requests
             delivered.append(hit)
 
         monkeypatch.setattr(native, "record_trampoline_hit", record_hit)
@@ -4578,3 +4594,40 @@ def test_wait_journal_refuses_overflow_before_publishing_course_event(monkeypatc
     with pytest.raises(ValueError, match="pytest wait journal is full"):
         journal.consume({"state": "merged"}, child_ref={"name": "child"})
     assert journal.overflow and not published and not journal.consumed
+
+
+@pytest.mark.parametrize("failed", [False, True], ids=["success", "caught-recorder-failure"])
+def test_native_stats_hook_does_not_seal_failed_hit_delivery(compat, monkeypatch, tmp_path, failed):
+    monkeypatch.setattr(
+        compat,
+        "_dispatch",
+        {
+            "evidence": str(tmp_path),
+            "name": "lease-pytest-01.json",
+            "bytes": 1,
+            "sha256": "0" * 64,
+            "run_id": "pair",
+            "slot": 1,
+            "pytest_invocation_phase": "stats",
+        },
+    )
+
+    def invoke(_args, plugins):
+        [observer] = [p for p in plugins if type(p).__name__ == "InvocationObserver"]
+        observer.journal.hit_delivery_failed = failed
+        # A cooperative test can catch the recorder exception and still pass.
+        return 0
+
+    monkeypatch.setattr(pytest, "main", invoke)
+    compat._arm_pytest_hook()
+    path = tmp_path / "native-invocation-child-000001.json"
+    try:
+        if failed:
+            with pytest.raises(ValueError, match="native hit recorder failed"):
+                pytest.main([])
+            assert not path.exists()
+        else:
+            assert pytest.main([]) == 0
+            assert path.is_file()
+    finally:
+        compat._disarm_pytest_hook()

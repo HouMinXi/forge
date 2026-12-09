@@ -6355,6 +6355,8 @@ def _arm_pytest_hook():
             if prefix is not None:
                 sys.pycache_prefix = prefix
             result = original(args, supplied)
+            if observer is not None and observer.journal.hit_delivery_failed:
+                _refuse("incomplete", "native hit recorder failed")
         except BaseException as exc:
             if observer is not None and observer.course_events is not None:
                 observer.course_events.raised(exc)

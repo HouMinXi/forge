@@ -71,6 +71,7 @@ class _InvocationJournal:
         self.events = []
         self.course_events = None
         self.overflow = False
+        self.hit_delivery_failed = False
         self.collection = None
         self.calls = []
         self.reports = []
@@ -274,6 +275,7 @@ class NativeChildFixture:
         self._journal = journal
         self._issued = []
         self._validated_for_delivery = False
+        self._hit_delivery_failed = False
         self._completed = []
         events = journal.course_events if journal else None
         self._child_count = events.child_count if events else 1
@@ -452,6 +454,8 @@ class NativeChildFixture:
             "request_id"
         ):
             raise ValueError("request-mismatch")
+        if self._hit_delivery_failed:
+            raise ValueError("child-hit-delivery-failed")
         if request_label in self.requests:
             raise ValueError("request-consumed")
         if ordinal >= len(self._issued):
@@ -688,9 +692,17 @@ class NativeChildFixture:
             to_deliver,
             event_ref,
         )
+        try:
+            for hit in to_deliver:
+                record_trampoline_hit(hit)
+        except BaseException:
+            # It may already have updated mutmut's in-memory stats. Invalidate
+            # the invocation even if the owning test catches the exception.
+            self._hit_delivery_failed = True
+            if self._journal is not None:
+                self._journal.hit_delivery_failed = True
+            raise
         self._commit_completion(request_label, record)
-        for hit in to_deliver:
-            record_trampoline_hit(hit)
         return record
 
     def _record_wait(self, label, process, record, state, hits, event_ref):

@@ -99,12 +99,14 @@ The caller may run both processes at once, and they may exit in either order.
 
 Each child has its own producer, descriptor and receipt. The parent checks
 that both receipts agree on value, outcome, and hits before committing the
-pair. The baseline checks the same agreement. The native parent forwards the
-hit only after publishing the consumption artifact and wait event and
-committing the pair. If the wait event cannot be written, a partial artifact
-may remain for diagnosis, but it is not a completed pair and no hit is
-forwarded. Missing, swapped, replayed, or inconsistent receipts cannot give
-credit. The single-child and sequential modes keep their ordering constraints.
+pair. The baseline checks the same agreement. The native parent publishes
+the consumption artifact and wait event before forwarding the hit, and only
+marks the pair complete after the recorder returns. A write failure prevents
+forwarding. A recorder exception invalidates the whole native invocation,
+even if the test catches it or the recorder already changed in-memory stats.
+In both cases, partial evidence may remain, but it cannot qualify the run.
+Missing, swapped, replayed, or inconsistent receipts cannot give credit.
+The single-child and sequential modes keep their ordering constraints.
 
 This opt-in admits two cooperating children for the same node and target
 only. It does not admit nested children, arbitrary/independent pytest
