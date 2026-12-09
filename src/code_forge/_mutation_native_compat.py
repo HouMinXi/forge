@@ -13,6 +13,7 @@ import hashlib
 import inspect
 import importlib
 import json
+import keyword
 import math
 import os
 import platform
@@ -395,7 +396,16 @@ def _settings(value: object) -> dict:
 
 def _declaration(value: object) -> dict:
     reason = "invalid-declaration"
-    value = _closed(value, ("schema_version", "mode", "native_settings", "tests"), reason)
+    keys = {"schema_version", "mode", "native_settings", "tests"}
+    if isinstance(value, Mapping):
+        pair_fields = {"sequential_children", "concurrent_children"} & value.keys()
+        if len(pair_fields) > 1:
+            _refuse(reason, "child-pair modes are mutually exclusive")
+        for field in pair_fields:
+            if type(value[field]) is not int or value[field] != 2:
+                _refuse(reason, f"{field} must be exactly two")
+        keys.update(pair_fields)
+    value = _closed(value, keys, reason)
     if type(value["schema_version"]) is not int or value["schema_version"] != 1:
         _refuse(reason, "unknown declaration version")
     if type(value["mode"]) is not str or value["mode"] != "cooperative-prefix":
@@ -429,9 +439,12 @@ def _declaration(value: object) -> dict:
             if not _relative(entry["target_source"], reason).endswith(".py"):
                 _refuse(reason, "target source must be a Python file")
             _digest(entry["target_sha256"], reason)
+            alias = entry["import_alias"]
             if (
-                type(entry["import_alias"]) is not str
-                or entry["import_alias"] != "skill_evolution_mutants"
+                type(alias) is not str
+                or re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]{0,63}", alias) is None
+                or (alias.startswith("__") and alias != "__main__")
+                or keyword.iskeyword(alias)
             ):
                 _refuse(reason, "unsupported import alias")
             for name in ("value_oracle_line", "expected_fail_line"):
@@ -545,7 +558,9 @@ def _root_shapes(roots: object, launcher: str) -> Mapping:
     return roots
 
 
-def _binding_inputs(context: object, roots: object, limits: object, launcher: str, phase: str) -> None:
+def _binding_inputs(
+    context: object, roots: object, limits: object, launcher: str, phase: str, *, concurrent=False
+) -> None:
     reason = "protocol-invalid"
     if type(launcher) is not str or launcher not in ("legacy-direct", "legacy-detached", "registered"):
         _refuse(reason, "unknown launcher")
@@ -576,6 +591,8 @@ def _binding_inputs(context: object, roots: object, limits: object, launcher: st
         _refuse(reason, "native descriptor cannot carry a baseline lease")
     limits = _closed(limits, {*_LIMITS, "owner_limits_ref"}, reason)
     for name, expected in _LIMITS.items():
+        if name == "active_waited_children_per_invocation" and concurrent:
+            expected = 2
         if type(limits[name]) is not int or limits[name] != expected:
             _refuse(reason, "course containment cap is not the fixed exact integer")
     _reference(limits["owner_limits_ref"])
@@ -589,6 +606,9 @@ def prepare_native_binding(
         _refuse("invalid-declaration", "binding producer requires original declaration text")
     declaration = validate_native_exec_declaration(raw)
     _binding_inputs(context, roots, limits, launcher, phase_kind)
+    limits = dict(limits)
+    if _concurrent_children(declaration):
+        limits["active_waited_children_per_invocation"] = 2
     descriptor = copy.deepcopy(dict(context))
     descriptor.update(
         version=1,
@@ -615,17 +635,18 @@ def _descriptor_shape(descriptor: object) -> Mapping:
     descriptor = _closed(descriptor, _CONTEXT_KEYS | _DERIVED_KEYS, reason)
     if type(descriptor["version"]) is not int or descriptor["version"] != 1:
         _refuse(reason, "unknown run descriptor version")
+    try:
+        declaration = _declaration(descriptor["declaration"])
+    except ValueError as exc:
+        raise ValueError("protocol-invalid: malformed bound declaration") from exc
     _binding_inputs(
         {key: descriptor[key] for key in _CONTEXT_KEYS},
         descriptor["roots"],
         descriptor["limits"],
         descriptor["launcher"],
         descriptor["phase_kind"],
+        concurrent=_concurrent_children(declaration),
     )
-    try:
-        declaration = _declaration(descriptor["declaration"])
-    except ValueError as exc:
-        raise ValueError("protocol-invalid: malformed bound declaration") from exc
     _digest(descriptor["original_input_sha256"], reason)
     for key in ("declaration_sha256", "requested_settings_digest"):
         _digest(descriptor[key], reason)
@@ -1946,15 +1967,41 @@ def _read_baseline_descriptor(root, descriptor, *, slot=None):
     return slot, _file_ref(name, expected)
 
 
+def _concurrent_children(declaration):
+    return "concurrent_children" in declaration
+
+
+def _child_count(run):
+    declaration = run["declaration"]
+    return declaration.get("concurrent_children", declaration.get("sequential_children", 1))
+
+
+def _child_producer(slot, ordinal):
+    return f"child-{slot + ordinal * 32:02d}"
+
+
+def _child_ordinal(run, slot, name):
+    for ordinal in range(_child_count(run)):
+        if name == f"lease-{_child_producer(slot, ordinal)}.json":
+            return ordinal
+    _refuse("protocol-invalid", "child lease not declared for invocation")
+
+
+def _request_artifact_name(label, slot, ordinal=0):
+    suffix = "-second" if ordinal else ""
+    return f"request-{label}-slot-{slot:02d}{suffix}-child-000000.json"
+
+
 def _baseline_request_wire(run, run_ref, slot, child_lease_ref, argv):
     """Serialize only the work-order request fields, not local runtime state."""
     contract = _baseline_contract(run)
+    ordinal = _child_ordinal(run, slot, child_lease_ref["name"])
     return {
         "version": 1,
         "run_id": run["run_id"],
         "phase_id": "baseline",
         "invocation_id": f"pytest-{slot:02d}",
-        "request_instance_id": f"child-{slot:02d}:{contract['request_id']}",
+        "request_instance_id": f"{_child_producer(slot, ordinal)}:{contract['request_id']}",
         "request_label": contract["request_id"],
         "nodeid": contract["nodeid"],
         "run_descriptor_ref": run_ref,
@@ -1973,6 +2020,54 @@ def _baseline_request_wire(run, run_ref, slot, child_lease_ref, argv):
     }
 
 
+def _script_tail_contract(run, tail):
+    """Bind the script form to the exact test file already named by this node."""
+    target = next(row for row in run["declaration"]["tests"] if row["role"] == "target")
+    main_target = target["import_alias"] == "__main__"
+    relative = target["target_source"] if main_target else target["test_source"]
+    expected = str(PurePosixPath(run["roots"]["project"]["absolute_path"]) / relative)
+    if not relative.endswith(".py") or tail[0] != expected:
+        _refuse("protocol-invalid", "child script must match its declared source")
+    if main_target:
+        return {"script_sha256": target["target_sha256"], "main_target": True}
+    return {"script_sha256": target["test_sha256"]}
+
+
+def _child_tail_contract(run, tail, *, baseline):
+    if (
+        type(tail) is not list
+        or not 1 <= len(tail) <= _LIMITS["argv_tokens"]
+        or any(type(token) is not str or "\x00" in token for token in tail)
+    ):
+        _refuse("protocol-invalid", "invalid child command")
+    if tail[0] == "-c":
+        if _baseline_contract(run)["import_alias"] == "__main__":
+            _refuse("protocol-invalid", "__main__ requires the declared target script")
+        if (
+            len(tail) < 2
+            or (baseline and len(tail) != 2)
+            or not 0 < len(tail[1].encode("utf-8")) <= _LIMITS["child_code_bytes"]
+        ):
+            _refuse("protocol-invalid", "invalid inline child command")
+        return {}
+    return _script_tail_contract(run, tail)
+
+
+def _baseline_function(tree, *, main_target):
+    """Select the ordinary target function without executing its script guard."""
+    body = tree.body
+    if main_target:
+        guard = body[-1] if len(body) == 2 else None
+        expected = ast.parse("__name__ == '__main__'", mode="eval").body
+        if not isinstance(guard, ast.If) or ast.dump(guard.test) != ast.dump(expected) or guard.orelse:
+            _refuse("baseline-source-mismatch", "expected one final main guard")
+    elif len(body) != 1:
+        _refuse("baseline-source-mismatch", "expected one target definition")
+    if not isinstance(body[0], ast.FunctionDef) or body[0].decorator_list:
+        _refuse("baseline-source-mismatch", "expected one undecorated function")
+    return body[0]
+
+
 def _decode_baseline_request(root, wire, *, name, argv=None):
     """Join the closed wire form to owner-issued artifacts; return local runtime data."""
     supplied_ref = wire["run_descriptor_ref"]
@@ -1980,8 +2075,9 @@ def _decode_baseline_request(root, wire, *, name, argv=None):
     slot, run_ref = _read_baseline_descriptor(root, run)
     if not _typed_equal(supplied_ref, run_ref):
         _refuse("protocol-invalid", "ordinary baseline request names the wrong run descriptor")
-    child_id = f"child-{slot:02d}"
     child_ref = wire["child_producer_lease_ref"]
+    ordinal = _child_ordinal(run, slot, child_ref["name"])
+    child_id = _child_producer(slot, ordinal)
     child = _read_course_ref(root, child_ref, name=f"lease-{child_id}.json", canonical=False)
     expected_child = json.loads(
         _lease_bytes(
@@ -2002,21 +2098,17 @@ def _decode_baseline_request(root, wire, *, name, argv=None):
     if (
         not _typed_equal(child, expected_child)
         or not any(_typed_equal(child_ref, ref) for ref in registry["leases"])
-        or type(tail) is not list
-        or len(tail) != 2
-        or tail[0] != "-c"
-        or type(tail[1]) is not str
-        or not tail[1]
         or (argv is not None and not _typed_equal(argv, tail))
     ):
         _refuse("protocol-invalid", "ordinary baseline request lease or command differs")
     expected = _baseline_request_wire(run, run_ref, slot, child_ref, tail)
-    if not _typed_equal(wire, expected) or name != (
-        f"request-{expected['request_label']}-slot-{slot:02d}-child-000000.json"
+    if not _typed_equal(wire, expected) or name != _request_artifact_name(
+        expected["request_label"], slot, ordinal
     ):
         _refuse("protocol-invalid", "ordinary baseline request differs from issued context")
     return {
         **_baseline_contract(run),
+        **_child_tail_contract(run, tail, baseline=True),
         "phase_kind": "baseline-child",
         "run_id": run["run_id"],
         "invocation_slot": slot,
@@ -2093,8 +2185,22 @@ def issue_baseline(
             ("pytest", index, f"pytest-{index:02d}", "outer", list(_PYTEST_EVENT_KINDS), 96, 131072)
             for index in range(32)
         )
+        count = (
+            _child_count({"declaration": validate_native_exec_declaration(declaration)})
+            if declaration is not None
+            else 1
+        )
         rows.extend(
-            ("child", index, f"child-{index:02d}", f"pytest-{index:02d}", ["child-complete"], 1, 16384)
+            (
+                "child",
+                index,
+                _child_producer(index, ordinal),
+                f"pytest-{index:02d}",
+                ["child-complete"],
+                1,
+                16384,
+            )
+            for ordinal in range(count)
             for index in range(32)
         )
         for role, index, producer, owner, kinds, events, size in rows:
@@ -2257,11 +2363,12 @@ def bind_generated_inventory(binding: Mapping, *, native_root: Path) -> Mapping:
     for path in (original, generated, meta, spans):
         if path.resolve(strict=True) != path or not path.is_file():
             _refuse("invalid-inventory", "source or sidecar is not a contained regular file")
-    if hashlib.sha256(original.read_bytes()).hexdigest() != binding["target_sha256"]:
+    original_raw = _read_course_artifact(original.parent, original.name, cap=_LIMITS["original_bytes"])
+    if hashlib.sha256(original_raw).hexdigest() != binding["target_sha256"]:
         _refuse("invalid-inventory", "original source digest differs")
-    raw = generated.read_bytes()
-    meta_raw = meta.read_bytes()
-    spans_raw = spans.read_bytes()
+    raw = _read_course_artifact(generated.parent, generated.name, cap=_LIMITS["generated_file_bytes"])
+    meta_raw = _read_course_artifact(meta.parent, meta.name)
+    spans_raw = _read_course_artifact(spans.parent, spans.name)
     metadata = json.loads(meta_raw)
     span_file = json.loads(spans_raw)
     [key] = metadata["exit_code_by_key"]
@@ -2333,7 +2440,7 @@ def _seal_native_generation(*, root, run, binding):
         _refuse("invalid-inventory", "metadata changed during generation seal")
     projection = _dispatch_inventory_projection(inventory)
     generated = _read_course_artifact(
-        source.parent, source.name, cap=min(_RECORD_LIMIT, run["limits"]["generated_file_bytes"])
+        source.parent, source.name, cap=run["limits"]["generated_file_bytes"]
     )
     if hashlib.sha256(generated).hexdigest() != projection["sha256"]:
         _refuse("invalid-inventory", "generated source changed during sealing")
@@ -2400,7 +2507,12 @@ def _read_course_ref(root, ref, *, name=None, canonical=True, cap=_CALL_READ_LIM
 
 
 def _course_event_name(producer, sequence):
-    if re.fullmatch(r"(?:outer|native|(?:pytest|child)-(?:0[0-9]|[12][0-9]|3[01]))", producer) is None:
+    if (
+        re.fullmatch(
+            r"(?:outer|native|pytest-(?:[0-2][0-9]|3[01])|child-(?:[0-5][0-9]|6[0-3]))", producer
+        )
+        is None
+    ):
         _refuse("protocol-invalid", "invalid event producer")
     if type(sequence) is not int or not 0 <= sequence < 256:
         _refuse("protocol-invalid", "invalid event sequence")
@@ -2496,14 +2608,20 @@ def _child_event_body(root, request, receipt):
 
 def _publish_child_event(root, request, receipt):
     event = _child_event_body(root, request, receipt)
-    _require_open_child_registration(root, event, receipt["request_descriptor_ref"])
+    _require_open_child_registration(
+        root,
+        {**event, "request_label": request["request_id"]},
+        receipt["request_descriptor_ref"],
+        concurrent=request.get("_concurrent_children") is True,
+    )
     return _publish_course_event(root, lease_ref=request["child_producer_lease_ref"], event=event)
 
 
-def _require_open_child_registration(root, child, request_ref):
-    """Cooperatively refuse a missing or closed registration before publication."""
+def _require_open_child_registration(root, child, request_ref, *, concurrent=False):
+    """Check this child's exact pending registration in its owner's stream."""
     producer = child["invocation_id"]
-    registered = False
+    active = []
+    seen = set()
     for sequence in range(96):
         name = _course_event_name(producer, sequence)
         try:
@@ -2519,19 +2637,36 @@ def _require_open_child_registration(root, child, request_ref):
             or event.get("phase_id") != child["phase_id"]
         ):
             _refuse("protocol-invalid", "child registration stream identity differs")
+        instance = event.get("request_instance_id")
         if event.get("kind") == "request-registered":
-            if (
-                registered
-                or event.get("nodeid") != child["nodeid"]
-                or event.get("request_instance_id") != child["request_instance_id"]
-                or not _typed_equal(event.get("payload"), {"request_descriptor_ref": request_ref})
-            ):
+            if concurrent:
+                slot = int(producer.removeprefix("pytest-"))
+                expected = _child_producer(slot, len(seen)) + ":" + child["request_label"]
+                ready = len(seen) < 2 and instance == expected
+            else:
+                ready = not active
+            if not ready or instance in seen or event.get("nodeid") != child["nodeid"]:
                 _refuse("protocol-invalid", "child registration does not bind this request")
-            registered = True
-        if event.get("kind") == "call-closed" and event.get("nodeid") == child["nodeid"]:
+            active.append(event)
+            seen.add(instance)
+        elif event.get("kind") == "request-consumed":
+            if (
+                not active
+                or (concurrent and len(seen) != 2)
+                or instance != active[0]["request_instance_id"]
+                or event.get("nodeid") != child["nodeid"]
+                or event["payload"].get("state") == "rejected"
+            ):
+                _refuse("protocol-invalid", "child wait order differs")
+            active.pop(0)
+        elif event.get("kind") == "call-closed" and event.get("nodeid") == child["nodeid"]:
             _refuse("protocol-invalid", "child registration was already closed")
-    if not registered:
-        _refuse("protocol-invalid", "child registration event is missing")
+    if not any(
+        row["request_instance_id"] == child["request_instance_id"]
+        and _typed_equal(row["payload"], {"request_descriptor_ref": request_ref})
+        for row in active
+    ):
+        _refuse("protocol-invalid", "child registration event is missing or mismatched")
 
 
 def _verify_child_event(root, request, receipt, *, run=None):
@@ -2718,15 +2853,17 @@ def _pytest_course_lease(root, *, registry_ref, identity, ref, slot):
     return lease
 
 
-def _call_boundaries(producer, sequence, *, target, completed):
+def _call_boundaries(producer, sequence, *, target, completed, child_count=1):
     rows = [{"producer_id": producer, "last_sequence": sequence - 1, "terminal": False}]
     if target:
-        rows.append(
+        slot = int(producer.removeprefix("pytest-"))
+        rows.extend(
             {
-                "producer_id": producer.replace("pytest-", "child-", 1),
+                "producer_id": _child_producer(slot, ordinal),
                 "last_sequence": 0 if completed else None,
                 "terminal": True,
             }
+            for ordinal in range(child_count)
         )
     return rows
 
@@ -2768,6 +2905,8 @@ class _PytestCourseEvents:
             else next(row for row in run["declaration"]["tests"] if row["role"] == "target")
         )
         self.target_node = self.target["nodeid"]
+        self.child_count = _child_count(run)
+        self.concurrent = _concurrent_children(run["declaration"])
         self.open_node = None
         self.closed_nodes = set()
         self.call_refs = []
@@ -2840,16 +2979,22 @@ class _PytestCourseEvents:
         self.open_node = nodeid
 
     def require_open_request(self, nodeid, *, pending):
-        if (
-            nodeid != self.open_node
-            or nodeid != self.target_node
-            or self.consumed
-            or len(self.registered) != int(pending)
-        ):
+        registered, consumed = len(self.registered), len(self.consumed)
+        if self.concurrent:
+            # The parallel pair is issued in full before consuming either wait.
+            ready = (
+                consumed < registered == self.child_count
+                if pending
+                else (consumed == 0 and registered < self.child_count)
+            )
+        else:
+            ready = consumed < self.child_count and registered == consumed + int(pending)
+        if nodeid != self.open_node or nodeid != self.target_node or self.rejected_wait or not ready:
             _refuse("protocol-invalid", "pytest request is not open for this call")
 
-    def _instance(self, label):
-        return self.identity["producer_id"].replace("pytest-", "child-", 1) + ":" + label
+    def _instance(self, label, ordinal):
+        slot = int(self.identity["producer_id"].removeprefix("pytest-"))
+        return _child_producer(slot, ordinal) + ":" + label
 
     def request(self, *, label, nodeid, ref):
         self.require_open_request(nodeid, pending=False)
@@ -2858,7 +3003,7 @@ class _PytestCourseEvents:
                 "request-registered",
                 {"request_descriptor_ref": ref},
                 nodeid=nodeid,
-                request_instance=self._instance(label),
+                request_instance=self._instance(label, len(self.registered)),
             )
         )
 
@@ -2874,7 +3019,7 @@ class _PytestCourseEvents:
                 "request-consumed",
                 {"completion_ref": child_ref, **{key: observation[key] for key in _PYTEST_WAIT_FIELDS}},
                 nodeid=nodeid,
-                request_instance=self._instance(observation["request_id"]),
+                request_instance=self._instance(observation["request_id"], len(self.consumed)),
             )
         )
 
@@ -2883,9 +3028,9 @@ class _PytestCourseEvents:
         if self.open_node != nodeid:
             _refuse("protocol-invalid", "pytest cannot close a different call")
         target = nodeid == self.target_node
-        completed = len(self.consumed) == 1 and not self.rejected_wait
+        completed = len(self.consumed) == self.child_count and not self.rejected_wait
         accepted = (
-            len(self.registered) == 1 and completed and call["receipt_ref"] is not None
+            len(self.registered) == self.child_count and completed and call["receipt_ref"] is not None
             if target
             else not self.registered and not completed and call["receipt_ref"] is None
         )
@@ -2896,7 +3041,11 @@ class _PytestCourseEvents:
                 "registered_request_refs": self.registered.copy(),
                 "consumed_refs": self.consumed.copy(),
                 "producer_boundaries": _call_boundaries(
-                    self.identity["producer_id"], len(self.refs), target=target, completed=completed
+                    self.identity["producer_id"],
+                    len(self.refs),
+                    target=target,
+                    completed=completed,
+                    child_count=self.child_count,
                 ),
                 "accepted": accepted,
             },
@@ -2980,6 +3129,7 @@ class _PytestCourseEvents:
                     len(self.refs),
                     target=self.matched_child,
                     completed=self.matched_child,
+                    child_count=self.child_count,
                 ),
                 "accepted": accepted,
             },
@@ -3168,24 +3318,28 @@ def _expected_pytest_session_events(row, refs, *, producer, child_ref, failure):
         body = entry["payload"]
         index = 3 + len(events)
         if kind in ("request-registered", "request-consumed"):
-            instance = producer.replace("pytest-", "child-", 1) + ":" + body["request_id"]
+            slot = int(producer.removeprefix("pytest-"))
+            ordinal = len(registered) if kind == "request-registered" else len(consumed)
+            instance = _child_producer(slot, ordinal) + ":" + body["request_id"]
             if index >= len(refs):
                 _refuse("incomplete", "pytest request or consumption file reference is missing")
             if kind == "request-registered":
                 registered.append(refs[index])
                 payload = {"request_descriptor_ref": body["request_descriptor_ref"]}
             else:
-                if child_ref is None:
+                child_refs = child_ref if isinstance(child_ref, list) else [child_ref]
+                if ordinal >= len(child_refs) or child_refs[ordinal] is None:
                     _refuse("incomplete", "pytest consumption has no waited child event")
                 consumed.append(refs[index])
                 payload = {
-                    "completion_ref": child_ref,
+                    "completion_ref": child_refs[ordinal],
                     **{key: body[key] for key in _PYTEST_WAIT_FIELDS},
                 }
             events.append((kind, payload, body["nodeid"], instance))
         elif kind == "call-closed":
             target = body["call"]["receipt_ref"] is not None
-            if (len(registered), len(consumed)) != ((1, 1) if target else (0, 0)):
+            count = (len(child_ref) if isinstance(child_ref, list) else 1) if target else 0
+            if (len(registered), len(consumed)) != (count, count):
                 _refuse("incomplete", "pytest call has mismatched request or consumption")
             events.append(
                 (
@@ -3195,7 +3349,7 @@ def _expected_pytest_session_events(row, refs, *, producer, child_ref, failure):
                         "registered_request_refs": registered,
                         "consumed_refs": consumed,
                         "producer_boundaries": _call_boundaries(
-                            producer, index, target=target, completed=target
+                            producer, index, target=target, completed=target, child_count=count
                         ),
                         "accepted": True,
                     },
@@ -3240,7 +3394,11 @@ def _expected_pytest_session_events(row, refs, *, producer, child_ref, failure):
                         "call_closed_refs": call_refs,
                         "report_refs": report_refs,
                         "producer_boundaries": _call_boundaries(
-                            producer, index, target=observed, completed=observed
+                            producer,
+                            index,
+                            target=observed,
+                            completed=observed,
+                            child_count=len(child_ref) if isinstance(child_ref, list) else 1,
                         ),
                         "accepted": True,
                     },
@@ -3509,8 +3667,9 @@ _GENERATED_SOURCE_ARTIFACT = "generation-source.py"
 
 
 def _read_generated_source(root, ref):
-    _reference(ref, cap=_RECORD_LIMIT)
-    raw = _read_course_artifact(root, _GENERATED_SOURCE_ARTIFACT, cap=_RECORD_LIMIT)
+    cap = _LIMITS["generated_file_bytes"]
+    _reference(ref, cap=cap)
+    raw = _read_course_artifact(root, _GENERATED_SOURCE_ARTIFACT, cap=cap)
     if not _typed_equal(ref, _file_ref(_GENERATED_SOURCE_ARTIFACT, raw)):
         _refuse("invalid-inventory", "sealed generated artifact digest or size differs")
     return raw
@@ -3556,11 +3715,6 @@ def _decode_native_request(root, wire, *, name, argv=None):
     if (
         type(mode) is not str
         or mode not in ("stats", "", "fail", inventory["key"])
-        or type(tail) is not list
-        or not 2 <= len(tail) <= _LIMITS["argv_tokens"]
-        or any(type(token) is not str for token in tail)
-        or tail[0] != "-c"
-        or not 0 < len(tail[1].encode("utf-8")) <= _LIMITS["child_code_bytes"]
         or (argv is not None and not _typed_equal(argv, tail))
     ):
         _refuse("protocol-invalid", "native request mode or command differs")
@@ -3569,7 +3723,8 @@ def _decode_native_request(root, wire, *, name, argv=None):
     slot = child["slot"]
     if type(slot) is not int or not 0 <= slot < 32:
         _refuse("protocol-invalid", "native request has an invalid child slot")
-    child_id, parent_id = f"child-{slot:02d}", f"pytest-{slot:02d}"
+    ordinal = _child_ordinal(run, slot, child_ref["name"])
+    child_id, parent_id = _child_producer(slot, ordinal), f"pytest-{slot:02d}"
     registry_ref = run["producer_registry_ref"]
     registry = _read_course_ref(root, registry_ref, name="registry.json", canonical=False)
     [pytest_ref] = [ref for ref in registry["leases"] if ref["name"] == f"lease-{parent_id}.json"]
@@ -3609,8 +3764,8 @@ def _decode_native_request(root, wire, *, name, argv=None):
         seal=seal,
         mode=mode,
     )
-    if not _typed_equal(wire, expected) or name != (
-        f"request-{expected['request_label']}-slot-{slot:02d}-child-000000.json"
+    if not _typed_equal(wire, expected) or name != _request_artifact_name(
+        expected["request_label"], slot, ordinal
     ):
         _refuse("protocol-invalid", "native request differs from issued context")
     vendor = _native_configuration()
@@ -3623,6 +3778,7 @@ def _decode_native_request(root, wire, *, name, argv=None):
     }
     return {
         **_baseline_contract(run),
+        **_child_tail_contract(run, tail, baseline=False),
         **config_request,
         "version": 1,
         "phase_kind": "child",
@@ -4022,8 +4178,11 @@ def _verify_native_child_course(*, descriptor, evidence_root: Path) -> dict:
     event_refs = []
     config_event_ref = None
     seal_ref = None
-    for slot in range(32):
-        name = f"request-consumed-child-{slot:02d}-child-000000.json"
+    count = _child_count(run)
+    pending = {}
+    for slot, ordinal in ((s, o) for s in range(32) for o in range(count)):
+        producer = _child_producer(slot, ordinal)
+        name = f"request-consumed-{producer}-child-000000.json"
         try:
             raw = _read_course_artifact(evidence_root, name)
         except FileNotFoundError:
@@ -4031,12 +4190,11 @@ def _verify_native_child_course(*, descriptor, evidence_root: Path) -> dict:
         row = json.loads(raw)
         if _json_bytes(row) + b"\n" != raw:
             _refuse("incomplete", "consumption encoding differs")
-        producer = f"child-{slot:02d}"
         receipt = _read_course_ref(
             evidence_root, row["receipt_ref"], name=f"child-complete-{producer}-child-000000.json"
         )
         request_ref = row["request_descriptor_ref"]
-        request_name = f"request-{request_id}-slot-{slot:02d}-child-000000.json"
+        request_name = _request_artifact_name(request_id, slot, ordinal)
         req = _decode_native_request(
             evidence_root,
             _read_course_ref(evidence_root, request_ref, name=request_name),
@@ -4090,7 +4248,9 @@ def _verify_native_child_course(*, descriptor, evidence_root: Path) -> dict:
             or receipt.get("observed_native_mode_at_completion") != mode
             or receipt.get("bootstrap_complete") is not True
             or not _typed_equal(row.get("hits"), receipt.get("hits"))
-            or not _typed_equal(row.get("recorder_calls"), len(receipt["hits"]))
+            or not _typed_equal(
+                row.get("recorder_calls"), len(receipt["hits"]) if ordinal == count - 1 else 0
+            )
         ):
             _refuse("incomplete", "consumed receipt differs from real wait or hit evidence")
         bound_run, effective, effective_digest = _load_course_config(evidence_root, req)
@@ -4129,6 +4289,33 @@ def _verify_native_child_course(*, descriptor, evidence_root: Path) -> dict:
         if receipt.get("observed_alias") != target["import_alias"]:
             _refuse("protocol-invalid", "native child alias differs from declaration")
         event_ref = _verify_child_event(evidence_root, req, receipt, run=run)
+        request = {"request_id": request_id, "nodeid": node, "request_descriptor_ref": request_ref}
+        merged = mode == "stats" and ordinal == count - 1
+        wait = {
+            "request_id": request_id,
+            "nodeid": node,
+            "completion_ref": row["receipt_ref"],
+            "wait_returncode": row["returncode"],
+            "waited_child_pid": row["pid"],
+            "wait_owner_pid": row["owner_pid"],
+            "state": "merged" if merged else "validated-no-stats",
+            "merged_hits": row["hits"] if merged else [],
+        }
+        artifacts = (_file_ref(name, raw), request_ref, row["receipt_ref"])
+        values = pending.setdefault(slot, [])
+        if len(values) != ordinal or any(
+            prior[0] != mode
+            or prior[1]["owner_pid"] != row["owner_pid"]
+            or prior[1]["pid"] == row["pid"]
+            or not _typed_equal(prior[1]["hits"], row["hits"])
+            or not _typed_equal(prior[2]["value"], receipt["value"])
+            or prior[2]["outcome"] != receipt["outcome"]
+            for prior in values
+        ):
+            _refuse("incomplete", "sequential child wait differs from its own invocation")
+        values.append((mode, row, receipt, request, wait, artifacts, event_ref))
+        if ordinal != count - 1:
+            continue
         invocation_name = f"native-invocation-child-{slot:06d}.json"
         invocation_ref = _file_ref(
             invocation_name, _read_course_artifact(evidence_root, invocation_name)
@@ -4144,34 +4331,20 @@ def _verify_native_child_course(*, descriptor, evidence_root: Path) -> dict:
             or not _pytest_invocation_matches(
                 invocation,
                 nodeid=node,
-                receipt_ref=row["receipt_ref"],
-                request={
-                    "request_id": request_id,
-                    "nodeid": node,
-                    "request_descriptor_ref": request_ref,
-                },
-                wait={
-                    "request_id": request_id,
-                    "nodeid": node,
-                    "completion_ref": row["receipt_ref"],
-                    "wait_returncode": row["returncode"],
-                    "waited_child_pid": row["pid"],
-                    "wait_owner_pid": row["owner_pid"],
-                    "state": "merged" if phase == "stats" else "validated-no-stats",
-                    "merged_hits": row["hits"] if phase == "stats" else [],
-                },
+                receipt_ref=values[0][1]["receipt_ref"],
+                request=[value[3] for value in values],
+                wait=[value[4] for value in values],
                 target_outcome="failed" if phase in ("fail", "scheduled") else "passed",
+                concurrent=_concurrent_children(run["declaration"]),
             )
         ):
             _refuse("incomplete", "native pytest invocation differs from waited child")
-        receipts[mode] = (receipt, req["pytest_producer_lease_ref"], slot)
-        receipt_refs[mode] = (
-            _file_ref(name, raw),
-            request_ref,
-            row["receipt_ref"],
-            invocation_ref,
-        )
-        event_refs.append(event_ref)
+        receipts[mode] = (values[0][2], req["pytest_producer_lease_ref"], slot)
+        receipt_refs[mode] = (*[ref for value in values for ref in value[5]], invocation_ref)
+        event_refs.append([value[6] for value in values])
+        del pending[slot]
+    if pending:
+        _refuse("incomplete", "sequential child wait is missing")
     if seal_ref is None:
         _refuse("incomplete", "no waited native children")
     key = seal["inventory"]["key"]
@@ -4234,7 +4407,7 @@ def _verify_native_child_course(*, descriptor, evidence_root: Path) -> dict:
         "receipt_refs": receipt_refs,
         "event_refs": sorted(
             [
-                *event_refs,
+                *(ref for group in event_refs for ref in group),
                 config_event_ref,
                 generation_event_ref,
                 *native_event_refs,
@@ -4315,32 +4488,40 @@ def _declared_collection_matches(observed, expected):
     return len(observed) == len(expected) and set(observed) == set(expected)
 
 
-def _baseline_invocation_matches(invocation, *, nodeid, receipt_ref, request_ref, waited):
-    """Match a successful ordinary baseline to its child and pytest reports."""
+def _baseline_invocation_matches(
+    invocation, *, nodeid, receipt_ref, request_ref, waited, extras=(), concurrent=False
+):
+    """Match an ordinary baseline to every expected wait and pytest report."""
+    pairs = [(receipt_ref, request_ref, waited), *extras]
     return invocation.get("phase") == "baseline" and _pytest_invocation_matches(
         invocation,
         nodeid=nodeid,
         receipt_ref=receipt_ref,
         target_outcome="passed",
-        request={
-            "request_id": waited["request_id"],
-            "nodeid": nodeid,
-            "request_descriptor_ref": request_ref,
-        },
-        wait={
-            "request_id": waited["request_id"],
-            "nodeid": nodeid,
-            "completion_ref": receipt_ref,
-            "wait_returncode": waited["wait_returncode"],
-            "waited_child_pid": waited["waited_child_pid"],
-            "wait_owner_pid": waited["wait_owner_pid"],
-            "state": "validated-no-stats",
-            "merged_hits": [],
-        },
+        concurrent=concurrent,
+        request=[
+            {"request_id": row["request_id"], "nodeid": nodeid, "request_descriptor_ref": req}
+            for _, req, row in pairs
+        ],
+        wait=[
+            {
+                "request_id": row["request_id"],
+                "nodeid": nodeid,
+                "completion_ref": ref,
+                "wait_returncode": row["wait_returncode"],
+                "waited_child_pid": row["waited_child_pid"],
+                "wait_owner_pid": row["wait_owner_pid"],
+                "state": "validated-no-stats",
+                "merged_hits": [],
+            }
+            for ref, _, row in pairs
+        ],
     )
 
 
-def _pytest_invocation_matches(invocation, *, nodeid, receipt_ref, target_outcome, request, wait):
+def _pytest_invocation_matches(
+    invocation, *, nodeid, receipt_ref, target_outcome, request, wait, concurrent=False
+):
     """Match collection and actual phases; a target failure may stop the run."""
     from code_forge._mutation_native_pytest import _invocation_events_match
 
@@ -4393,7 +4574,7 @@ def _pytest_invocation_matches(invocation, *, nodeid, receipt_ref, target_outcom
         target_seen
         and index == len(reports)
         and _typed_equal(invocation.get("calls"), expected_calls)
-        and _invocation_events_match(invocation, request=request, wait=wait)
+        and _invocation_events_match(invocation, request=request, wait=wait, concurrent=concurrent)
     )
 
 
@@ -4600,7 +4781,7 @@ def _unused_course_leases(root, run, refs):
     expected = (
         ["outer", "native"]
         + [f"pytest-{i:02d}" for i in range(32)]
-        + [f"child-{i:02d}" for i in range(32)]
+        + [_child_producer(i, ordinal) for ordinal in range(_child_count(run)) for i in range(32)]
     )
     if (
         not _typed_equal(registry.get("version"), 1)
@@ -4613,12 +4794,17 @@ def _unused_course_leases(root, run, refs):
     for producer, ref in zip(expected, registry["leases"], strict=True):
         lease = _read_course_ref(root, ref, name=f"lease-{producer}.json", canonical=False)
         role, _, slot = producer.partition("-")
-        owner = {"outer": None, "native": "outer", "pytest": "outer"}.get(role, f"pytest-{slot}")
+        actual_slot = int(slot) if slot else None
+        if role == "child":
+            actual_slot %= 32
+        owner = {"outer": None, "native": "outer", "pytest": "outer"}.get(
+            role, f"pytest-{actual_slot or 0:02d}"
+        )
         if (
             lease.get("producer_id") != producer
             or lease.get("role") != role
             or lease.get("run_id") != run["run_id"]
-            or not _typed_equal(lease.get("slot"), int(slot) if slot else None)
+            or not _typed_equal(lease.get("slot"), actual_slot)
             or lease.get("owner_producer_id") != owner
         ):
             _refuse("incomplete", "departure lease identity differs")
@@ -4733,6 +4919,55 @@ def _reconcile_departed_native_children(evidence_root: Path, *, launcher, baseli
         invocation = _read_course_ref(
             evidence_root, invocation_ref, name=f"baseline-invocation-{slot:02d}-child-000000.json"
         )
+        extra_waits = verified.get("sequential_waits", [])
+        if type(extra_waits) is not list or len(extra_waits) != _child_count(run) - 1:
+            _refuse("incomplete", "baseline sequential wait is missing")
+        extras, extra_refs, extra_events = [], [], []
+        for ordinal, extra in enumerate(extra_waits, start=1):
+            second_producer = _child_producer(slot, ordinal)
+            second_ref = extra["receipt_ref"]
+            second = _read_course_ref(
+                evidence_root, second_ref, name=f"child-complete-{second_producer}-child-000000.json"
+            )
+            second_req_ref = second["request_descriptor_ref"]
+            second_name = _request_artifact_name(target["request_id"], slot, ordinal)
+            second_req = _decode_baseline_request(
+                evidence_root,
+                _read_course_ref(evidence_root, second_req_ref, name=second_name),
+                name=second_name,
+            )
+            identity_except_child = {"child_producer_id", "child_producer_lease_ref"}
+            if (
+                not _typed_equal(
+                    {k: v for k, v in second_req.items() if k not in identity_except_child},
+                    {k: v for k, v in request.items() if k not in identity_except_child},
+                )
+                or not _typed_equal(
+                    second,
+                    {
+                        **child,
+                        "producer_id": second_producer,
+                        "producer_pid": extra["waited_child_pid"],
+                        "request_descriptor_ref": second_req_ref,
+                    },
+                )
+                or second["producer_pid"] == child["producer_pid"]
+                or not _typed_equal(
+                    extra,
+                    {
+                        "request_id": target["request_id"],
+                        "waited_child_pid": second["producer_pid"],
+                        "wait_owner_pid": verified["wait_owner_pid"],
+                        "wait_returncode": 0,
+                        "receipt_ref": second_ref,
+                    },
+                )
+            ):
+                _refuse("incomplete", "baseline sequential child does not match its wait")
+            extra_event = _verify_child_event(evidence_root, second_req, second)
+            extras.append((second_ref, second_req_ref, extra))
+            extra_refs.extend((second_ref, second_req_ref, extra_event))
+            extra_events.append(extra_event)
         if (
             invocation.get("run_id") != run["run_id"]
             or not _typed_equal(invocation.get("invocation_slot"), slot)
@@ -4744,6 +4979,8 @@ def _reconcile_departed_native_children(evidence_root: Path, *, launcher, baseli
                 receipt_ref=child_ref,
                 request_ref=request_ref,
                 waited=verified,
+                extras=extras,
+                concurrent=_concurrent_children(run["declaration"]),
             )
         ):
             _refuse("incomplete", "ordinary pytest invocation differs from owner record")
@@ -4777,10 +5014,11 @@ def _reconcile_departed_native_children(evidence_root: Path, *, launcher, baseli
             run_ref=baseline_ref,
             config_ref=None,
             row=invocation,
-            child_ref=event_ref,
+            child_ref=[event_ref, *extra_events],
         )
         refs.extend(
             (
+                *extra_refs,
                 verified_ref,
                 child_ref,
                 request_ref,
@@ -4910,6 +5148,10 @@ def _course_inventory_budget(root):
                         _refuse("protocol-invalid", "unexpected event file name")
                     if size > _RECORD_LIMIT:
                         _refuse("limit-exceeded", "retained event exceeds the record limit")
+                elif not config and entry.name == _GENERATED_SOURCE_ARTIFACT:
+                    # Source keeps a separate cap, but is still charged to the total.
+                    if not 0 < size <= _LIMITS["generated_file_bytes"]:
+                        _refuse("protocol-invalid", "generated artifact has wrong type or size")
                 else:
                     non_events += size
                 if total > _LIMITS["evidence_bytes"] - _RECORD_LIMIT or non_events > 1024 * 1024:
@@ -4923,7 +5165,9 @@ def _write_course_verdict(
     registry = _read_course_ref(
         root, run["producer_registry_ref"], name="registry.json", canonical=False
     )
-    if registry.get("run_id") != run["run_id"] or len(registry.get("leases", [])) != 66:
+    if registry.get("run_id") != run["run_id"] or len(
+        registry.get("leases", [])
+    ) != 34 + 32 * _child_count(run):
         _refuse("protocol-invalid", "outer registry reservation differs")
     lease_ref = registry["leases"][0]
     lease = _read_course_ref(root, lease_ref, name="lease-outer.json", canonical=False)

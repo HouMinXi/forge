@@ -711,6 +711,15 @@ class TestDeclaration:
         assert type(validated["schema_version"]) is int
         assert type(validated["native_settings"]["track_dependencies"]) is bool
 
+    def test_declared_import_alias_is_a_bounded_module_name(self, compat, declaration):
+        for alias in ("skill_evolution_mutants", "alternate_subject_2", "_local", "a" * 64):
+            candidate = _changed(declaration, ("tests", 0, "import_alias"), alias)
+            assert compat.validate_native_exec_declaration(_raw(candidate)) == candidate
+        for alias in ("", "a" * 65, "a.b", "a/b", "1name", "__other__", "class", "caf\u00e9", True):
+            candidate = _changed(declaration, ("tests", 0, "import_alias"), alias)
+            with _refused("invalid-declaration"):
+                compat.validate_native_exec_declaration(_raw(candidate))
+
     def test_canonicalization_exact_utf8_bytes_without_lf(self, compat, declaration):
         result = compat.canonicalize_native_exec_declaration(declaration)
         assert type(result) is bytes
@@ -873,7 +882,7 @@ class TestDeclaration:
             (("tests", 0, "expected_fail_line"), -1),
             (("tests", 0, "expected_fail_line"), 1.5),
             (("tests", 0, "expected_fail_line"), 10),
-            (("tests", 0, "import_alias"), "subject"),
+            (("tests", 0, "import_alias"), "subject.module"),
             (("tests", 0, "nodeid"), ""),
             (("tests", 0, "nodeid"), "tests/*::test_target"),
             (("tests", 0, "nodeid"), "tests/test_subject.py::test_?"),
@@ -4023,3 +4032,339 @@ class TestRegisteredBinding:
             assert sys.pycache_prefix == startup
         finally:
             compat._disarm_pytest_hook()
+
+
+def test_child_script_is_bound_to_the_exact_declared_test_source(compat, declaration):
+    run = {
+        "declaration": declaration,
+        "roots": {"project": {"absolute_path": "/workspace"}},
+    }
+    target = next(row for row in declaration["tests"] if row["role"] == "target")
+    script = "/workspace/" + target["test_source"]
+    for baseline in True, False:
+        assert compat._child_tail_contract(run, [script, "--fixture"], baseline=baseline) == {
+            "script_sha256": target["test_sha256"],
+        }
+        for other in ["/tmp/other.py", "/workspace/other.py", "tests/test_subject.py", "-m"]:
+            with _refused("protocol-invalid"):
+                compat._child_tail_contract(run, [other], baseline=baseline)
+
+
+def test_child_script_uses_main_module_and_rechecks_source(compat, tmp_path):
+    import sys
+
+    from code_forge import _mutation_native_bootstrap as bootstrap
+
+    path = tmp_path / "test_driver.py"
+    content = (
+        b"import __main__, sys\n"
+        b"if __name__ == '__main__':\n"
+        b"    result = (__main__.__dict__ is globals(), __file__, sys.argv[:], sys.path[0])\n"
+    )
+    path.write_bytes(content)
+    admitted = {"project_root": str(tmp_path), "script_sha256": hashlib.sha256(content).hexdigest()}
+    before = sys.modules["__main__"], sys.argv, sys.path[0]
+    with bootstrap._child_program(admitted, [str(path), "with space"]) as (program, state):
+        exec(program, state)  # noqa: S102 - isolated test source
+    assert state["result"] == (True, str(path), [str(path), "with space"], str(tmp_path))
+    assert (sys.modules["__main__"], sys.argv, sys.path[0]) == before
+    path.write_bytes(b"raise AssertionError('unadmitted bytes')\n")
+    with pytest.raises(ValueError, match="bytes differ"):
+        with bootstrap._child_program(admitted, [str(path)]):
+            pytest.fail("unadmitted script entered execution")
+    path.unlink()
+    elsewhere = tmp_path / "other.py"
+    elsewhere.write_bytes(content)
+    path.symlink_to(elsewhere)
+    with pytest.raises(ValueError, match="admitted regular file"):
+        with bootstrap._child_program(admitted, [str(path)]):
+            pytest.fail("symlink entered execution")
+
+
+def test_main_target_script_binds_to_target_not_pytest_file(compat, declaration):
+    target = next(row for row in declaration["tests"] if row["role"] == "target")
+    target["import_alias"] = "__main__"
+    assert compat.validate_native_exec_declaration(_raw(declaration)) == declaration
+    run = {
+        **dict.fromkeys(
+            ("requested_settings_digest", "original_input_sha256", "declaration_sha256"), "0" * 64
+        ),
+        "declaration": declaration,
+        "roots": {"project": {"absolute_path": "/workspace"}},
+    }
+    for baseline in (True, False):
+        assert compat._child_tail_contract(run, ["/workspace/subject.py"], baseline=baseline) == {
+            "script_sha256": target["target_sha256"],
+            "main_target": True,
+        }
+        for tail in (["-c", "print(1)"], ["/workspace/tests/test_subject.py"]):
+            with _refused("protocol-invalid"):
+                compat._child_tail_contract(run, tail, baseline=baseline)
+
+
+def test_main_target_keeps_argv_but_compiles_sealed_generated_source(compat, tmp_path):
+    from code_forge import _mutation_native_bootstrap as bootstrap
+
+    path = tmp_path / "subject.py"
+    generated = tmp_path / "mutants" / "subject.py"
+    generated.parent.mkdir()
+    raw = b"def value():\n    return 17\nif __name__ == '__main__':\n    result = value()\n"
+    changed = raw.replace(b"17", b"18")
+    path.write_bytes(raw)
+    generated.write_bytes(changed)
+    actual = compat._baseline_function(ast.parse(raw), main_target=True)
+    assert actual.name == "value"
+    for invalid in (raw.split(b"if ")[0], raw.replace(b"__name__", b"other")):
+        with _refused("baseline-source-mismatch"):
+            compat._baseline_function(ast.parse(invalid), main_target=True)
+    admitted = {
+        "project_root": str(tmp_path),
+        "script_sha256": hashlib.sha256(raw).hexdigest(),
+        "main_target": True,
+    }
+    inv = {"source": generated, "sha256": hashlib.sha256(changed).hexdigest()}
+    for baseline, result, compiled in ((True, 17, path), (False, 18, generated)):
+        with bootstrap._child_program(
+            admitted, [str(path), "argument"], baseline=baseline, inventory=inv
+        ) as (program, ns):
+            assert program.co_filename == str(compiled)
+            exec(program, ns)  # noqa: S102 - isolated test source
+            assert ns["result"] == result and ns["__file__"] == str(path)
+    generated.write_bytes(raw)
+    with pytest.raises(ValueError, match="bytes differ"):
+        with bootstrap._child_program(admitted, [str(path)], inventory=inv):
+            pytest.fail("changed generation entered execution")
+
+
+def test_sequential_children_are_explicit_and_use_two_distinct_leases(compat, declaration):
+    run = {"declaration": declaration}
+    assert compat._child_count(run) == 1
+    with _refused("protocol-invalid"):
+        compat._child_ordinal(run, 3, "lease-child-35.json")
+    declaration["sequential_children"] = 2
+    assert compat.validate_native_exec_declaration(_raw(declaration)) == declaration
+    assert compat._child_count(run) == 2
+    assert compat._child_ordinal(run, 3, "lease-child-03.json") == 0
+    assert compat._child_ordinal(run, 3, "lease-child-35.json") == 1
+    assert compat._request_artifact_name("case", 3, 0) != compat._request_artifact_name("case", 3, 1)
+    with _refused("protocol-invalid"):
+        compat._child_ordinal(run, 4, "lease-child-35.json")
+    for bad in (0, 1, 3, True, "2", None):
+        with _refused("invalid-declaration"):
+            compat.validate_native_exec_declaration(_raw({**declaration, "sequential_children": bad}))
+
+
+def test_sequential_open_request_requires_previous_wait(compat):
+    owner = object.__new__(compat._PytestCourseEvents)
+    owner.open_node = owner.target_node = "test.py::test_target"
+    owner.child_count = 2
+    owner.concurrent = False
+    owner.rejected_wait = False
+    owner.registered = []
+    owner.consumed = []
+    node = owner.target_node
+    owner.require_open_request(node, pending=False)
+    owner.registered.append("first")
+    with _refused("protocol-invalid"):
+        owner.require_open_request(node, pending=False)
+    owner.require_open_request(node, pending=True)
+    owner.consumed.append("wait-first")
+    owner.require_open_request(node, pending=False)
+    owner.registered.append("second")
+    owner.require_open_request(node, pending=True)
+    owner.consumed.append("wait-second")
+    with _refused("protocol-invalid"):
+        owner.require_open_request(node, pending=False)
+
+
+def test_concurrent_children_are_explicit_and_bound_to_two_active_requests(
+    compat, declaration, tmp_path
+):
+    declaration["concurrent_children"] = 2
+    assert compat.validate_native_exec_declaration(_raw(declaration)) == declaration
+    assert compat._child_count({"declaration": declaration}) == 2
+    with _refused("invalid-declaration"):
+        compat.validate_native_exec_declaration(_raw({**declaration, "sequential_children": 2}))
+    for bad in (0, 1, 3, True, 2.0, "2", None):
+        with _refused("invalid-declaration"):
+            compat.validate_native_exec_declaration(_raw({**declaration, "concurrent_children": bad}))
+    binding = compat.prepare_native_binding(**_binding_arguments(tmp_path, declaration))
+    run = binding["run_descriptor"]
+    bound_cap = "active_waited_children_per_invocation"
+    assert run["limits"][bound_cap] == 2
+    assert compat._child_ordinal(run, 3, "lease-child-03.json") == 0
+    assert compat._child_ordinal(run, 3, "lease-child-35.json") == 1
+    with _refused("protocol-invalid"):
+        compat._child_ordinal(run, 4, "lease-child-35.json")
+    with _refused("protocol-invalid"):
+        compat._descriptor_shape({**run, "limits": {**run["limits"], bound_cap: 1}})
+
+
+def test_concurrent_open_request_requires_two_issues_before_first_wait(compat):
+    owner = object.__new__(compat._PytestCourseEvents)
+    owner.open_node = owner.target_node = "test.py::test_target"
+    owner.concurrent = True
+    owner.child_count = 2
+    owner.rejected_wait = False
+    owner.registered = []
+    owner.consumed = []
+    node = owner.target_node
+    owner.require_open_request(node, pending=False)
+    owner.registered.append("first")
+    with _refused("protocol-invalid"):
+        owner.require_open_request(node, pending=True)
+    owner.require_open_request(node, pending=False)
+    owner.registered.append("second")
+    with _refused("protocol-invalid"):
+        owner.require_open_request(node, pending=False)
+    owner.require_open_request(node, pending=True)
+    owner.consumed.append("wait-first")
+    owner.require_open_request(node, pending=True)
+    owner.consumed.append("wait-second")
+    with _refused("protocol-invalid"):
+        owner.require_open_request(node, pending=True)
+
+
+def test_concurrent_journal_distinguishes_issue_issue_wait_wait_from_serial_or_reordered():
+    module = importlib.import_module("code_forge._mutation_native_pytest")
+    node = "test.py::test_target"
+    reqs = [
+        {"request_id": "answer", "nodeid": node, "request_descriptor_ref": f"request-{i}"}
+        for i in range(2)
+    ]
+    waits = [{"request_id": "answer", "nodeid": node, "completion_ref": f"child-{i}"} for i in range(2)]
+
+    def invocation(*, simultaneous, reversed_wait=False):
+        journal = module._InvocationJournal(run_id="run", slot=3, lease_ref={}, phase="stats")
+        journal.start()
+        journal.admitted(True)
+        journal.collect([node], [], False)
+        reports = [
+            {"nodeid": node, "when": when, "outcome": "passed"} for when in ("setup", "call", "teardown")
+        ]
+        journal.report(reports[0])
+        journal.request(label="answer", nodeid=node, ref=reqs[0]["request_descriptor_ref"])
+        if simultaneous:
+            journal.request(label="answer", nodeid=node, ref=reqs[1]["request_descriptor_ref"])
+        indices = (1, 0) if reversed_wait else (0, 1)
+        journal.consume(waits[indices[0]])
+        if not simultaneous:
+            journal.request(label="answer", nodeid=node, ref=reqs[1]["request_descriptor_ref"])
+        journal.consume(waits[indices[1]])
+        calls = [{"nodeid": node, "receipt_ref": "child-0"}]
+        journal.close_call(calls[0])
+        for report in reports[1:]:
+            journal.report(report)
+        journal.close(0)
+        journal.returned(0)
+        return {
+            "run_id": "run",
+            "invocation_slot": 3,
+            "phase": "stats",
+            "pytest_lease_ref": {},
+            "pytest_pid": os.getpid(),
+            "events": journal.events,
+            "collect_only": False,
+            "collected": [node],
+            "deselected": [],
+            "calls": calls,
+            "reports": reports,
+            "session_exitstatus": 0,
+            "pytest_return": 0,
+        }
+
+    check = module._invocation_events_match
+    assert check(invocation(simultaneous=True), request=reqs, wait=waits, concurrent=True)
+    assert not check(invocation(simultaneous=True), request=reqs, wait=waits)
+    assert check(invocation(simultaneous=False), request=reqs, wait=waits)
+    assert not check(invocation(simultaneous=False), request=reqs, wait=waits, concurrent=True)
+    assert not check(
+        invocation(simultaneous=True, reversed_wait=True), request=reqs, wait=waits, concurrent=True
+    )
+
+
+def test_concurrent_child_bootstrap_checks_each_live_registration_independently(
+    compat, tmp_path, monkeypatch
+):
+    slot = 3
+    owner = "pytest-03"
+    phase = "baseline"
+    node = "test.py::test_target"
+    request = "answer"
+    child = {
+        "invocation_id": owner,
+        "run_id": "run",
+        "nodeid": node,
+        "phase_id": phase,
+        "producer_ppid": 42,
+        "request_label": request,
+    }
+
+    def instance(ordinal):
+        return compat._child_producer(slot, ordinal) + ":" + request
+
+    refs = [{"name": "first"}, {"name": "second"}]
+
+    def write(seq, kind, ordinal):
+        payload = (
+            {"request_descriptor_ref": refs[ordinal]}
+            if kind == "request-registered"
+            else {"state": "validated-no-stats"}
+        )
+        (tmp_path / compat._course_event_name(owner, seq)).write_bytes(
+            compat._json_bytes(
+                {
+                    "kind": kind,
+                    "sequence": seq,
+                    "producer_pid": child["producer_ppid"],
+                    "producer_id": owner,
+                    "run_id": child["run_id"],
+                    "phase_id": phase,
+                    "nodeid": node,
+                    "request_instance_id": instance(ordinal),
+                    "payload": payload,
+                }
+            )
+            + b"\n"
+        )
+
+    def admitted(ordinal, *, concurrent=True):
+        compat._require_open_child_registration(
+            tmp_path,
+            {**child, "request_instance_id": instance(ordinal)},
+            refs[ordinal],
+            concurrent=concurrent,
+        )
+
+    write(0, "request-registered", 0)
+    admitted(0)
+    with _refused("protocol-invalid"):
+        admitted(1)
+    write(1, "request-registered", 1)
+    admitted(0)
+    admitted(1)
+    with _refused("protocol-invalid"):
+        admitted(0, concurrent=False)
+
+    # Publication reuses the same live registration check and declared mode.
+    monkeypatch.setattr(
+        compat,
+        "_child_event_body",
+        lambda root, req, receipt: {**child, "request_instance_id": instance(1)},
+    )
+    monkeypatch.setattr(compat, "_publish_course_event", lambda root, **kw: kw["event"])
+    req = {"request_id": request, "child_producer_lease_ref": {}, "_concurrent_children": True}
+    event = compat._publish_child_event(tmp_path, req, {"request_descriptor_ref": refs[1]})
+    assert event["request_instance_id"] == instance(1)
+    with _refused("protocol-invalid"):
+        compat._publish_child_event(tmp_path, req, {"request_descriptor_ref": refs[0]})
+    write(2, "request-consumed", 1)
+    with _refused("protocol-invalid"):
+        admitted(0)
+    write(2, "request-consumed", 0)
+    with _refused("protocol-invalid"):
+        admitted(0)
+    admitted(1)
+    write(3, "request-consumed", 1)
+    with _refused("protocol-invalid"):
+        admitted(1)
