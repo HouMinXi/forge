@@ -162,7 +162,11 @@ def test_ci_deadline_reaches_detached_child(
         mutation_skip_globs=None,
         mutation_include_globs=None,
         _evidence=None,
+        _native_exec_declaration=None,
+        _native_exec_launcher=None,
     ):
+        assert _native_exec_declaration is None
+        assert _native_exec_launcher == "legacy-detached"
         seen.append(baseline_timeout)
         return [], []
 

@@ -8,10 +8,12 @@ sides from real native artifacts, not fixtures of its own making.
 from __future__ import annotations
 
 import hashlib
+import json
 import os
 import subprocess
 import sys
 import sysconfig
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
@@ -24,6 +26,8 @@ from code_forge.mutation_engines.adapters.base import (
 from code_forge.mutation_engines.adapters.python_mutmut import (
     ADAPTER_ID,
     MutmutAdapter,
+    PLUGIN_ID,
+    _retain_unverified_native_log,
 )
 from code_forge.mutation_engines.schemas import (
     BaselineState,
@@ -861,6 +865,325 @@ def test_build_outcomes_native_killed_without_event_is_unknown(tmp_path):
     assert outcomes[0].normalized_status is NormalizedStatus.UNKNOWN
     assert outcomes[0].native_status == "killed"
     assert outcomes[0].test_evidence == ()
+
+
+def test_registered_control_resolves_relative_python_alias(tmp_path):
+    adapter = MutmutAdapter()
+    runtime = tmp_path / "runtime"
+    venv = tmp_path / "venv"
+    alias = tmp_path / "alias"
+    for root in (runtime, venv, alias):
+        (root / "bin").mkdir(parents=True)
+    interpreter = runtime / "bin" / "python3"
+    interpreter.touch()
+    entry = venv / "bin" / "python"
+    sibling = venv / "bin" / "python3"
+    sibling.symlink_to(interpreter)
+    (alias / "bin" / "python3").symlink_to(interpreter)
+
+    context = replace(_context(str(tmp_path / "state")), approved_python=str(entry))
+    source = b"def test_case(): pass\n"
+    registered = {
+        "evidence_dir": tmp_path / "evidence",
+        "declaration": {
+            "tests": [
+                {
+                    "role": "target",
+                    "test_source": "test_case.py",
+                    "nodeid": "test_case.py::test_case",
+                    "test_sha256": hashlib.sha256(source).hexdigest(),
+                }
+            ]
+        },
+    }
+
+    for phase, link, extra in (
+        ("baseline", "python3", ()),
+        ("native", "../../alias/bin/python3", ((str(runtime), str(alias)),)),
+    ):
+        if entry.is_symlink():
+            entry.unlink()
+        entry.symlink_to(link)
+        workspace = tmp_path / phase
+        workspace.mkdir()
+        (workspace / "test_case.py").write_bytes(source)
+        control = adapter._prepare_registered_control(workspace, context, phase, registered)
+        assert control["ro_binds"] == (
+            (str(workspace / ".forge-controlled-input"), "/input"),
+            (str(venv), str(venv)),
+            (str(runtime), str(runtime)),
+            *extra,
+        )
+        assert context.approved_python == str(entry)
+
+    # Same-prefix hops are fine, but must not hide a later unmounted alias.
+    entry.unlink()
+    entry.symlink_to("python3")
+    sibling.unlink()
+    sibling.symlink_to("../../alias/bin/python3")
+    assert entry.resolve(strict=True) == interpreter
+    workspace = tmp_path / "unmounted-hop"
+    workspace.mkdir()
+    (workspace / "test_case.py").write_bytes(source)
+    with pytest.raises(ValueError, match="registered interpreter chain is not visible"):
+        adapter._prepare_registered_control(workspace, context, "baseline", registered)
+
+    (alias / "bin" / "other-python").symlink_to(interpreter)
+    for phase, link, diagnostic in (
+        ("missing", "missing-python", "unsupported registered interpreter layout"),
+        ("different-name", "../../alias/bin/other-python", "registered interpreter alias path"),
+    ):
+        entry.unlink()
+        entry.symlink_to(link)
+        if phase == "different-name":
+            assert entry.resolve(strict=True) == interpreter
+            assert not (runtime / "bin" / "other-python").exists()
+        workspace = tmp_path / phase
+        workspace.mkdir()
+        (workspace / "test_case.py").write_bytes(source)
+        with pytest.raises(ValueError, match=diagnostic):
+            adapter._prepare_registered_control(workspace, context, "baseline", registered)
+
+
+def test_registered_projection_requires_original_issued_bytes(tmp_path, monkeypatch):
+    from code_forge._mutation_native_compat import issue_baseline
+    from code_forge.mutation_engines.adapters.python_mutmut import (
+        _REGISTERED_BASELINE_ISSUED,
+        _registered_projection_inputs,
+    )
+
+    issued = issue_baseline(tmp_path, slot=0)
+    registry = issued["registry_bytes"]
+    baseline = {name: (tmp_path / name).read_bytes() for name in _REGISTERED_BASELINE_ISSUED}
+    artifacts = _registered_projection_inputs(tmp_path, registry, baseline)
+    assert artifacts["registry.json"] == registry
+    assert len(artifacts) == 69
+
+    registry_path = tmp_path / "registry.json"
+    registry_path.write_bytes(registry + b" ")
+    with pytest.raises(ValueError, match="registry-mismatch"):
+        _registered_projection_inputs(tmp_path, registry, baseline)
+    registry_path.write_bytes(registry)
+
+    lease_path = tmp_path / "lease-native.json"
+    lease = artifacts[lease_path.name]
+    lease_path.write_bytes(bytes([lease[0] ^ 1]) + lease[1:])
+    with pytest.raises(ValueError, match="lease-mismatch"):
+        _registered_projection_inputs(tmp_path, registry, baseline)
+    lease_path.write_bytes(lease)
+
+    (tmp_path / _REGISTERED_BASELINE_ISSUED[0]).write_bytes(b"{}")
+    with pytest.raises(ValueError, match="baseline issuance changed"):
+        _registered_projection_inputs(tmp_path, registry, baseline)
+
+    # A failed projection must stop at the adapter entry, before admission or launch.
+    adapter = MutmutAdapter()
+    monkeypatch.setattr(adapter, "_admit_native", lambda *a: pytest.fail("admitted native work"))
+    monkeypatch.setattr(adapter, "_run_sandboxed", lambda *a, **kw: pytest.fail("started native work"))
+    with pytest.raises(ValueError, match="baseline issuance changed"):
+        adapter._run_mutmut(
+            tmp_path,
+            tmp_path,
+            None,
+            None,
+            registered={
+                "evidence_dir": tmp_path,
+                "issued_registry": registry,
+                "baseline_issued": baseline,
+            },
+        )
+    assert not (tmp_path / "native-evidence").exists()
+
+
+def test_registered_return_keeps_protocol_snapshot_limit(tmp_path):
+    from code_forge.mutation_engines.adapters.python_mutmut import _collect_registered_projection
+
+    returned = tmp_path / "returned"
+    returned.mkdir()
+    selected = returned / "config-selected-child-000000.json"
+    effective = returned / "config-effective-child-000000.json"
+    receipt = returned / "native-result-child-000000.json"
+
+    def payload(size):
+        return b'{"field":"' + b"x" * (size - 13) + b'"}\n'
+
+    snapshots = {selected: payload(20 * 1024), effective: payload(256 * 1024)}
+    assert [len(raw) for raw in snapshots.values()] == [20 * 1024, 256 * 1024]
+    for path, raw in snapshots.items():
+        path.write_bytes(raw)
+    receipt.write_bytes(payload(16 * 1024))
+    host = tmp_path / "host"
+    host.mkdir()
+    _collect_registered_projection(returned, host, {}, ())
+    for path in (*snapshots, receipt):
+        assert (host / path.name).read_bytes() == path.read_bytes()
+
+    rejected = tmp_path / "rejected"
+    rejected.mkdir()
+    for path in snapshots:
+        path.write_bytes(payload(256 * 1024 + 1))
+        with pytest.raises(ValueError, match="artifact has wrong type or size"):
+            _collect_registered_projection(returned, rejected, {}, ())
+        assert not list(rejected.iterdir())
+        path.write_bytes(snapshots[path])
+
+    receipt.write_bytes(payload(16 * 1024 + 1))
+    with pytest.raises(ValueError, match="artifact has wrong type or size"):
+        _collect_registered_projection(returned, rejected, {}, ())
+    assert not list(rejected.iterdir())
+
+
+def test_registered_return_preserves_host_issued_records(tmp_path):
+    from code_forge.mutation_engines.adapters.python_mutmut import _collect_registered_projection
+
+    host = tmp_path / "host"
+    returned = tmp_path / "returned"
+    host.mkdir()
+    returned.mkdir()
+    sent = {"registry.json": b"issued registry", "lease-native.json": b"issued lease"}
+    for name, raw in sent.items():
+        (host / name).write_bytes(raw)
+        (returned / name).write_bytes(raw)
+    receipt = "native-result-child-000000.json"
+    (returned / receipt).write_bytes(b"{}")
+    (returned / "lease-native.json").write_bytes(b"edited lease")
+    with pytest.raises(ValueError, match="changed an issued artifact"):
+        _collect_registered_projection(returned, host, sent, ())
+    assert {p.name: p.read_bytes() for p in host.iterdir()} == sent
+
+    (returned / "lease-native.json").write_bytes(sent["lease-native.json"])
+    cfg = Path("config-candidates") / f"pyproject-{hashlib.sha256(b'').hexdigest()}.toml"
+    (returned / cfg.parent).mkdir()
+    (returned / cfg).write_bytes(b"")
+    _collect_registered_projection(returned, host, sent, ())
+    assert {p.name: p.read_bytes() for p in host.iterdir() if p.is_file()} == {
+        **sent,
+        receipt: b"{}",
+    }
+    assert (host / cfg).read_bytes() == b""
+
+    with pytest.raises(ValueError, match="shadows a host record"):
+        _collect_registered_projection(returned, host, sent, ())
+    assert (host / receipt).read_bytes() == b"{}"
+
+
+def test_registered_native_log_is_bounded_and_separate(tmp_path):
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    run = tmp_path / "run"
+    run.mkdir()
+    log = workspace / "native-command.log"
+    diagnostic = run / "native-command.unverified.log"
+    _retain_unverified_native_log(workspace, run)
+    assert not diagnostic.exists()
+
+    log.write_bytes(b"x" * (65536 + 1))
+    _retain_unverified_native_log(workspace, run)
+    assert not diagnostic.exists()
+
+    log.write_bytes(b"x" * 65536)
+    _retain_unverified_native_log(workspace, run)
+    assert diagnostic.read_bytes() == b"x" * 65536
+    assert tuple(p.name for p in run.iterdir()) == (diagnostic.name,)
+
+
+def test_registered_return_refusal_grants_no_kill_credit(tmp_path, monkeypatch):
+    from code_forge.mutation_engines.schemas import CommandReceipt
+
+    adapter = MutmutAdapter()
+    source = tmp_path / "source"
+    source.mkdir()
+    (source / "calc.py").write_text(CALC, encoding="utf-8")
+    host = tmp_path / "state" / "runs" / "run-v07" / "native-evidence"
+    sent = {"registry.json": b"issued registry", "lease-native.json": b"issued lease"}
+    command = CommandReceipt(
+        id="fake",
+        run_id="run-v07",
+        target_id="py-t",
+        executable_digest="0" * 64,
+        argv=("pytest",),
+        started_at="2026-01-01T00:00:00Z",
+        finished_at="2026-01-01T00:00:01Z",
+        exit_code=0,
+        signal=None,
+        timeout=False,
+        applied_limits={},
+        resource_events={},
+        evidence_refs=(),
+    )
+
+    def returned(workspace, *_args, registered, **_kwargs):
+        assert registered["evidence_dir"] == host
+        host.mkdir()
+        projection = workspace / "native-evidence"
+        projection.mkdir()
+        for name, raw in sent.items():
+            (host / name).write_bytes(raw)
+            (projection / name).write_bytes(raw)
+        (projection / "lease-native.json").write_bytes(b"edited lease")
+        (projection / "native-result-child-000000.json").write_bytes(b"{}")
+        (workspace / "native-command.log").write_bytes(b"diagnostic only\n")
+        return command
+
+    monkeypatch.setattr(
+        adapter,
+        "_capture_registered",
+        lambda *a: {
+            "evidence_dir": host,
+            "declaration": {"tests": [{"role": "target", "request_id": "request-1"}]},
+            "projected_inputs": sent,
+        },
+    )
+    monkeypatch.setattr(adapter, "_verify_registered_materialized", lambda *a: None)
+    monkeypatch.setattr(adapter, "_prepare_registered_control", lambda *a: None)
+    monkeypatch.setattr(adapter, "_run_baseline", lambda *a: (BaselineState.PASSED, command))
+    monkeypatch.setattr(adapter, "_run_mutmut", returned)
+    monkeypatch.setattr(
+        adapter, "_collect_meta", lambda *a: pytest.fail("considered native results after refusal")
+    )
+    result = adapter.run(_target(), _selection(), _snapshot(source), _context(str(tmp_path / "state")))
+    assert result.run_state is RunState.INCOMPLETE
+    assert result.reason_code == "native-evidence-incomplete"
+    assert result.outcomes == ()
+    assert result.inventory.completed == 0
+    assert {p.name: p.read_bytes() for p in host.iterdir()} == sent
+    diagnostic = host.parent / "native-command.unverified.log"
+    assert diagnostic.read_bytes() == b"diagnostic only\n"
+    assert not (host.parent / "native-command.log").exists()
+    assert all(Path(ref.relative_run_path).name != diagnostic.name for ref in result.native_artifacts)
+
+
+def test_registered_missing_native_evidence_cannot_use_ordinary_event(tmp_path):
+    key = "x_calc.add__mutmut_1"
+    workspace = tmp_path / "ws"
+    workspace.mkdir()
+    (workspace / "calc.py").write_text(CALC, encoding="utf-8")
+    events = tmp_path / "events"
+    events.mkdir()
+    (events / f"run-x__{key}.json").write_text(
+        json.dumps(
+            {
+                "plugin": PLUGIN_ID,
+                "run_id": "run-x",
+                "mutant_id": key,
+                "final": True,
+                "failed_assertions": 1,
+            }
+        ),
+        encoding="utf-8",
+    )
+    meta = {Path("calc.py"): {"exit_code_by_key": {key: 1}}}
+    [ordinary], _ = _build_outcomes(meta, events, "run-x", tmp_path / "ordinary", workspace)
+    [declared], _ = _build_outcomes(
+        meta,
+        events,
+        "run-x",
+        tmp_path / "declared",
+        workspace,
+        {"run_id": "native-run", "declaration": {"tests": [{"role": "target"}]}},
+    )
+    assert ordinary.normalized_status is NormalizedStatus.KILLED
+    assert declared.normalized_status is NormalizedStatus.UNKNOWN
 
 
 def test_collect_meta_missing_source_is_hold_signal(tmp_path):

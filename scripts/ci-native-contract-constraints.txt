@@ -1,0 +1,2 @@
+# Native contract tests are bound to the reviewed mutmut configuration bytes.
+mutmut==3.8.0
