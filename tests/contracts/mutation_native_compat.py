@@ -4371,10 +4371,19 @@ def test_concurrent_child_bootstrap_checks_each_live_registration_independently(
 
 
 @pytest.mark.parametrize("concurrent", [False, True], ids=["sequential", "concurrent"])
-@pytest.mark.parametrize("baseline", [False, True], ids=["native-stats", "baseline"])
-@pytest.mark.parametrize("second_value", [17, 18], ids=["matching", "different"])
-def test_waited_pair_compares_results_before_forwarding_or_completion(
-    compat, tmp_path, monkeypatch, concurrent, baseline, second_value
+@pytest.mark.parametrize(
+    ("baseline", "second_value", "fault"),
+    [
+        pytest.param(False, 17, None, id="native-stats-matching"),
+        pytest.param(False, 18, None, id="native-stats-different"),
+        pytest.param(True, 17, None, id="baseline-matching"),
+        pytest.param(True, 18, None, id="baseline-different"),
+        pytest.param(False, 17, "artifact", id="native-stats-consumed-artifact-fails"),
+        pytest.param(False, 17, "event", id="native-stats-wait-event-fails"),
+    ],
+)
+def test_waited_pair_checks_and_commits_before_forwarding(
+    compat, tmp_path, monkeypatch, concurrent, baseline, second_value, fault
 ):
     from types import SimpleNamespace
 
@@ -4509,17 +4518,63 @@ def test_waited_pair_compares_results_before_forwarding_or_completion(
     assert not owner.requests and not delivered
     if not concurrent:
         second = launch(2, second_value)
-    if second_value != 17:
+    consumed_path = tmp_path / "request-consumed-child-02-child-000000.json"
+    if fault:
+        if fault == "artifact":
+
+            def publish_fault(*_args, **_kwargs):
+                raise OSError("cannot publish consumed artifact")
+
+            monkeypatch.setattr(compat, "_publish_record", publish_fault)
+        else:
+
+            def event_fault(row, **_kwargs):
+                if row["state"] != "rejected":
+                    raise OSError("cannot publish wait event")
+                events.append(row)
+
+            monkeypatch.setattr(journal, "consume", event_fault)
+
+        with pytest.raises(OSError, match="cannot publish"):
+            owner.complete_child("answer", process=second)
+        assert not delivered and not owner.requests
+        assert len(owner._completed) == 1
+        assert not any(row["state"] == "merged" for row in events)
+        assert consumed_path.exists() is (fault == "event")
+    elif second_value != 17:
         with pytest.raises(ValueError, match="child-pair-results-differ"):
             owner.complete_child("answer", process=second)
         assert not delivered and not owner.requests
         assert len(owner._completed) == 1
         assert [row["state"] for row in events] == ["validated-no-stats", "rejected"]
         assert not events[-1]["merged_hits"]
-        assert not (tmp_path / "request-consumed-child-02-child-000000.json").exists()
+        assert not consumed_path.exists()
     else:
+
+        def record_hit(hit):
+            assert consumed_path.is_file()
+            assert events[-1]["state"] == "merged"
+            assert owner.read_completion("answer")["value"] == 17
+            delivered.append(hit)
+
+        monkeypatch.setattr(native, "record_trampoline_hit", record_hit)
         assert owner.complete_child("answer", process=second)["recorder_calls"] == len(hits)
         assert owner.read_completion("answer")["value"] == 17
         assert delivered == hits
         assert len(events) == 2
         assert events[-1]["state"] == ("validated-no-stats" if baseline else "merged")
+
+
+def test_wait_journal_refuses_overflow_before_publishing_course_event(monkeypatch):
+    from types import SimpleNamespace
+
+    from code_forge import _mutation_native_pytest as native
+
+    journal = native._InvocationJournal(run_id="pair", slot=1, lease_ref={}, phase="stats")
+    published = []
+    journal.course_events = SimpleNamespace(consume=lambda row, _child_ref: published.append(row))
+    journal.start()
+    monkeypatch.setattr(native, "_MAX_INVOCATION_EVENTS", len(journal.events))
+    with pytest.raises(ValueError, match="pytest wait journal is full"):
+        journal.consume({"state": "merged"}, child_ref={"name": "child"})
+    assert journal.overflow and not published and not journal.consumed

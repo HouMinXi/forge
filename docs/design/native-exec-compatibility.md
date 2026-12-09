@@ -91,16 +91,20 @@ This is not concurrent or nested execution.
 
 Set `"concurrent_children": 2` instead of `"sequential_children": 2`. The
 owner uses the same declared request label for both children but issues a
-separate `child_command` for each, starts both, and supplies `complete_child`
-with the exact respective waited `Popen` objects in issue order. The
-children may exit in either order. The parent checks that both receipts agree
-on value, outcome, and hits before forwarding any hit or completing the
-pair. The baseline applies the same agreement check before completion.
-Missing, swapped, replayed, or inconsistent receipts cannot give credit.
-Each child is tied to a distinct reserved producer, descriptor and
-receipt; the host independently verifies the two registrations precede
-both consumption events. The single-child and sequential modes keep their
-original ordering constraints.
+separate `child_command` for each before consuming either wait, and supplies
+`complete_child` with the exact respective waited `Popen` objects in issue
+order. The mode allows two outstanding requests; the host verifies the
+registration and consumption order, not whether the processes overlapped.
+The caller may run both processes at once, and they may exit in either order.
+
+Each child has its own producer, descriptor and receipt. The parent checks
+that both receipts agree on value, outcome, and hits before committing the
+pair. The baseline checks the same agreement. The native parent forwards the
+hit only after publishing the consumption artifact and wait event and
+committing the pair. If the wait event cannot be written, a partial artifact
+may remain for diagnosis, but it is not a completed pair and no hit is
+forwarded. Missing, swapped, replayed, or inconsistent receipts cannot give
+credit. The single-child and sequential modes keep their ordering constraints.
 
 This opt-in admits two cooperating children for the same node and target
 only. It does not admit nested children, arbitrary/independent pytest

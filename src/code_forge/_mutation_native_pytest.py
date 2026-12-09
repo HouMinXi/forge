@@ -110,6 +110,9 @@ class _InvocationJournal:
         )
 
     def consume(self, observation, *, child_ref=None):
+        if len(self.events) >= _MAX_INVOCATION_EVENTS:
+            self.overflow = True
+            raise ValueError("limit-exceeded: pytest wait journal is full")
         if self.course_events is not None:
             self.course_events.consume(observation, child_ref)
         self.consumed.append(self.append("request-consumed", observation))
@@ -638,13 +641,11 @@ class NativeChildFixture:
             raise ValueError("config-mismatch")
         _validate_dispatch_observations(receipt, descriptor)
         self._require_matching_child_result(receipt)
+        # Once publication starts, an error may leave a partial record. Do not
+        # write a conflicting rejected wait or expose its hit to mutmut.
         self._validated_for_delivery = True
         hits = receipt["hits"]
-        delivered = []
-        if len(self._completed) + 1 == self._child_count:
-            for hit in hits:
-                record_trampoline_hit(hit)
-                delivered.append(hit)
+        to_deliver = hits if len(self._completed) + 1 == self._child_count else []
         record = {
             "run_id": self._registration["run_id"],
             "invocation_slot": self._registration["invocation_slot"],
@@ -654,7 +655,7 @@ class NativeChildFixture:
             "returncode": process.returncode,
             "owner_pid": os.getpid(),
             "hits": hits.copy(),
-            "recorder_calls": len(delivered),
+            "recorder_calls": len(to_deliver),
             "body_entries": receipt["body_entries"],
             "native_mode_checks": receipt["native_mode_checks"],
             "value": receipt["value"],
@@ -683,11 +684,13 @@ class NativeChildFixture:
             request_label,
             process,
             record,
-            "merged" if native_mode == "stats" and delivered else "validated-no-stats",
-            delivered,
+            "merged" if native_mode == "stats" and to_deliver else "validated-no-stats",
+            to_deliver,
             event_ref,
         )
         self._commit_completion(request_label, record)
+        for hit in to_deliver:
+            record_trampoline_hit(hit)
         return record
 
     def _record_wait(self, label, process, record, state, hits, event_ref):
