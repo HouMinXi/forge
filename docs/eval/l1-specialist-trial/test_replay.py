@@ -6,6 +6,7 @@ import errno
 import io
 import json
 import os
+import signal
 import subprocess
 import sys
 import tempfile
@@ -209,6 +210,114 @@ class Rehearsal(unittest.TestCase):
         self.assertFalse(ledger.accept("failure", reply))
         self.assertFalse(ledger.accept("work", reply))
         self.assertEqual(len(ledger.report()["tasks"]), 4)
+
+    def test_explicit_abstentions_are_not_empty_or_missing(self):
+        self.fixture["results"]["result"] = {
+            "outcome": "not_applicable",
+            "findings": [],
+            "reason": "The check does not apply to this unit.",
+        }
+        self.fixture["results"]["work"] = {
+            "outcome": "insufficient_evidence",
+            "findings": [],
+            "reason": "The number of calls is not established.",
+        }
+        output = self.root / "abstentions"
+        report = replay.run(output, self.fixture)
+        rows = {row["task_id"]: row for row in report["tasks"]}
+        self.assertFalse(report["complete"])
+        for key in ("result", "work"):
+            receipt = load(output / f"{key}.receipt.json")
+            raw = (output / f"{key}.raw.json").read_bytes()
+            self.assertEqual(rows[key]["outcome"], self.fixture["results"][key]["outcome"])
+            self.assertEqual(rows[key]["reason"], self.fixture["results"][key]["reason"])
+            self.assertEqual(receipt["outcome"], rows[key]["outcome"])
+            self.assertEqual(receipt["response_sha256"], replay.digest(raw))
+        self.assertIn("wrong-failure-status", report["groups"])
+        self.fixture["results"]["work"]["outcome"] = "not_applicable"
+        self.assertTrue(replay.run(self.root / "applicability-only", self.fixture)["complete"])
+
+        self.fixture["results"]["failure"] = {
+            "outcome": "not_applicable",
+            "reason": "Contradicts its finding.",
+            "findings": self.fixture["results"]["failure"],
+        }
+        rejected = self.root / "conflicting"
+        report = replay.run(rejected, self.fixture)
+        self.assertEqual(report["tasks"][1]["outcome"], "missing")
+        self.assertFalse(report["complete"])
+        self.assertTrue((rejected / "failure.raw.json").exists())
+        self.assertFalse((rejected / "failure.receipt.json").exists())
+
+    def test_missing_caller_context_never_looks_clean(self):
+        self.fixture["callers"] = []
+        output = self.root / "context"
+        report = replay.run(output, self.fixture)
+        self.assertFalse(report["complete"])
+        for row in report["tasks"][:2]:
+            key = row["task_id"]
+            self.assertEqual(
+                row,
+                {
+                    "task_id": key,
+                    "outcome": "insufficient_evidence",
+                    "reason": "context_incomplete",
+                    "missing_context": ["callers"],
+                },
+            )
+            self.assertFalse((output / f"{key}.request.json").exists())
+            self.assertFalse((output / f"{key}.receipt.json").exists())
+        self.assertIn("leaked-handle", report["groups"])
+
+    def test_failed_worker_is_distinct_from_missing_and_keeps_other_results(self):
+        output = self.root / "worker-failed"
+        launch = replay.launch
+
+        def fail_cleanup(request, answer, staging, control):
+            if request.name == "cleanup.request.json":
+                return subprocess.Popen([sys.executable, "-I", "-B", "-c", "raise SystemExit(7)"])
+            return launch(request, answer, staging, control)
+
+        with mock.patch.object(replay, "launch", side_effect=fail_cleanup):
+            report = replay.run(output, self.fixture)
+        self.assertEqual(report["tasks"][-1], {"task_id": "cleanup", "outcome": "failed"})
+        self.assertFalse(report["complete"])
+        self.assertIn("wrong-failure-status", report["groups"])
+        self.assertTrue((output / "cleanup.request.json").exists())
+        self.assertFalse((output / "cleanup.receipt.json").exists())
+
+    def test_sigint_reclaims_active_worker_and_preserves_completed_finding(self):
+        output = self.root / "cancel"
+        real_run = replay.run
+        observed = []
+
+        def hold_and_interrupt(path, fixture, *, cancel_requested):
+            def trigger():
+                if not observed and (path / "failure.receipt.json").exists():
+                    os.kill(os.getpid(), signal.SIGINT)
+                    observed.append(True)
+                return cancel_requested()
+
+            def published(_stage, workers, _ledger):
+                observed.append(workers["result"][0])
+
+            return real_run(
+                path, fixture, control="hold", cancel_requested=trigger, after_publish=published
+            )
+
+        with mock.patch.object(replay, "run", side_effect=hold_and_interrupt):
+            with contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(replay.main(["--output", str(output)]), 2)
+        report = load(output / "report.json")
+        self.assertFalse(report["complete"])
+        self.assertEqual(
+            [row["outcome"] for row in report["tasks"]],
+            ["cancelled", "findings", "not_started", "not_started"],
+        )
+        self.assertIn("wrong-failure-status", report["groups"])
+        self.assertTrue(observed[0])
+        self.assertIsNotNone(observed[1].poll())
+        self.assertFalse((output / "result.receipt.json").exists())
 
     def test_late_valid_reply_cannot_change_external_report(self):
         # Test via a separate reader process. It sees the atomic publication

@@ -28,8 +28,23 @@ on that same line. An optional `--fixture clean` control finishes all checks
 with no findings. `complete` is execution accounting, not a code-review pass.
 An incomplete run exits 2 while preserving accepted findings. A worker that
 could not launch is reported as `not_started` with `reason: launch_failed`;
-it emits no request capture or completion receipt and does not stop its siblings. Each invocation
-has a fresh run ID; compare reports across runs after dropping that ID only.
+it emits no request capture or completion receipt and does not stop its
+siblings. A successfully exited worker with no valid reply is `missing`;
+a nonzero worker exit is `failed`. An applicable check with a valid empty
+reply is `no_findings`. An explicit `not_applicable` reply must give a reason;
+it completes the task without claiming a clean result. An explicit
+`insufficient_evidence` reply must also give a reason, but leaves the run
+incomplete. If required source or contract context is absent, or caller
+context for a behavior check is absent, the host records
+`insufficient_evidence` with `reason: context_incomplete` before starting that
+worker and lists the missing inputs. It does not invent a request or receipt.
+
+On Ctrl-C, running tasks without a terminal outcome become `cancelled`;
+tasks still waiting are `not_started`. The command publishes the terminal
+report, preserves already accepted findings, reaps its own workers, and
+exits 2. This is cooperative interruption, not crash or power-loss recovery.
+Each invocation has a fresh run ID; compare reports after dropping that ID
+only.
 
 Run the acceptance tests without a provider or third-party package:
 
@@ -43,6 +58,8 @@ snapshot/receipt mismatch, an otherwise identical reply from a different
 settings plan, plan-based accounting with a missing task or launch failure,
 terminal publication before a blocked worker returns, a valid late reply
 that cannot change the report, and bounded command exit and process
-reclamation when the worker is never released. Independent repair controls
+reclamation when the worker is never released. They also cover explicit
+abstentions, missing required caller context, worker failure and cancellation
+while a sibling has already completed. Independent repair controls
 show that fixing the status leaves the handle leak and vice versa. The two
 fixtures are already known and cannot be used for a blind comparison.
