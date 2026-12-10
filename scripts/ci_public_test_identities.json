@@ -10129,6 +10129,7 @@
     "tests/test_falsify_protocol_error.py::test_real_protocol_breaker_and_recovery[not JSON]",
     "tests/test_falsify_protocol_error.py::test_real_protocol_breaker_and_recovery[{\"verdict\":\"MAYBE\"}]",
     "tests/test_falsify_protocol_error.py::test_real_refused_connection_stays_backend_failure",
+    "tests/test_falsify_protocol_error.py::test_reasoning_only_at_limit_names_the_missing_answer",
     "tests/test_falsify_protocol_error.py::test_received_failure_breaker_and_recovery_keep_existing_policy",
     "tests/test_falsify_protocol_error.py::test_received_failures_keep_routing_and_name_the_observation[bad-body]",
     "tests/test_falsify_protocol_error.py::test_received_failures_keep_routing_and_name_the_observation[empty]",

@@ -157,11 +157,14 @@ def local_falsifier_api(monkeypatch):
                             "finish_reason": replies.get("finish_reason", "stop"),
                         }
                     ],
-                    "usage": {
-                        "prompt_tokens": 17,
-                        "completion_tokens": 9,
-                        "prompt_tokens_details": {"cached_tokens": 3},
-                    },
+                    "usage": replies.get(
+                        "usage",
+                        {
+                            "prompt_tokens": 17,
+                            "completion_tokens": 9,
+                            "prompt_tokens_details": {"cached_tokens": 3},
+                        },
+                    ),
                 }
             ).encode()
             if "body" in replies:
@@ -370,12 +373,41 @@ def test_received_invalid_json_uses_protocol_path(
     sm = _real_machine(tmp_path, backend)
     findings, _ = sm._run_l1_phase()
     assert findings[0].disposition == Disposition.UNCERTAIN
-    assert findings[0].error == f"falsify() protocol violation: {error}"
+    label = "review backend replied, but its result is not valid JSON; review incomplete"
+    assert findings[0].error == f"falsify() protocol violation: {label}: {error}"
     assert sm._state.rounds_with_falsify_infra == 1
     assert any("protocol violation" in e for e in sm._state.infra_errors)
     assert not any("backend unavailable" in e for e in sm._state.infra_errors)
     assert findings[0].provider_failure is None
     assert len(replies["requests"]) == requests
+
+
+def test_reasoning_only_at_limit_names_the_missing_answer(tmp_path, monkeypatch, local_falsifier_api):
+    backend, replies = local_falsifier_api
+    replies.update(
+        content="",
+        finish_reason="length",
+        usage={
+            "prompt_tokens": 17,
+            "completion_tokens": 16384,
+            "completion_tokens_details": {"reasoning_tokens": 16384},
+        },
+    )
+    monkeypatch.setattr("code_forge.falsify_real.llm_invoke", partial(llm_invoke, max_attempts=1))
+    events = []
+    monkeypatch.setattr("code_forge.machine.progress.emit", events.append)
+    sm = _real_machine(tmp_path, backend)
+    findings, _ = sm._run_l1_phase()
+    label = "review backend reached the output limit without answer text; review incomplete"
+    assert findings[0].disposition is Disposition.UNCERTAIN
+    assert findings[0].error.startswith(f"falsify() unusable response: {label}:")
+    assert any(
+        entry.startswith(f"falsify unusable response on fp-1: {label}:")
+        for entry in sm._state.infra_errors
+    )
+    assert any(event.startswith(f"falsify 1/1: {label} (") for event in events)
+    assert len(replies["requests"]) == 1
+    assert sm._state.consecutive_clean_rounds == 0
 
 
 @pytest.mark.parametrize(
