@@ -92,3 +92,6 @@ This follow-on uses the same disclosed source fixture and four task slots, with 
 The command passes only if role-only differences are accepted and both the missing-caller and changed-temperature controls are rejected for the expected reason. The receiver writes each complete request body before replying. On a handled interruption the command stops sending, keeps prior captures, and publishes an incomplete report (exit 2) with the interrupted control and the controls not started. An interrupted batch is not eligible for attribution, even if all eight requests of the interrupted control arrived before the failure. This assumes the output directory can still accept a report; it does not promise a terminal report after a process kill or loss of the output filesystem.
 
 This proves only the local sender and comparator controls, not model quality, deployment, or formal blind-run readiness. A genuine blind run must independently reconcile its own actual sends.
+
+For a read-only check of a saved run, see
+[Verify saved wire parity evidence](wire-parity-verification.md).
