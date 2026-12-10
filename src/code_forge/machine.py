@@ -3124,6 +3124,12 @@ class StateMachine:
                 # separately: a dead backend and a model that stopped
                 # following the schema are different problems to fix.
                 f.disposition = Disposition.UNCERTAIN
+                display_failure = "protocol violation"
+                if isinstance(exc, InvalidJSONResponseError) and exc.kind == "no_json":
+                    display_failure = (
+                        "review backend replied, but its result is not valid JSON; review incomplete"
+                    )
+                    diagnostic = f"{display_failure}: {diagnostic}"
                 f.error = f"falsify() protocol violation: {diagnostic}"
                 with _lock:
                     falsify_infra_failures.append(f.fingerprint)
@@ -3133,8 +3139,8 @@ class StateMachine:
                         f"falsify protocol violation on {f.fingerprint}: {diagnostic}"
                     )
                 progress.emit(
-                    "falsify %d/%d: protocol violation (%.1fs)"
-                    % (i, total, time.monotonic() - t_falsify)
+                    "falsify %d/%d: %s (%.1fs)"
+                    % (i, total, display_failure, time.monotonic() - t_falsify)
                 )
             except LLMInvokeError as exc:
                 if audit_scope is not None:
@@ -3159,6 +3165,16 @@ class StateMachine:
                     failure = "credential failure"
                 else:
                     failure = "invocation failed"
+                # Keep persisted failure prefixes and round accounting stable.
+                # These are observations about a received provider response,
+                # not evidence that the Forge runner or connection failed.
+                observed_failure = (
+                    "review backend reached the output limit without answer text; review incomplete"
+                    if getattr(exc, "reasoning_runaway", False) is True
+                    else None
+                )
+                if observed_failure is not None:
+                    diagnostic = f"{observed_failure}: {diagnostic}"
                 f.disposition = Disposition.UNCERTAIN
                 f.error = f"falsify() {failure}: {diagnostic}"
                 with _lock:
@@ -3167,7 +3183,7 @@ class StateMachine:
                     self._state.infra_errors.append(
                         f"falsify {failure} on {f.fingerprint}: {diagnostic}"
                     )
-                display_failure = failure
+                display_failure = observed_failure or failure
                 if audit_scope is not None and isinstance(exc, SendDeadlineError):
                     display_failure = "send deadline expired before this attempt entered network I/O"
                 progress.emit(
