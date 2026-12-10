@@ -342,7 +342,13 @@ def test_received_failure_breaker_and_recovery_keep_existing_policy(
     ],
 )
 def test_received_invalid_json_uses_protocol_path(
-    tmp_path, local_falsifier_api, content, requests, per_invocation_requests, expected_usage
+    tmp_path,
+    monkeypatch,
+    local_falsifier_api,
+    content,
+    requests,
+    per_invocation_requests,
+    expected_usage,
 ):
     backend, replies = local_falsifier_api
     replies["content"] = content
@@ -370,13 +376,16 @@ def test_received_invalid_json_uses_protocol_path(
         "output_tokens": expected_usage.output_tokens,
         "cached_input_tokens": expected_usage.cached_input_tokens,
     }
+    events = []
+    monkeypatch.setattr("code_forge.machine.progress.emit", events.append)
     sm = _real_machine(tmp_path, backend)
     findings, _ = sm._run_l1_phase()
     assert findings[0].disposition == Disposition.UNCERTAIN
     label = "review backend replied, but its result is not valid JSON; review incomplete"
     assert findings[0].error == f"falsify() protocol violation: {label}: {error}"
     assert sm._state.rounds_with_falsify_infra == 1
-    assert any("protocol violation" in e for e in sm._state.infra_errors)
+    assert f"falsify protocol violation on fp-1: {label}: {error}" in sm._state.infra_errors
+    assert any(event.startswith(f"falsify 1/1: {label} (") for event in events)
     assert not any("backend unavailable" in e for e in sm._state.infra_errors)
     assert findings[0].provider_failure is None
     assert len(replies["requests"]) == requests
@@ -408,6 +417,15 @@ def test_reasoning_only_at_limit_names_the_missing_answer(tmp_path, monkeypatch,
     assert any(event.startswith(f"falsify 1/1: {label} (") for event in events)
     assert len(replies["requests"]) == 1
     assert sm._state.consecutive_clean_rounds == 0
+
+    sm._state.findings = findings
+    state_path = tmp_path / ".code-forge" / "state.json"
+    save_state(sm._state, state_path)
+    persisted = load_state(state_path)
+    assert persisted.findings[0].error == findings[0].error
+    assert persisted.infra_errors == sm._state.infra_errors
+    assert persisted.findings[0].disposition is Disposition.UNCERTAIN
+    assert persisted.consecutive_clean_rounds == 0
 
 
 @pytest.mark.parametrize(
