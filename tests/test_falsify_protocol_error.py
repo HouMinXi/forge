@@ -391,7 +391,10 @@ def test_received_invalid_json_uses_protocol_path(
     assert len(replies["requests"]) == requests
 
 
-def test_reasoning_only_at_limit_names_the_missing_answer(tmp_path, monkeypatch, local_falsifier_api):
+@pytest.mark.parametrize("expected_requests", [1, 2], ids=["single-attempt", "default-retry"])
+def test_reasoning_only_at_limit_names_the_missing_answer(
+    tmp_path, monkeypatch, local_falsifier_api, expected_requests
+):
     backend, replies = local_falsifier_api
     replies.update(
         content="",
@@ -402,7 +405,8 @@ def test_reasoning_only_at_limit_names_the_missing_answer(tmp_path, monkeypatch,
             "completion_tokens_details": {"reasoning_tokens": 16384},
         },
     )
-    monkeypatch.setattr("code_forge.falsify_real.llm_invoke", partial(llm_invoke, max_attempts=1))
+    if expected_requests == 1:
+        monkeypatch.setattr("code_forge.falsify_real.llm_invoke", partial(llm_invoke, max_attempts=1))
     events = []
     monkeypatch.setattr("code_forge.machine.progress.emit", events.append)
     sm = _real_machine(tmp_path, backend)
@@ -415,7 +419,11 @@ def test_reasoning_only_at_limit_names_the_missing_answer(tmp_path, monkeypatch,
         for entry in sm._state.infra_errors
     )
     assert any(event.startswith(f"falsify 1/1: {label} (") for event in events)
-    assert len(replies["requests"]) == 1
+    assert len(replies["requests"]) == expected_requests
+    if expected_requests == 2:
+        first, fresh = replies["requests"]
+        assert fresh["messages"] == first["messages"]
+        assert fresh["max_tokens"] == first["max_tokens"]
     assert sm._state.consecutive_clean_rounds == 0
 
     sm._state.findings = findings
