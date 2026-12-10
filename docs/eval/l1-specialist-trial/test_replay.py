@@ -630,19 +630,28 @@ raise SystemExit(replay.main(["--output", sys.argv[2]]))
             after_publish=release,
         )
 
+    @unittest.skipUnless(os.name == "posix", "requires POSIX process groups")
     def test_held_worker_reclaimed_and_subprocess_exits_without_release(self):
         output = self.root / "shutdown"
         stage_parent = self.root / "stage"
         stage_parent.mkdir()
-        script = (
-            "import json,sys; from pathlib import Path;"
-            "sys.path.insert(0,sys.argv[1]); import replay;"
-            "fixture=json.loads((replay.HERE/'regression.json').read_bytes());"
-            "replay.run(Path(sys.argv[2]), fixture, control='hold', timeout=2,"
-            "staging_parent=Path(sys.argv[3]))"
-        )
+        script = """
+import sys
+from pathlib import Path
+sys.path.insert(0, sys.argv[1])
+import replay
+run = replay.run
+def controlled(output, fixture, **kwargs):
+    return run(output, fixture, control="hold", timeout=2,
+               staging_parent=Path(sys.argv[3]), **kwargs)
+replay.run = controlled
+raise SystemExit(replay.main(["--output", sys.argv[2]]))
+"""
         command = subprocess.Popen(
-            [sys.executable, "-I", "-B", "-c", script, str(replay.HERE), str(output), str(stage_parent)]
+            [sys.executable, "-I", "-B", "-c", script, str(replay.HERE), str(output), str(stage_parent)],
+            start_new_session=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
         )
         try:
 
@@ -651,16 +660,19 @@ raise SystemExit(replay.main(["--output", sys.argv[2]]))
 
             wait_for(ready)
             pid = int(ready().read_text())
-            self.assertEqual(command.wait(timeout=7), 0)
-            self.assertEqual(load(output / "report.json")["tasks"][0]["outcome"], "timeout")
+            stdout, stderr = command.communicate(timeout=7)
+            self.assertEqual(command.returncode, 2, stderr.decode())
+            self.assertEqual(stdout.decode().strip(), str(output / "report.json"))
+            report = load(output / "report.json")
+            self.assertFalse(report["complete"])
+            self.assertEqual(report["tasks"][0]["outcome"], "timeout")
+            self.assertFalse((output / "result.receipt.json").exists())
             self.assertFalse(list(stage_parent.iterdir()))
             with self.assertRaises(ProcessLookupError) as error:
                 os.kill(pid, 0)
             self.assertEqual(error.exception.errno, errno.ESRCH)
         finally:
-            if command.poll() is None:
-                command.kill()
-                command.wait(timeout=2)
+            reap_owned_test_group(command)
 
     def test_two_independent_repairs_for_same_line(self):
         source = self.fixture["candidate"]
