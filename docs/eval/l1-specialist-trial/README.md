@@ -76,3 +76,17 @@ abstentions, missing required caller context, worker failure and cancellation
 while a sibling has already completed. Independent repair controls
 show that fixing the status leaves the handle leak and vice versa. The two
 fixtures are already known and cannot be used for a blind comparison.
+
+## Fair-input check before an equal-call comparison
+
+With Forge's Python dependencies installed, from the checkout root:
+
+```sh
+out=$(mktemp -d)
+PYTHONPATH=src python -B docs/eval/l1-specialist-trial/wire_parity.py --output "$out/parity"
+PYTHONPATH=src python -B -m unittest discover -s docs/eval/l1-specialist-trial -p test_wire_parity.py -v
+```
+
+This follow-on uses the same disclosed source fixture and four task slots, with one call per slot per arm and one in flight at a time. It sends through Forge's Chat Completions serializer to a loopback receiver using a dummy key, never an external service. The plan is written before sending. The fake receiver saves the actual request bodies (not auth headers); the report fingerprints them and reconciles every slot against the plan. The prompt contains only the frozen evidence and the assigned responsibility; the answer key is not sent.
+
+The command passes only if role-only differences are accepted and both the missing-caller and changed-temperature controls are rejected for the expected reason. An invalid comparison is rejected as a batch, not scored on whichever pairs remain. A genuine blind run must use the same audited request path and reconcile its own captured requests. This proves only the local sender and comparator controls, not model quality, deployment, or formal blind-run readiness.
