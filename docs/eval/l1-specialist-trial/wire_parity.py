@@ -129,10 +129,17 @@ def unique_fields(items):
     return result
 
 
-def capture(plan, *, omit_caller=False, drift_settings=False):
+class CaptureFailure(Exception):
+    def __init__(self, stage, slot=None):
+        super().__init__(stage)
+        self.stage = stage
+        self.slot = slot
+
+
+def capture(plan, record, *, omit_caller=False, drift_settings=False):
     """Run Forge's real Chat Completions sender against a local fake provider."""
-    records = []
     active = None
+    receiver_failure = None
     reply = encoded({"choices": [{"message": {"content": '{"findings":[]}'}, "finish_reason": "stop"}]})
 
     class Receiver(BaseHTTPRequestHandler):
@@ -140,6 +147,7 @@ def capture(plan, *, omit_caller=False, drift_settings=False):
             pass
 
         def do_POST(self):
+            nonlocal receiver_failure
             size = int(self.headers.get("Content-Length", "0"))
             if not 0 < size <= MAX_BODY:
                 self.send_error(413)
@@ -147,7 +155,17 @@ def capture(plan, *, omit_caller=False, drift_settings=False):
             # Slot correlation is external to the model-visible body. Calls
             # are sequential and every arrival in a slot is retained.
             self.connection.settimeout(4)
-            records.append((active, self.path, self.rfile.read(size)))
+            stage = "request_read"
+            try:
+                raw = self.rfile.read(size)
+                if len(raw) != size:
+                    raise OSError("short request body")
+                stage = "capture_write"
+                record(active, self.path, raw)
+            except OSError:
+                receiver_failure = CaptureFailure(stage, active)
+                self.send_error(500)
+                return
             self.send_response(200)
             self.send_header("Content-Type", "application/json")
             self.send_header("Content-Length", str(len(reply)))
@@ -177,18 +195,64 @@ def capture(plan, *, omit_caller=False, drift_settings=False):
                     for arm in ARMS:
                         active = (arm, task)
                         changed = active == ("B", "failure")
-                        llm_invoke(
-                            prompt_for(plan, active, omit_caller=omit_caller and changed),
-                            replace(backend, temperature=0.5) if drift_settings and changed else backend,
-                            timeout_s=plan["transport"]["timeout_s"],
-                            max_attempts=1,
-                            strict_response=True,
-                            expected_keys=frozenset({"findings"}),
-                        )
+                        try:
+                            llm_invoke(
+                                prompt_for(plan, active, omit_caller=omit_caller and changed),
+                                replace(backend, temperature=0.5)
+                                if drift_settings and changed
+                                else backend,
+                                timeout_s=plan["transport"]["timeout_s"],
+                                max_attempts=1,
+                                strict_response=True,
+                                expected_keys=frozenset({"findings"}),
+                            )
+                        except Exception as exc:
+                            raise (receiver_failure or CaptureFailure("invoke", active)) from exc
+                        if receiver_failure is not None:
+                            raise receiver_failure
         finally:
             server.shutdown()
             thread.join(timeout=2)
-    return records
+
+
+def run_control(output, plan, name, options, expected, *, skipped):
+    records = []
+    captures = []
+
+    def record(slot, path, raw):
+        filename = f"{name}-{len(records):02d}.request.json"
+        target = output / filename
+        staged = target.with_suffix(".tmp")
+        staged.write_bytes(raw)
+        staged.replace(target)
+        records.append((slot, path, raw))
+        captures.append(
+            {"slot": slot, "path": path, "file": filename, "sha256": digest(raw), "bytes": len(raw)}
+        )
+
+    failure = None
+    if skipped:
+        status = "not_started"
+    else:
+        try:
+            capture(plan, record, **options)
+        except CaptureFailure as exc:
+            status = "interrupted"
+            failure = {"stage": exc.stage, "slot": exc.slot}
+        except (OSError, KeyboardInterrupt) as exc:
+            status = "interrupted"
+            failure = {"stage": "cancelled" if isinstance(exc, KeyboardInterrupt) else "capture"}
+        else:
+            status = "complete"
+    result = compare(plan, records)
+    result["status"] = status
+    result["captures"] = captures
+    if failure is not None:
+        result["failure"] = failure
+    if status != "complete":
+        result["eligible_for_attribution"] = False
+    result["control_passed"] = status == "complete" and result["violations"] == expected
+    return result
 
 
 def main(argv=None):
@@ -200,6 +264,7 @@ def main(argv=None):
     frozen_bytes = encoded(plan)
     (args.output / "plan.json").write_bytes(frozen_bytes)
     report = {"plan_sha256": digest(frozen_bytes), "controls": {}}
+    interrupted = False
     for name, options, expected in (
         ("role-only", {}, []),
         (
@@ -209,20 +274,20 @@ def main(argv=None):
         ),
         ("settings-drift", {"drift_settings": True}, [{"slot": ("B", "failure"), "reason": "settings"}]),
     ):
-        records = capture(plan, **options)
-        result = compare(plan, records)
-        result["control_passed"] = result["violations"] == expected
-        result["captures"] = []
-        for index, (slot, path, raw) in enumerate(records):
-            filename = f"{name}-{index:02d}.request.json"
-            (args.output / filename).write_bytes(raw)
-            result["captures"].append(
-                {"slot": slot, "path": path, "file": filename, "sha256": digest(raw), "bytes": len(raw)}
-            )
+        result = run_control(args.output, plan, name, options, expected, skipped=interrupted)
         report["controls"][name] = result
-    report["passed"] = all(control["control_passed"] for control in report["controls"].values())
+        interrupted |= result["status"] == "interrupted"
+    report["complete"] = not interrupted
+    report["passed"] = report["complete"] and all(
+        control["control_passed"] for control in report["controls"].values()
+    )
+    if not report["passed"]:
+        for control in report["controls"].values():
+            control["eligible_for_attribution"] = False
     path = args.output / "parity-report.json"
-    path.write_bytes(encoded(report))
+    staged = path.with_suffix(".tmp")
+    staged.write_bytes(encoded(report))
+    staged.replace(path)
     print(path)
     return 0 if report["passed"] else 2
 
