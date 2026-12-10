@@ -95,3 +95,5 @@ This proves only the local sender and comparator controls, not model quality, de
 
 For a read-only check of a saved run, see
 [Verify saved wire parity evidence](wire-parity-verification.md).
+
+For a new GLM trial, see [GLM reply preflight](glm-output-contract.md).
