@@ -7,6 +7,7 @@ import sys
 
 import pytest
 
+from code_forge.candidate_replay import _next_target_end
 from code_forge.cli import main
 
 _PATCH = """diff --git a/widget.py b/widget.py
@@ -133,3 +134,34 @@ def test_valid_diff_without_additions_stays_pending(tmp_path, monkeypatch, capsy
     assert out["coverage"]["status"] == "unmeasured"
     assert not out["clean_pass"]
     assert [entry["status"] for entry in out["replies"]] == ["source_bound", "rejected"]
+
+
+@pytest.mark.parametrize(
+    ("previous_end", "start", "length", "expected"),
+    [(0, 0, 0, 0), (4, 4, 0, 4), (4, 5, 2, 6), (4, 8, 1, 8)],
+    ids=["initial-deletion", "deletion-at-boundary", "adjacent", "gap"],
+)
+def test_ordered_target_hunk_boundary(previous_end, start, length, expected):
+    assert _next_target_end(previous_end, start, length) == expected
+
+
+@pytest.mark.parametrize(("start", "length"), [(3, 2), (1, 1)], ids=["overlap", "out-of-order"])
+def test_invalid_target_hunk_boundary(start, length):
+    with pytest.raises(ValueError, match="target hunk ranges"):
+        _next_target_end(4, start, length)
+
+
+def test_two_ordered_hunks_bind_their_added_lines(tmp_path, monkeypatch, capsys):
+    patch = _PATCH + "@@ -5,2 +5,2 @@\n common()\n-old_tail()\n+new_tail()\n"
+    last = dict(_FINDING, line=6, excerpt="new_tail()")
+    assert _invoke(tmp_path, monkeypatch, [{"findings": [_FINDING, last]}], patch=patch) == 3
+    assert json.loads(capsys.readouterr().out)["replies"][0]["candidates"] == [_FINDING, last]
+
+
+def test_target_range_rejection_stops_cli_output(tmp_path, monkeypatch, capsys):
+    def reject_range(*args):
+        raise ValueError("target hunk ranges")
+
+    monkeypatch.setattr("code_forge.candidate_replay._next_target_end", reject_range)
+    assert _invoke(tmp_path, monkeypatch, [{"findings": [_FINDING]}]) == 2
+    assert not capsys.readouterr().out

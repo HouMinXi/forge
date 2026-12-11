@@ -30,5 +30,6 @@ verdict: a human or an independent verifier still has to check the trigger and
 consequence. The supplied diff digest identifies bytes, not whether the model
 actually reviewed them. Coverage is always `unmeasured`. The program emits
 its JSON report and returns 3 (pending), including for no candidates or
-rejected replies. Invalid invocation or unverified diff returns 2. This
+rejected replies. Invalid invocation or unverified diff, including overlapping or out-of-order
+target hunk ranges, returns 2. This
 command never returns 0 for a review pass.

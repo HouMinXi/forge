@@ -42,6 +42,14 @@ def _read_file(path: Path, limit: int) -> bytes:
     return data
 
 
+def _next_target_end(previous_end: int, start: int, length: int) -> int:
+    # A zero-length Git range names the line before the gap.
+    begin = start - 1 if length else start
+    if begin < previous_end:
+        raise ValueError("overlapping or unordered target hunk ranges")
+    return begin + length
+
+
 def _freeze_patch(data: bytes, expected_sha256: str) -> FrozenPatch:
     digest = sha256(data).hexdigest()
     if not re.fullmatch("[0-9a-f]{64}", expected_sha256) or digest != expected_sha256:
@@ -53,11 +61,15 @@ def _freeze_patch(data: bytes, expected_sha256: str) -> FrozenPatch:
     if not patch:
         raise ValueError("frozen diff has no changed files")
     added: dict[tuple[str, int], str] = {}
+    target_ends: dict[str, int] = {}
     for file in patch:
         path = patched_file_path(file)
         if path is None or file.is_removed_file:
             continue
         for hunk in file:
+            target_ends[path] = _next_target_end(
+                target_ends.get(path, 0), hunk.target_start, hunk.target_length
+            )
             for line in hunk:
                 if not line.is_added:
                     continue
