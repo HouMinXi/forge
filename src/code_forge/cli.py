@@ -1351,6 +1351,14 @@ def _build_parser() -> argparse.ArgumentParser:
         help="revoke trust for current repo",
     )
 
+    candidate_parser = subparsers.add_parser(
+        "candidate-replay",
+        help="experiment: validate compact candidate replies offline (never a review verdict)",
+    )
+    candidate_parser.add_argument("--diff", required=True, type=Path)
+    candidate_parser.add_argument("--diff-sha256", required=True)
+    candidate_parser.add_argument("--reply", required=True, action="append", type=Path)
+
     # --- EVAL subcommand: false-green rate evaluation ---
     eval_parser = subparsers.add_parser(
         "eval",
@@ -3198,6 +3206,7 @@ def main() -> int:
         "review",
         "scope-history",
         "diagnostic-history",
+        "candidate-replay",
         "gate-check",
         "mutation-check",
         "e2e-check",
@@ -3232,6 +3241,11 @@ def main() -> int:
     # Backward compat: bare `forge` (no subcommand) defaults to review
     if args.subcommand is None:
         args.subcommand = "review"
+
+    if args.subcommand == "candidate-replay":
+        from .candidate_replay import run
+
+        return run(args.diff, args.diff_sha256, args.reply)
 
     # Historical inspection never executes a review or grants current-run credit.
     if args.subcommand == "scope-history":
