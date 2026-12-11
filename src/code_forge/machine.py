@@ -1087,6 +1087,7 @@ class StateMachine:
         self._round_duration: float = 0.0
         self._round_pass_usage: list[dict] | None = None
         self._written_pass_outcomes: tuple[tuple[int, int, str], ...] = ()
+        self.report_l1_receipts = None
         self._last_receipt_write_errors: list[str] = []
         self._excerpts_last_round: list[dict] = []
         self._attempted_last_round: list[dict] = []
@@ -4847,7 +4848,7 @@ class StateMachine:
                     and all(type(path) is type(directory) for path in written)
                     and set(written) == set(paths)
                 ):
-                    statuses = []
+                    statuses, report_rows = [], []
                     for number, path in enumerate(paths, 1):
                         receipt = json.loads(path.read_text(encoding="utf-8"))
                         if (
@@ -4857,8 +4858,16 @@ class StateMachine:
                         ):
                             raise ValueError("writer completion snapshot invalid")
                         statuses.append((round_index + 1, number, receipt["pass_status"]))
+                        if self.capture_report_state:
+                            report_rows.append(receipt)
                     self._written_pass_outcomes = tuple(statuses)
                     self._bind_evidence_rejections()
+                    if self.capture_report_state:
+                        from .review_recovery import capture_l1_receipts
+
+                        self.report_l1_receipts = capture_l1_receipts(
+                            round_index + 1, self.source_hash, report_rows
+                        )
             except (ValueError, OSError, RecursionError):
                 self._written_pass_outcomes = ()
 
@@ -4874,6 +4883,7 @@ class StateMachine:
           LOCAL: L0 detect -> L0 autofix loop -> L1 -> L2 -> E2E
           CI:    L0 detect -> L1 -> L2 -> E2E (no autofix loop per STATE-03)
         """
+        self.report_l1_receipts = None
         self._written_pass_outcomes = ()
         self._acquisition_markers = []
         self._acquisition_receipts = ()

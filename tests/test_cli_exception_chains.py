@@ -922,6 +922,7 @@ def test_cli_review_completion_separates_truncation_from_code(pipeline, monkeypa
     import json
     import re
 
+    from code_forge.review_recovery import RecordedL1Receipts
     from code_forge.state import FindingDiagnosticKind, Mode, save_state
     from tests.test_host_attributed_view import _interrupt, _product, _state
 
@@ -942,7 +943,15 @@ def test_cli_review_completion_separates_truncation_from_code(pipeline, monkeypa
     ]
     report = root / "summary.json"
 
-    def settle(*, state_path, mode, local_summary=None, ci_summary_state=None, **kwargs):
+    def settle(
+        *,
+        state_path,
+        mode,
+        local_summary=None,
+        ci_summary_state=None,
+        ci_summary_receipts=None,
+        **kwargs,
+    ):
         product = _product()
         product.excerpt = "changed line"
         qodo = _interrupt("qodo", kind="truncated")
@@ -959,14 +968,20 @@ def test_cli_review_completion_separates_truncation_from_code(pipeline, monkeypa
         lookalike.output_limit_reported = True
         lookalike.fingerprint = "not-a-host-produced-identity"
         state = _state([product, expert, lookalike, qodo, qodo], mode=mode)
+        receipt_snapshot = RecordedL1Receipts(
+            state.round + 1, state.source_hash, (("error", False), ("error", False), ("completed", True))
+        )
         digest = save_state(state, state_path, capture_sha256=True)
         if case == "stale":
             state.round += 1
             save_state(state, state_path)
         if ci_summary_state is not None:
             ci_summary_state.append(digest)
+            ci_summary_receipts.append(receipt_snapshot)
         if local_summary is not None:
-            summary = cli._local_terminal_summary(state_path, Verdict.FAIL, digest, None)
+            summary = cli._local_terminal_summary(
+                state_path, Verdict.FAIL, digest, None, receipt_snapshot
+            )
             if summary is not None:
                 local_summary.append(summary)
         return Verdict.FAIL
@@ -997,6 +1012,11 @@ def test_cli_review_completion_separates_truncation_from_code(pipeline, monkeypa
     assert "interruptions=unknown" in lines[0]
     assert "fixture-private-details" not in lines[0]
     assert without_elapsed(new.err.replace(lines[0], "", 1)) == without_elapsed(legacy.err)
+    if case == "stale":
+        assert "selective-rerun=" not in lines[0]
+    else:
+        assert "retained-receipts=adversarial missing-results=qodo:error,expert:error" in lines[0]
+        assert "selective-rerun=not-authorized" in lines[0]
     if case == "host-truncations":
         assert " review-incomplete truncated-passes=qodo,expert " in lines[0]
         assert "truncation-recovery=qodo:check-output-budget,expert:cause-unknown" in lines[0]
@@ -1038,6 +1058,7 @@ async def test_mcp_local_summary_from_cli_state(pipeline, monkeypatch, queued, s
     from mcp.shared.memory import create_connected_server_and_client_session
 
     from code_forge import mcp_jobs as jobs, mcp_server as server
+    from code_forge.review_recovery import RecordedL1Receipts
     from code_forge.state import FindingDiagnosticKind, Mode, save_state
     from tests.test_host_attributed_view import _interrupt, _product, _state
 
@@ -1059,7 +1080,10 @@ async def test_mcp_local_summary_from_cli_state(pipeline, monkeypatch, queued, s
         if stale:
             state.round += 1
             save_state(state, state_path)
-        summary = cli._local_terminal_summary(state_path, Verdict.FAIL, digest, None)
+        receipt_snapshot = RecordedL1Receipts(
+            state.round + 1, state.source_hash, (("error", False), ("error", False), ("completed", True))
+        )
+        summary = cli._local_terminal_summary(state_path, Verdict.FAIL, digest, None, receipt_snapshot)
         if summary is not None:
             local_summary.append(summary)
         return Verdict.FAIL
@@ -1123,6 +1147,14 @@ async def test_mcp_local_summary_from_cli_state(pipeline, monkeypatch, queued, s
             assert report["summary"] is None
         else:
             assert report["summary"]["confirmedCodeFindingRecords"] == 1
+            assert report["summary"]["l1RerunChecklist"] == {
+                "cycle": 4,
+                "retainedPasses": ["adversarial"],
+                "missingPasses": {"qodo": "error", "expert": "error"},
+                "unknownPasses": [],
+                "selectiveRerun": "not-authorized",
+                "reason": "verified-resume-identity-unavailable",
+            }
             assert report["summary"]["recordedReviewCompletion"] == "incomplete"
             assert report["summary"]["truncatedL1Passes"] == ["qodo", "expert"]
             assert report["summary"]["truncationRecovery"] == {
