@@ -14,12 +14,13 @@ from unidiff import PatchSet
 from unidiff.errors import UnidiffParseError
 
 from .diff import patched_file_path
-from .exit_codes import EXIT_CLI_ERROR, EXIT_PENDING
+from .exit_codes import EXIT_CLI_ERROR
 from .llm_invoke import loads_reply_json
 
 _DIFF_LIMIT = 2 * 1024 * 1024
 _REPLY_LIMIT = 24 * 1024
 _BATCH_LIMIT = 16
+_REPLAY_PENDING = 3  # This offline subcommand does not return a review verdict.
 _FIELDS = {"file", "line", "severity", "trigger", "consequence", "excerpt"}
 _SEVERITIES = {"P0", "P1", "P2", "P3"}
 
@@ -155,4 +156,4 @@ def run(diff: Path, diff_sha256: str, replies: list[Path]) -> int:
             sort_keys=True,
         )
     )
-    return EXIT_PENDING
+    return _REPLAY_PENDING

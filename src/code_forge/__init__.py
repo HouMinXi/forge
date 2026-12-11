@@ -9,7 +9,6 @@ __version__ = "2.9.0"
 # Exit code constants re-exported from exit_codes module (H5 + R3-L3).
 from .exit_codes import (
     EXIT_BUSY,
-    EXIT_PENDING,
     EXIT_CLI_ERROR,
     EXIT_DELEGATED,
     EXIT_ESCALATED,
@@ -39,7 +38,6 @@ STARTUP_PPID = os.getppid()
 # re-export is worse than none: it looks complete.
 __all__ = [
     "EXIT_BUSY",
-    "EXIT_PENDING",
     "EXIT_CLI_ERROR",
     "EXIT_DELEGATED",
     "EXIT_ESCALATED",
