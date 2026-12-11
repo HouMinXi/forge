@@ -283,6 +283,16 @@ def _emit_review_summary(mode: Mode, summary: dict) -> None:
         completeness = " review-incomplete"
         if passes := summary["truncatedL1Passes"]:
             completeness += " truncated-passes=" + ",".join(passes)
+            if recovery := summary.get("truncationRecovery"):
+                completeness += " truncation-recovery=" + ",".join(
+                    f"{name}:{action}" for name, action in recovery.items()
+                )
+                if "check-output-budget" in recovery.values():
+                    completeness += "; reported output limit: check output budget and reasoning settings"
+                if "cause-unknown" in recovery.values():
+                    completeness += (
+                        "; cause unknown: inspect the provider response before changing limits"
+                    )
     print(
         f"code-forge: {mode.value} review summary "
         f"confirmed-code={summary['confirmedCodeFindingRecords']} "

@@ -1007,3 +1007,22 @@ def test_ci_summary_from_real_receipt_booking(offline_workspace, monkeypatch, ca
         assert "recordedReviewCompletion" not in summary
     assert out.getvalue() == old_stdout
     assert err.getvalue().startswith(old_stderr + "code-forge: CI review summary ")
+
+
+def test_truncation_recovery_does_not_transfer_limit_evidence_between_records():
+    from code_forge.state import FindingDiagnosticKind, recorded_l1_truncation_recovery
+
+    known = _interrupt("qodo", kind="truncated")
+    unknown = _interrupt("qodo", kind="truncated")
+    expert = _interrupt("expert", kind="truncated")
+    malformed = _interrupt("adversarial", kind="truncated")
+    for finding in (known, unknown, expert, malformed):
+        finding.diagnostic_kind = FindingDiagnosticKind.PROVIDER_CAPACITY
+    known.output_limit_reported = expert.output_limit_reported = malformed.output_limit_reported = True
+    malformed.is_timeout = True
+
+    for findings in ([known, unknown, expert, malformed], [expert, unknown, known]):
+        assert recorded_l1_truncation_recovery(findings) == {
+            "qodo": "cause-unknown",
+            "expert": "check-output-budget",
+        }

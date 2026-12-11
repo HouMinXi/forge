@@ -212,8 +212,8 @@ def test_wider_failure_retains_usage_and_original_exhaustion(run, monkeypatch, f
     original = invoke._exhaustion_error
     exhausted = []
 
-    def capture(*args):
-        error = original(*args)
+    def capture(*args, **kwargs):
+        error = original(*args, **kwargs)
         exhausted.append(error)
         return error
 

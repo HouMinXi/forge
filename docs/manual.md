@@ -393,9 +393,22 @@ L1 truncation or an interruption is attributed to this run, the text adds
 `recordedReviewCompletion: "incomplete"`. `truncatedL1Passes` lists distinct
 pass names from typed truncation records in that state (also printed as
 `truncated-passes=` when nonempty). A truncation is not a code finding and
-does not identify the cause of truncation. These are recorded interruptions,
-not retry instructions; absence of these fields is not proof of a complete
-review. The existing counters retain their meanings. One receipt can carry independent evidence
+does not by itself identify the cause. For a truncated pass, the CLI
+`truncation-recovery=` hint and the JSON `truncationRecovery` map use the
+same actions (also available in the MCP `local-summary-v1` summary):
+
+- `check-output-budget`: the provider explicitly reported a max-token stop
+  (Anthropic or Vertex), or returned an OpenAI-compatible `length` stop
+  with completion usage equal to the requested positive output cap. Check
+  the configured output budget and reasoning settings before deciding what
+  to change.
+- `cause-unknown`: the reply was cut short, but the host cannot establish
+  that the configured output budget was reached. Inspect the provider
+  response before changing a limit. A cut JSON object or a breaker trip
+  alone is not proof of a token limit.
+
+These are operator hints, not retry instructions. They do not send another
+request. Absence of these fields is not proof of a complete review. The existing counters retain their meanings. One receipt can carry independent evidence
 failure as well as an interruption; it remains an evidence blocker and the
 separately attributed interruption still counts. The file follows the same
 publication rules as `ci-v1`. This only changes the text default for ordinary

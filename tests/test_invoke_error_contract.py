@@ -60,12 +60,8 @@ def test_breaker_error_tells_the_operator_what_to_change():
     error = TruncationBreakerError(7, 5)
 
     assert str(error) == (
-        "backend hit 7 truncations (>=5) this run; review output "
-        "keeps reaching its length limit -- either the provider cap, or "
-        "the budget a reasoning loop burns before writing an answer. "
-        "Raise output_ceiling only if the configured cap is the limit; "
-        "if replies come back empty after spending the budget on "
-        "reasoning, lower reasoning_effort or thinking_budget instead."
+        "backend hit 7 truncations (>=5) this run; stopped further attempts. "
+        "Inspect the individual failed replies before changing output limits."
     )
     assert error.kind == "truncated"
     assert error.retryable is False

@@ -1961,10 +1961,8 @@ class TestTruncationDetection:
             content, usage = _invoke_openai("p", backend, api_key="k", timeout_s=10)
             assert "findings" in content
 
-    def test_openai_length_below_ceiling_names_the_backend_clamp(self):
-        """When output lands below the configured ceiling, the backend
-        clamped on its own; the message must say so instead of telling
-        the user to raise output_ceiling (which would change nothing)."""
+    def test_openai_length_below_ceiling_does_not_infer_a_clamp(self):
+        """Stopping below the configured ceiling does not establish why."""
         from code_forge.llm_invoke import _invoke_openai, LLMInvokeError
 
         backend = BackendConfig(
@@ -1990,16 +1988,15 @@ class TestTruncationDetection:
         with patch("urllib.request.urlopen", return_value=resp):
             with pytest.raises(LLMInvokeError, match="truncated") as exc_info:
                 _invoke_openai("p", backend, api_key="k", timeout_s=10)
-            assert "clamped below" in str(exc_info.value)
-            assert "will not help" in str(exc_info.value)
+            assert "stopped below that cap" in str(exc_info.value)
+            assert "inspect the provider response" in str(exc_info.value)
+            assert exc_info.value.output_limit_reported is False
             # Callers branch on the structured fields, not the message.
             assert exc_info.value.kind == "truncated"
             assert exc_info.value.retryable is False
 
     def test_openai_length_at_ceiling_uses_the_generic_path(self):
-        """out_tok == the configured cap is the ordinary full-capacity
-        truncation: the message tells the user to raise output_ceiling,
-        not that the backend clamped on its own."""
+        """An exact usage match supports checking the configured budget."""
         from code_forge.llm_invoke import _invoke_openai, LLMInvokeError
 
         backend = BackendConfig(
@@ -2087,7 +2084,7 @@ class TestTruncationDetection:
                 _invoke_openai("p", backend, api_key="k", timeout_s=10)
             assert "no usable output cap" in str(exc_info.value)
             assert "output capacity" not in str(exc_info.value)
-            assert "Set max_tokens" in str(exc_info.value)
+            assert "does not establish the cause" in str(exc_info.value)
             assert exc_info.value.kind == "truncated"
 
     def test_vertex_stop_reason_max_tokens(self):
@@ -2117,6 +2114,7 @@ class TestTruncationDetection:
             assert exc_info.value.retryable is False
             assert "input=600" in str(exc_info.value)
             assert "output=8192" in str(exc_info.value)
+            assert exc_info.value.output_limit_reported is True
             assert "output capacity" in str(exc_info.value)
 
     def test_vertex_null_usage_end_turn_returns_empty_dict(self):
@@ -8254,7 +8252,8 @@ def test_empty_reply_without_reasoning_tokens_stays_a_truncation():
     assert isinstance(error, _TruncatedResponse)
     assert error.retryable is False
     assert "raising the cap only buys more reasoning" not in str(error)
-    assert "Raise" in str(error)
+    assert "Check the configured output budget" in str(error)
+    assert error.output_limit_reported is True
 
 
 def test_empty_reply_with_no_reasoning_detail_stays_a_truncation():

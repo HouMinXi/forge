@@ -32,8 +32,8 @@ PINNED_DEPS = {
     "_host_diagnostic_shape": "67c3aafc3fecac3ca4e52b1cd68f1107f8cec0f47cf8c4d80b4ae4591fef3d1e",
     "PassOutcome": "95fe52e974f04a5ea2eb1987f31b3a454bf961aa6314e8513d5d4500317bca7e",
     "FindingDiagnosticKind": "10e8b82c4f1a0465351c7e3e1f633341654dc8d89b4f1213e651b22599919c25",
-    # W2-6 adds only receipt_subtype: str | None = None; the old class AST
-    # remains pinned separately below, including all control fields/methods.
+    # Includes receipt_subtype but excludes the separately checked recovery
+    # flag. Do not regenerate this control/presentation boundary digest.
     "StateFinding": "114f01f4689f5123d7a79748d5ceb60549e5329f9c6e0277f24d5a4e20939e5f",
     "_PASS_NAMES": "81b557eb202cc74ccbcb5a1e71ec638a823daa3c8e27e575e4c76e725b8cfdd3",
     "_SEVERITY": "0c46db3bb670deb1d5dfde3e0cd1e629a6133aba6d55fca18670708106078cad",
@@ -266,6 +266,8 @@ def _ast_hash_defs(path: Path, names: set[str]) -> dict[str, str]:
             and node.name in names
         ):
             # Prefer the first (outermost walk order); methods are found via walk.
+            if isinstance(node, ast.ClassDef) and node.name == "StateFinding":
+                _remove_checked_metadata_field(node, "output_limit_reported: bool = False")
             out.setdefault(node.name, _digest(node))
     for node in tree.body:
         if isinstance(node, ast.Assign):
@@ -353,40 +355,52 @@ def test_frozen_dependencies_unchanged():
 _LEGACY_STATE_FINDING_HASH = "86a280bd5ecd91f7db8ad8909d86fd854d368b43f50b2301b11dae9fc5120a97"
 
 
-def _assert_state_finding_metadata_extension(tree):
-    """W2-6 may append optional display metadata, never change control semantics."""
-    node = next(n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == "StateFinding")
+def _remove_checked_metadata_field(node: ast.ClassDef, declaration: str) -> None:
+    expected = ast.parse(declaration).body[0]
+    assert isinstance(expected, ast.AnnAssign) and isinstance(expected.target, ast.Name)
     fields = [
         n
         for n in node.body
-        if isinstance(n, ast.AnnAssign) and getattr(n.target, "id", None) == "receipt_subtype"
+        if isinstance(n, ast.AnnAssign) and getattr(n.target, "id", None) == expected.target.id
     ]
     assert len(fields) == 1
-    expected = ast.parse("receipt_subtype: str | None = None").body[0]
     assert ast.dump(fields[0], include_attributes=False) == ast.dump(expected, include_attributes=False)
     node.body.remove(fields[0])
+
+
+def _assert_state_finding_metadata_extension(tree):
+    """Allow only the exact defaulted presentation metadata declarations."""
+    node = next(n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == "StateFinding")
+    _remove_checked_metadata_field(node, "receipt_subtype: str | None = None")
+    _remove_checked_metadata_field(node, "output_limit_reported: bool = False")
     assert _digest(node) == _LEGACY_STATE_FINDING_HASH
 
 
-def test_state_finding_adds_only_optional_receipt_metadata():
+def test_state_finding_adds_only_optional_display_metadata():
     tree = ast.parse((REPO_SRC / "code_forge/state.py").read_text())
     _assert_state_finding_metadata_extension(tree)
 
 
-@pytest.mark.parametrize("mutation", ["metadata-default", "control-field", "control-method"])
+@pytest.mark.parametrize(
+    "mutation", ["metadata-default", "recovery-default", "control-field", "control-method"]
+)
 def test_state_finding_extension_guard_rejects_control_changes(mutation):
     tree = ast.parse((REPO_SRC / "code_forge/state.py").read_text())
     node = next(n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == "StateFinding")
     if mutation == "control-method":
         node.body.append(ast.parse("def is_confirmed(self): return False").body[0])
     else:
-        name = "receipt_subtype" if mutation == "metadata-default" else "disposition"
+        name = {
+            "metadata-default": "receipt_subtype",
+            "recovery-default": "output_limit_reported",
+            "control-field": "disposition",
+        }[mutation]
         field = next(
             n
             for n in node.body
             if isinstance(n, ast.AnnAssign) and getattr(n.target, "id", None) == name
         )
-        field.value = ast.Constant(value="CONFIRMED")
+        field.value = ast.Constant(value=True if mutation == "recovery-default" else "CONFIRMED")
     with pytest.raises(AssertionError):
         _assert_state_finding_metadata_extension(tree)
 
@@ -433,3 +447,16 @@ def test_control_equivalence_with_and_without_projection_call(tmp_path):
     assert summary_a == summary_b
     assert run_a == run_b
     assert bytes_a == bytes_b
+
+    # Adding the persisted recovery flag must not change the legacy SARIF
+    # payload, verdict or summary. Old snapshots had no field at all.
+    assert b'"output_limit_reported"' not in bytes_a
+    assert loaded.findings[1].output_limit_reported is False
+    loaded.findings[1].output_limit_reported = True
+    save_state(loaded, d / "state.json")
+    with_evidence = load_state(d / "state.json")
+    assert with_evidence is not None
+    assert with_evidence.findings[1].output_limit_reported is True
+    assert with_evidence.verdict is loaded.verdict
+    assert format_summary(with_evidence) == summary_a
+    assert _build_run(with_evidence, {}, "test") == run_a

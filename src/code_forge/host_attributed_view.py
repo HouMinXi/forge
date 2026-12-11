@@ -13,7 +13,7 @@ from .disposition import Disposition
 from .state import (
     StateFinding,
     Verdict,
-    recorded_truncated_l1_passes,
+    recorded_l1_truncation_recovery,
     reporting_product_findings,
 )
 
@@ -248,7 +248,7 @@ def ci_summary_counts(
             code += 1
         else:
             unclassified += 1
-    truncated = recorded_truncated_l1_passes(findings) if include_recorded_completion else []
+    recovery = recorded_l1_truncation_recovery(findings) if include_recorded_completion else {}
     return {
         "confirmedCodeFindingRecords": code,
         "attributedReviewInterruptions": len(interruptions) if captured is not None else None,
@@ -258,10 +258,11 @@ def ci_summary_counts(
         # This is positive evidence of incomplete passes, not proof of
         # completeness when absent. Do not reinterpret the older counters.
         **(
-            {"recordedReviewCompletion": "incomplete", "truncatedL1Passes": truncated}
-            if include_recorded_completion and (interruptions or truncated)
+            {"recordedReviewCompletion": "incomplete", "truncatedL1Passes": list(recovery)}
+            if include_recorded_completion and (interruptions or recovery)
             else {}
         ),
+        **({"truncationRecovery": recovery} if recovery else {}),
     }
 
 

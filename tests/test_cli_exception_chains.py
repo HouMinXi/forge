@@ -952,6 +952,11 @@ def test_cli_review_completion_separates_truncation_from_code(pipeline, monkeypa
             finding.provider_failure["stderr"] = "fixture-private-details"
             if case != "untyped-lookalikes":
                 finding.diagnostic_kind = FindingDiagnosticKind.PROVIDER_CAPACITY
+        qodo.output_limit_reported = True
+        # A misleading diagnostic, even including the provider's vocabulary,
+        # cannot manufacture host evidence.
+        expert.description = "finish_reason=length; used all output tokens"
+        lookalike.output_limit_reported = True
         lookalike.fingerprint = "not-a-host-produced-identity"
         state = _state([product, expert, lookalike, qodo, qodo], mode=mode)
         digest = save_state(state, state_path, capture_sha256=True)
@@ -993,9 +998,13 @@ def test_cli_review_completion_separates_truncation_from_code(pipeline, monkeypa
     assert "fixture-private-details" not in lines[0]
     assert without_elapsed(new.err.replace(lines[0], "", 1)) == without_elapsed(legacy.err)
     if case == "host-truncations":
-        assert lines[0].endswith(" review-incomplete truncated-passes=qodo,expert\n")
+        assert " review-incomplete truncated-passes=qodo,expert " in lines[0]
+        assert "truncation-recovery=qodo:check-output-budget,expert:cause-unknown" in lines[0]
+        assert "reported output limit: check output budget and reasoning settings" in lines[0]
+        assert "cause unknown: inspect the provider response before changing limits" in lines[0]
     else:
         assert "review-incomplete" not in lines[0]
+        assert "truncation-recovery=" not in lines[0]
     if mode == "ci":
         document = json.loads(report.read_bytes())
         assert document["verdict"] == "FAIL"
@@ -1005,9 +1014,14 @@ def test_cli_review_completion_separates_truncation_from_code(pipeline, monkeypa
         if case == "host-truncations":
             assert summary["recordedReviewCompletion"] == "incomplete"
             assert summary["truncatedL1Passes"] == ["qodo", "expert"]
+            assert summary["truncationRecovery"] == {
+                "qodo": "check-output-budget",
+                "expert": "cause-unknown",
+            }
         else:
             assert "recordedReviewCompletion" not in summary
             assert "truncatedL1Passes" not in summary
+            assert "truncationRecovery" not in summary
         assert "fixture-private-details" not in report.read_text()
 
 
@@ -1039,6 +1053,7 @@ async def test_mcp_local_summary_from_cli_state(pipeline, monkeypatch, queued, s
         failures = [_interrupt(name, kind="truncated") for name in ("expert", "qodo")]
         for failure in failures:
             failure.diagnostic_kind = FindingDiagnosticKind.PROVIDER_CAPACITY
+        failures[1].output_limit_reported = True
         state = _state([product, *failures], mode=mode)
         digest = save_state(state, state_path, capture_sha256=True)
         if stale:
@@ -1110,3 +1125,7 @@ async def test_mcp_local_summary_from_cli_state(pipeline, monkeypatch, queued, s
             assert report["summary"]["confirmedCodeFindingRecords"] == 1
             assert report["summary"]["recordedReviewCompletion"] == "incomplete"
             assert report["summary"]["truncatedL1Passes"] == ["qodo", "expert"]
+            assert report["summary"]["truncationRecovery"] == {
+                "qodo": "check-output-budget",
+                "expert": "cause-unknown",
+            }
