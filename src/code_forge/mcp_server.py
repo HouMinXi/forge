@@ -85,6 +85,8 @@ from code_forge.mcp_jobs import (
     start_job,
 )
 
+from code_forge.runtime_identity import CAPTURE_ENV, ReviewIdentityCapture
+
 log = logging.getLogger(__name__)
 
 _TimeoutSeconds = Annotated[
@@ -926,6 +928,7 @@ async def _run_cli_budgeted(
     env: dict[str, str] | None = None,
     deadline: float | None = None,
     preserve_stdout_bytes: bool = False,
+    identity_capture: ReviewIdentityCapture | None = None,
 ) -> tuple[str | bytes, int, float, str] | tuple[asyncio.Task[Any], asyncio.subprocess.Process, str]:
     """Run CLI with a time budget.
 
@@ -956,6 +959,11 @@ async def _run_cli_budgeted(
             "an empty dict would strip PATH and all environment "
             "variables from the subprocess"
         )
+    if identity_capture is not None:
+        env = {
+            **(os.environ if env is None else env),
+            CAPTURE_ENV: str(identity_capture.directory),
+        }
     stderr_fh = tempfile.NamedTemporaryFile(
         mode="w", prefix="forge-stderr-", suffix=".log", delete=False
     )
@@ -980,6 +988,8 @@ async def _run_cli_budgeted(
             pass
         raise
     stderr_fh.close()  # parent fd closed; child owns the file
+    if identity_capture is not None:
+        identity_capture.pid = proc.pid
 
     start = time.monotonic()
     if deadline is not None:
@@ -1273,6 +1283,13 @@ def _report_classification_from_stdout(stdout: str) -> dict[str, object]:
     return wire_to_json(parse_report_classification(runs[0], legacy_report_state="accepted"))
 
 
+def _review_runtime_identity(child: dict | None) -> dict:
+    return {
+        "server": getattr(code_forge, "_launcher_runtime_identity", None),
+        "review_child": child,
+    }
+
+
 def _make_result(
     stdout: str | bytes,
     exit_code: int,
@@ -1280,6 +1297,7 @@ def _make_result(
     stderr: str = "",
     report_version: str = "v1",
     local_report: dict | None = None,
+    runtime_identity: dict | None = None,
 ) -> CallToolResult:
     """Build dual-layer CallToolResult for completed review/gate-check.
 
@@ -1316,6 +1334,7 @@ def _make_result(
         test_assertion=test_assertion,
         host_attribution=host_attribution if report_version != "v2" else None,
         local_report=local_report,
+        runtime_identity=runtime_identity,
         duration_s=round(elapsed, 2),
         output=output,
         report_classification=_report_classification_from_stdout(stdout),
@@ -1382,6 +1401,7 @@ async def _dispatch_cli(
     timeout_s: float | None = None,
     idle_s: float | None = None,
     report_version: str = "v1",
+    include_runtime_identity: bool = False,
 ) -> CallToolResult:
     """Shared CLI-subprocess dispatch with owned input and optional report files.
 
@@ -1417,7 +1437,15 @@ async def _dispatch_cli(
     raw_option = {"preserve_stdout_bytes": True} if report_version == "v2" else {}
     version_option = {"report_version": report_version} if report_version != "v1" else {}
     local_capture = None
+    identity_capture = None
     try:
+        if include_runtime_identity:
+            try:
+                identity_capture = ReviewIdentityCapture()
+            except OSError:
+                pass  # Still complete the review with an unknown child identity.
+            if identity_capture is not None:
+                raw_option["identity_capture"] = identity_capture
         if report_version in LOCAL_REPORT_VERSIONS:
             from code_forge.local_review_report import LocalReportCapture
 
@@ -1446,6 +1474,13 @@ async def _dispatch_cli(
         if isinstance(result[0], (str, bytes)):
             stdout, exit_code, elapsed, stderr = result  # type: ignore[misc]
             report_option = {}
+            if include_runtime_identity:
+                child = (
+                    await asyncio.to_thread(identity_capture.read)
+                    if identity_capture is not None
+                    else None
+                )
+                report_option["runtime_identity"] = _review_runtime_identity(child)
             if local_capture is not None:
                 report_option["local_report"] = await asyncio.to_thread(
                     local_capture.read, exit_to_verdict(exit_code)
@@ -1463,25 +1498,32 @@ async def _dispatch_cli(
                 max_lifetime_s=cap if deadline is None else max(0.0, deadline - time.monotonic()),
                 **version_option,
                 **({"local_capture": local_capture} if local_capture is not None else {}),
+                **(
+                    {"include_runtime_identity": True, "identity_capture": identity_capture}
+                    if include_runtime_identity
+                    else {}
+                ),
                 **({"deadline": deadline} if deadline is not None else {}),
                 **({"idle_timeout_s": idle_s} if deadline is None and idle_s is not None else {}),
             )
         except BaseException:
-            if report_version in LOCAL_REPORT_VERSIONS:
+            if report_version in LOCAL_REPORT_VERSIONS or include_runtime_identity:
                 cleanup = asyncio.create_task(_kill_and_reap(proc, inner_task))
                 try:
                     await _wait_for_shielded_task(cleanup)
                 except BaseException:  # noqa: BLE001 -- preserve the handoff failure
-                    log.exception("could not reap LOCAL report child after handoff failure")
+                    log.exception("could not reap review child after diagnostic handoff failure")
             _unlink(stderr_path)
             raise
-        contract_tmp = focus_tmp = local_capture = None  # now owned by the job
+        contract_tmp = focus_tmp = local_capture = identity_capture = None  # job owns these
         return _make_job_ref(job_id)
     finally:
         _unlink(contract_tmp)
         _unlink(focus_tmp)
         if local_capture is not None:
             local_capture.close()
+        if identity_capture is not None:
+            identity_capture.close()
 
 
 def _validate_backend(backend: str, workspace: Path) -> None:
@@ -1610,7 +1652,8 @@ def _make_inprocess_result(
         "polling via forge_job_status. When available, findings_count counts SARIF report records, "
         "not unique code defects. Use the verdict and exit code, not the count, for gating. "
         "report_version=local-v1 or local-summary-v1 explicitly requests ordinary LOCAL review "
-        "and an optional local_report; local-summary-v1 includes the structured review summary."
+        "and an optional local_report; local-summary-v1 includes the structured review summary. "
+        "include_runtime_identity=true reports the server and the actual review launcher separately."
     ),
     annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=False),
 )
@@ -1628,6 +1671,7 @@ async def forge_review(
     ctx: Context = None,
     timeout_s: _TimeoutSeconds | None = None,
     report_version: str = "v1",
+    include_runtime_identity: bool = False,
 ) -> CallToolResult:
     """Run forge review pipeline."""
     if type(report_version) is not str or report_version not in ({"v1", "v2"} | LOCAL_REPORT_VERSIONS):
@@ -1692,6 +1736,7 @@ async def forge_review(
         workspace,
         cap,
         **({"report_version": report_version} if report_version != "v1" else {}),
+        **({"include_runtime_identity": True} if include_runtime_identity else {}),
         contract=contract or None,
         focus=focus or None,
         env=child_env,
@@ -1896,6 +1941,11 @@ async def forge_job_status(job_id: str) -> CallToolResult:
             local_report=r.get("local_report")
             if entry.get("report_version") in LOCAL_REPORT_VERSIONS
             else None,
+            runtime_identity=(
+                _review_runtime_identity(r.get("review_child_identity"))
+                if entry.get("include_runtime_identity")
+                else None
+            ),
             duration_s=r.get("duration_s", 0.0),
             output=output,
             report_classification=_report_classification_from_stdout(job_stdout),

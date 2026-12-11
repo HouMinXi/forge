@@ -324,6 +324,35 @@ Treat a missing or duplicate line as unavailable. This option does not emit JSON
 for CI, delegated, or early-exit reviews and does not change stdout or the legacy
 human view. Continue to use the process exit code for gating.
 
+**Actual Forge installation (opt-in):** run `code-forge --runtime-identity`
+for one JSON object from the installed console entry. This loads the CLI with
+the current directory's normal source selection without starting a review.
+`--version` retains its original text. The object identifies the package
+version, package directory, installation layout, source selection and
+`source_binding_sha256`. That SHA-256 is the launcher's binding fingerprint,
+not a Git commit or a hash of the original wheel archive. On unusual paths,
+`package_path_escaped` indicates that the displayed path contains escapes.
+
+For a particular review, call `forge_review(include_runtime_identity=true)`.
+The newest server returns `structuredContent.runtime_identity` inline or
+`structuredContent.result.runtime_identity` after polling. Its `server` and
+`review_child` entries are independent launch observations. An entry is
+`null` when unobserved, for example if the subprocess uses an older Forge.
+A child observation identifies the launcher that loaded the CLI for this
+call; it is not proof that the review ran to completion. Do not use
+`forge_server_status` or a separate CLI probe as a substitute for the child
+observation. The opt-in exposes local install paths. It does not change
+dispatch, review reports, default output, verdicts, or exit codes.
+
+To replay the installed acceptance check on POSIX, build and install two
+different Forge wheels that support these diagnostics but declare the same
+version, each in its own virtual environment with the supported MCP SDK.
+For a local fixture, adding a comment to `src/code_forge/__init__.py` in the
+second build is enough to change the binding. Run
+`python scripts/check_review_runtime_identity.py VENV_A VENV_B` with that SDK
+available to Python. This checks a clean Git fixture through the real console
+and MCP stdio, including background polling, without a model call.
+
 **Versioned LOCAL JSON file (opt-in):**
 `code-forge review --mode local --report-version local-v1 --json-report-file /path/to/new.json`.
 Use a fresh filename in a caller-owned directory on a filesystem that supports hard links.
