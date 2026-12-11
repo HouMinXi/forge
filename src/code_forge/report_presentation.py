@@ -1349,8 +1349,7 @@ def add_host_attribution_counts(stdout: str, counts: dict[str, int]) -> str:
         return stdout
     props["hostAttribution"] = counts
     candidate = _serialize_stdout(doc)
-    # The CLI prints this JSON with a trailing newline; MCP counts it too.
-    return candidate if _block_fits(stdout, candidate + "\n") else stdout
+    return candidate if _block_fits(stdout, candidate) else stdout
 
 
 def _cross_envelope_cardinality_ok(block: dict[str, Any], accepted_run: dict[str, Any]) -> bool:
