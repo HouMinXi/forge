@@ -15,6 +15,7 @@ EXIT_PASS = 0
 EXIT_FAIL = 1
 EXIT_CLI_ERROR = 2
 EXIT_BUSY = 3
+EXIT_PENDING = 3  # Explicit manual continuation, never a review pass.
 EXIT_ESCALATED = 4
 EXIT_DELEGATED = 5
 EXIT_TIMEOUT = 6

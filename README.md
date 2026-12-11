@@ -189,6 +189,8 @@ code-forge doctor    # check backend reachability, config health
 code-forge verify    # check review receipt status
 ```
 
+For offline experiments, [compact candidate replay](docs/eval/compact-candidate-replay.md) accepts short replies without granting review or coverage credit.
+
 ## Backend configuration
 
 Backends can also be set once for all projects in
