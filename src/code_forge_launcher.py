@@ -940,16 +940,44 @@ def _managed_package(source: SourceSelection) -> ModuleType:
     return package
 
 
+def _runtime_identity(source: SourceSelection) -> dict:
+    path = str(source.package_root)
+    # Avoid ambiguous literal control characters or non-UTF-8 filesystem bytes.
+    display_path = "".join(char if char.isprintable() else ascii(char)[1:-1] for char in path)
+    return {
+        "version": source.declared_version,
+        "package_path": display_path,
+        "package_path_escaped": display_path != path,
+        "layout": source.installed.editable_layout,
+        "selection": source.mode,
+        "source_binding_sha256": source.source_sha256,
+    }
+
+
 def _entry(stdio: bool) -> int:
+    # Consume the private destination before any downstream subprocess can inherit it.
+    directory = os.environ.pop("_FORGE_RUNTIME_IDENTITY_DIRECTORY", None)
     try:
         source = select_source(Path.cwd())
         package = _managed_package(source)
         if stdio:
             package.STARTUP_PID, package.STARTUP_PPID = _STARTUP_PID, _STARTUP_PPID
+            package._launcher_runtime_identity = _runtime_identity(source)
         module = importlib.import_module("code_forge.mcp_server" if stdio else "code_forge.cli")
         main = getattr(module, "main", None)
         if not callable(main):
             raise SourceError("selected Forge does not provide the required entry function")
+        if not stdio and sys.argv[1:] == ["--runtime-identity"]:
+            print(json.dumps(_runtime_identity(source)))
+            return 0
+        if not stdio and directory and sys.argv[1:2] == ["review"]:
+            try:
+                from code_forge.runtime_identity import publish_launch_identity
+            except ImportError:
+                # An earlier linked worktree need not support diagnostics.
+                pass
+            else:
+                publish_launch_identity(directory, _runtime_identity(source))
         result = main()
         if stdio:
             return 0

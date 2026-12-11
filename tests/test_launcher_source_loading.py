@@ -2592,10 +2592,14 @@ def test_stdio_parent_identity_precedes_source_selection(launcher, monkeypatch):
         assert package_state.STARTUP_PID == 456
         assert package_state.STARTUP_PPID == 123
         assert package_state.STARTUP_PPID != parent[0]
+        assert package_state._launcher_runtime_identity == {"fixture": "bound"}
 
     monkeypatch.setattr(launcher, "_STARTUP_PID", 456)
     monkeypatch.setattr(launcher, "_STARTUP_PPID", 123)
-    monkeypatch.setattr(launcher, "os", SimpleNamespace(getpid=lambda: 456, getppid=lambda: parent[0]))
+    monkeypatch.setattr(
+        launcher, "os", SimpleNamespace(environ={}, getpid=lambda: 456, getppid=lambda: parent[0])
+    )
+    monkeypatch.setattr(launcher, "_runtime_identity", lambda source: {"fixture": "bound"})
     monkeypatch.setattr(launcher, "select_source", select)
     monkeypatch.setattr(launcher, "_managed_package", lambda source: package_state)
     monkeypatch.setattr(launcher.importlib, "import_module", lambda name: SimpleNamespace(main=main))

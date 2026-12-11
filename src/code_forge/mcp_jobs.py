@@ -33,6 +33,7 @@ from code_forge.proc import (
 
 if TYPE_CHECKING:
     from code_forge.local_review_report import LocalReportCapture
+    from code_forge.runtime_identity import ReviewIdentityCapture
 
 log = logging.getLogger(__name__)
 
@@ -119,6 +120,7 @@ class ForgeResult(BaseModel):
 
     # A usable LOCAL report may itself contain null attribution.
     local_report: dict[str, Any] | None = None
+    runtime_identity: dict[str, Any] | None = None
 
     @model_serializer(mode="wrap")
     def _serialize(self, handler):
@@ -129,6 +131,8 @@ class ForgeResult(BaseModel):
             result.pop("report_reader", None)
         if self.local_report is None:
             result.pop("local_report", None)
+        if self.runtime_identity is None:
+            result.pop("runtime_identity", None)
         return result
 
 
@@ -161,6 +165,8 @@ def start_job(
     idle_timeout_s: float | None = None,
     report_version: str = "v1",
     local_capture: LocalReportCapture | None = None,
+    include_runtime_identity: bool = False,
+    identity_capture: ReviewIdentityCapture | None = None,
 ) -> str:
     """Register a background job. Returns job_id (UUID4).
 
@@ -185,6 +191,8 @@ def start_job(
     _jobs[job_id] = {
         "report_version": report_version,
         "local_capture": local_capture,
+        "include_runtime_identity": include_runtime_identity,
+        "identity_capture": identity_capture,
         "comm_task": comm_task,
         "proc": proc,
         "wait_task": None,
@@ -293,11 +301,18 @@ async def cleanup_all() -> None:
     if term_tasks:
         await asyncio.gather(*term_tasks)
     for entry in _jobs.values():
-        _close_local_capture(entry)
+        _close_diagnostic_captures(entry)
     _jobs.clear()
 
 
 # -- internal helpers --
+
+
+async def _read_child_identity(entry: dict[str, Any]) -> dict[str, Any]:
+    capture = entry.get("identity_capture")
+    if capture is not None and (identity := await asyncio.to_thread(capture.read)) is not None:
+        return {"review_child_identity": identity}
+    return {}
 
 
 async def _record_job_failure(entry: dict[str, Any], exc: BaseException) -> None:
@@ -376,10 +391,11 @@ async def _await_with_watchdog(entry: dict[str, Any], cap: float | None):
         raise asyncio.TimeoutError
 
 
-def _close_local_capture(entry: dict[str, Any]) -> None:
-    capture = entry.pop("local_capture", None)
-    if capture is not None:
-        capture.close()
+def _close_diagnostic_captures(entry: dict[str, Any]) -> None:
+    for key in ("local_capture", "identity_capture"):
+        capture = entry.pop(key, None)
+        if capture is not None:
+            capture.close()
 
 
 async def _wait_for_job(job_id: str) -> None:
@@ -430,6 +446,7 @@ async def _wait_for_job(job_id: str) -> None:
             selection = select_report_bytes(stdout_bytes)
         capture = entry.get("local_capture")
         local_report = await asyncio.to_thread(capture.read, verdict) if capture is not None else None
+        identity = await _read_child_identity(entry)
         entry["status"] = "completed"
         entry["result"] = {
             "stdout": stdout_bytes.decode(errors="replace"),
@@ -442,6 +459,7 @@ async def _wait_for_job(job_id: str) -> None:
             entry["result"]["report_selection"] = selection
         if local_report is not None:
             entry["result"]["local_report"] = local_report
+        entry["result"].update(identity)
     except asyncio.TimeoutError:
         elapsed = time.monotonic() - entry["created_at"]
         proc = entry["proc"]
@@ -455,6 +473,7 @@ async def _wait_for_job(job_id: str) -> None:
                 stderr_tail = await asyncio.to_thread(
                     _read_stderr_tail, {"stderr_log_path": entry.get("stderr_log_path")}
                 )
+                identity = await _read_child_identity(entry)
             except asyncio.CancelledError as exc:
                 await _record_job_failure(entry, exc)
                 return
@@ -467,6 +486,7 @@ async def _wait_for_job(job_id: str) -> None:
                 "verdict": ("UNRELIABLE" if proc.returncode == 0 else exit_to_verdict(proc.returncode)),
                 "stdout_lost": True,
                 "duration_s": elapsed,
+                **identity,
             }
             return
         # Read stderr log BEFORE the finally-block unlink
@@ -478,6 +498,11 @@ async def _wait_for_job(job_id: str) -> None:
             await _record_job_failure(entry, exc)
             return
         await _terminate_and_reap(proc)
+        try:
+            identity = await _read_child_identity(entry) if proc.returncode is not None else {}
+        except asyncio.CancelledError as exc:
+            await _record_job_failure(entry, exc)
+            return
         # D-state children survive SIGKILL; proc.returncode stays None.
         timeout_reason = entry.get("timeout_reason") or (
             "job exceeded CLI deadline" if deadline is not None else "job exceeded %ds cap" % int(cap)
@@ -489,11 +514,12 @@ async def _wait_for_job(job_id: str) -> None:
             "exit_code": proc.returncode if proc.returncode is not None else UNKNOWN_EXIT_CODE,
             "verdict": "TIMEOUT",
             "duration_s": elapsed,
+            **identity,
         }
     except BaseException as exc:  # noqa: BLE001 -- cancellation also owns child teardown
         await _record_job_failure(entry, exc)
     finally:
-        _close_local_capture(entry)
+        _close_diagnostic_captures(entry)
         for key in ("tempfile_path", "focus_tempfile_path", "stderr_log_path"):
             p = entry.get(key)
             if p:
