@@ -17,8 +17,11 @@ code-forge candidate-replay --diff frozen.diff --diff-sha256 "$reviewed_digest" 
 Ask the reviewer for a single JSON object with only a `findings` array. Each
 entry has `file`, `line` (a new-side added-line number), `severity` (P0-P3),
 `trigger`, `consequence`, and `excerpt` (the exact one-line source text
-without the diff marker or line ending, preserving indentation and trailing
-spaces). The excerpt can be empty for a blank added line. Use
+without the diff marker or line ending, preserving trailing spaces). For
+a nonblank line, leading spaces or tabs may be omitted (not changed or
+added). The report emits the original source line; the reply hash still
+covers the untouched reply bytes. Empty and whitespace-only lines require
+an exact excerpt. Use
 `{"findings":[]}` if no candidate can be supported, including for patches
 without added lines. Files must be UTF-8; diffs are limited to 2 MiB and reply
 files to 24 KiB. The limits are 1,100 characters per text field, four

@@ -82,6 +82,19 @@ def _freeze_patch(data: bytes, expected_sha256: str) -> FrozenPatch:
     return FrozenPatch(digest, added, len(patch), sum(len(file) for file in patch))
 
 
+def _matches_excerpt(source: str, quote: str) -> bool:
+    if source == quote:
+        return True
+    # Only omitted indentation is tolerated. Preserve the bounded original line
+    # in the report, and require exact quotes for blank and whitespace-only lines.
+    return (
+        len(source) <= 1100
+        and bool(quote.strip())
+        and source.endswith(quote)
+        and source.lstrip(" \t") == quote.lstrip(" \t")
+    )
+
+
 def _admit(data: bytes, patch: FrozenPatch) -> list[dict]:
     obj = loads_reply_json(data.decode("utf-8"))
     if type(obj) is not dict or obj.keys() != {"findings"}:
@@ -107,8 +120,10 @@ def _admit(data: bytes, patch: FrozenPatch) -> list[dict]:
         ):
             raise ValueError("invalid candidate text")
         key = finding["file"], finding["line"]
-        if key in seen or patch.added.get(key) != finding["excerpt"]:
+        source = patch.added.get(key)
+        if key in seen or source is None or not _matches_excerpt(source, finding["excerpt"]):
             raise ValueError("candidate quote does not uniquely bind to added source")
+        finding["excerpt"] = source
         seen.add(key)
     return findings
 
