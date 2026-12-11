@@ -2405,6 +2405,7 @@
     "tests/test_candidate_replay.py::test_ordered_target_hunk_boundary[deletion-at-boundary]",
     "tests/test_candidate_replay.py::test_ordered_target_hunk_boundary[gap]",
     "tests/test_candidate_replay.py::test_ordered_target_hunk_boundary[initial-deletion]",
+    "tests/test_candidate_replay.py::test_replay_omitted_indentation[added-indent]",
     "tests/test_candidate_replay.py::test_replay_omitted_indentation[canonical-too-long]",
     "tests/test_candidate_replay.py::test_replay_omitted_indentation[changed-body]",
     "tests/test_candidate_replay.py::test_replay_omitted_indentation[changed-indent]",
