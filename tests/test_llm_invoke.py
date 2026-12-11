@@ -1961,10 +1961,8 @@ class TestTruncationDetection:
             content, usage = _invoke_openai("p", backend, api_key="k", timeout_s=10)
             assert "findings" in content
 
-    def test_openai_length_below_ceiling_names_the_backend_clamp(self):
-        """When output lands below the configured ceiling, the backend
-        clamped on its own; the message must say so instead of telling
-        the user to raise output_ceiling (which would change nothing)."""
+    def test_openai_length_below_ceiling_does_not_infer_a_clamp(self):
+        """Stopping below the configured ceiling does not establish why."""
         from code_forge.llm_invoke import _invoke_openai, LLMInvokeError
 
         backend = BackendConfig(
@@ -1998,9 +1996,7 @@ class TestTruncationDetection:
             assert exc_info.value.retryable is False
 
     def test_openai_length_at_ceiling_uses_the_generic_path(self):
-        """out_tok == the configured cap is the ordinary full-capacity
-        truncation: the message tells the user to raise output_ceiling,
-        not that the backend clamped on its own."""
+        """An exact usage match supports checking the configured budget."""
         from code_forge.llm_invoke import _invoke_openai, LLMInvokeError
 
         backend = BackendConfig(

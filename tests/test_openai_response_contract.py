@@ -54,7 +54,7 @@ def test_abandoned_stream_discards_partial_response_and_can_retry():
     assert caught.value.exit_code == 0
 
 
-def test_backend_hard_cap_carries_partial_and_advises_switching_models():
+def test_length_below_requested_cap_does_not_infer_cause():
     with pytest.raises(_TruncatedResponse) as caught:
         _invoke(_response(), max_tokens=8)
     exc = caught.value
@@ -73,7 +73,7 @@ def test_backend_hard_cap_carries_partial_and_advises_switching_models():
 
 
 @pytest.mark.parametrize("output_tokens, cap", [(8, 8), (0, 1)])
-def test_configured_cap_names_the_knob_and_carries_partial(output_tokens, cap):
+def test_length_reports_budget_evidence_only_when_usage_matches_cap(output_tokens, cap):
     with pytest.raises(_TruncatedResponse) as caught:
         _invoke(_response(output_tokens=output_tokens), max_tokens=cap)
     exc = caught.value
@@ -91,7 +91,7 @@ def test_configured_cap_names_the_knob_and_carries_partial(output_tokens, cap):
     assert exc.retryable is False
 
 
-def test_unconfigured_cap_tells_operator_to_set_a_limit():
+def test_length_without_usable_cap_does_not_infer_cause():
     with pytest.raises(_TruncatedResponse) as caught:
         _invoke(_response(output_tokens=3))
     exc = caught.value
@@ -107,6 +107,27 @@ def test_unconfigured_cap_tells_operator_to_set_a_limit():
     assert exc.output_limit_reported is False
     assert exc.kind == "truncated"
     assert exc.retryable is False
+
+
+@pytest.mark.parametrize(
+    "output_tokens, cap",
+    [
+        pytest.param(None, 8, id="missing"),
+        pytest.param(True, 1, id="boolean"),
+        pytest.param(8.5, 8, id="fractional"),
+    ],
+)
+def test_invalid_completion_usage_does_not_establish_output_limit(output_tokens, cap):
+    payload = _response(output_tokens=output_tokens)
+    if output_tokens is None:
+        del payload["usage"]["completion_tokens"]
+
+    with pytest.raises(_TruncatedResponse) as caught:
+        _invoke(payload, max_tokens=cap)
+
+    assert caught.value.kind == "truncated"
+    assert caught.value.output_limit_reported is False
+    assert "Check the configured output budget" not in str(caught.value)
 
 
 def test_missing_finish_reason_does_not_invent_a_completion_status():
@@ -127,8 +148,18 @@ def test_finished_response_preserves_completion_reason_for_json_recovery():
     }
 
 
-@pytest.mark.parametrize("finish", ["length", "stop"], ids=["explicit-limit", "cut-json"])
-def test_recovery_exhaustion_keeps_only_observed_limit_evidence(finish, monkeypatch):
+@pytest.mark.parametrize(
+    "initial_finish, continuation_finish",
+    [
+        pytest.param("length", "length", id="explicit-limit"),
+        pytest.param("stop", "stop", id="cut-json"),
+        pytest.param("stop", "length", id="limit-only-in-continuation"),
+        pytest.param("length", "stop", id="limit-only-in-initial"),
+    ],
+)
+def test_recovery_exhaustion_keeps_only_observed_limit_evidence(
+    initial_finish, continuation_finish, monkeypatch
+):
     from code_forge.llm_invoke import llm_invoke
 
     monkeypatch.setenv("TEST_KEY", "synthetic")
@@ -141,14 +172,17 @@ def test_recovery_exhaustion_keeps_only_observed_limit_evidence(finish, monkeypa
         api_key_env="TEST_KEY",
         max_tokens=8,
     )
-    # Both responses are cut and report the same token count. Only one
-    # explicitly reports stopping at the configured length.
-    response = Mock()
-    response.read.return_value = json.dumps(_response(finish=finish, output_tokens=8)).encode()
-    response.__enter__ = Mock(return_value=response)
-    response.__exit__ = Mock(return_value=False)
+    # Use the same partial body and token count at each step. Only the
+    # finish reason differs; the exhausted error describes the initial cut.
+    responses = []
+    for finish in (initial_finish, continuation_finish, continuation_finish):
+        response = Mock()
+        response.read.return_value = json.dumps(_response(finish=finish, output_tokens=8)).encode()
+        response.__enter__ = Mock(return_value=response)
+        response.__exit__ = Mock(return_value=False)
+        responses.append(response)
     with (
-        patch("urllib.request.urlopen", return_value=response) as transport,
+        patch("urllib.request.urlopen", side_effect=responses) as transport,
         patch("time.sleep"),
         pytest.raises(LLMInvokeError) as caught,
     ):
@@ -158,7 +192,7 @@ def test_recovery_exhaustion_keeps_only_observed_limit_evidence(finish, monkeypa
     assert exc.kind == "truncated"
     assert exc.retryable is False
     assert "continuation exhausted" in str(exc)
-    assert exc.output_limit_reported is (finish == "length")
+    assert exc.output_limit_reported is (initial_finish == "length")
     assert "at provider cap" not in str(exc)
 
 
