@@ -291,3 +291,46 @@ async def test_capture_allocation_failure_still_runs_local(tmp_path, monkeypatch
     assert run.call_args.args == ("review", "--mode", "local", "--report-version", "v1")
     assert (result.structuredContent["verdict"], result.structuredContent["exit_code"]) == ("PASS", 0)
     assert "local_report" not in result.structuredContent
+
+
+@pytest.mark.parametrize(
+    "fault", ["legacy-wire", "bool-counter", "extra", "duplicate-pass", "wrong-pass"]
+)
+def test_summary_reader_rejects_ambiguous_reports(fault):
+    from code_forge.local_review_report import publish_review_report_file
+    from code_forge.state import Mode
+
+    cap = LocalReportCapture("local-summary-v1")
+    legacy = LocalReportCapture()
+    summary = {
+        "confirmedCodeFindingRecords": 1,
+        "attributedReviewInterruptions": None,
+        "independentEvidenceBlockerRecords": 0,
+        "interruptionOnlyReceiptRecords": 0,
+        "unclassifiedRecords": 2,
+        "recordedReviewCompletion": "incomplete",
+        "truncatedL1Passes": ["qodo", "expert"],
+    }
+    if fault == "bool-counter":
+        summary["confirmedCodeFindingRecords"] = True
+    elif fault == "extra":
+        summary["diagnostic"] = "private raw text"
+    elif fault == "duplicate-pass":
+        summary["truncatedL1Passes"] = ["qodo", "qodo"]
+    elif fault == "wrong-pass":
+        summary["truncatedL1Passes"] = ["invented"]
+    try:
+        if fault == "legacy-wire":
+            publish_local_review_report(cap.path, Verdict.FAIL, None)
+        else:
+            publish_review_report_file(
+                cap.path, "local-summary-v1", Mode.LOCAL, Verdict.FAIL, None, summary=summary
+            )
+        assert cap.read("FAIL") is None
+        publish_review_report_file(
+            legacy.path, "local-summary-v1", Mode.LOCAL, Verdict.FAIL, None, summary={}
+        )
+        assert legacy.read("FAIL") is None
+    finally:
+        cap.close()
+        legacy.close()

@@ -24,6 +24,7 @@ from typing import TYPE_CHECKING, Any
 
 from pydantic import BaseModel, model_serializer
 
+from code_forge.local_review_report import LOCAL_REPORT_VERSIONS
 from code_forge.proc import (
     group_of,
     kill_group_or_child,
@@ -174,10 +175,12 @@ def start_job(
     long. A multi-round review can run for hours while making progress, so
     a total cap is applied only when explicitly configured.
     """
-    if type(report_version) is not str or report_version not in {"v1", "v2", "local-v1"}:
+    if type(report_version) is not str or report_version not in ({"v1", "v2"} | LOCAL_REPORT_VERSIONS):
         raise ValueError("unsupported report version")
-    if local_capture is not None and report_version != "local-v1":
-        raise ValueError("LOCAL report capture requires local-v1")
+    if local_capture is not None and (
+        report_version not in LOCAL_REPORT_VERSIONS or local_capture.version != report_version
+    ):
+        raise ValueError("LOCAL report capture must match its report version")
     job_id = str(uuid.uuid4())
     _jobs[job_id] = {
         "report_version": report_version,

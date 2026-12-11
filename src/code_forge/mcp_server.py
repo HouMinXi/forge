@@ -69,6 +69,7 @@ from code_forge.assertion_outcome import (
 )
 from code_forge.exit_codes import EXIT_CLI_ERROR, EXIT_TIMEOUT
 from code_forge.llm_invoke import effective_invoke_timeout_s
+from code_forge.local_review_report import LOCAL_REPORT_VERSIONS
 from code_forge.mcp_jobs import (
     ForgeJobRef,
     ForgeResult,
@@ -1417,11 +1418,15 @@ async def _dispatch_cli(
     version_option = {"report_version": report_version} if report_version != "v1" else {}
     local_capture = None
     try:
-        if report_version == "local-v1":
+        if report_version in LOCAL_REPORT_VERSIONS:
             from code_forge.local_review_report import LocalReportCapture
 
             try:
-                local_capture = LocalReportCapture()
+                local_capture = (
+                    LocalReportCapture()
+                    if report_version == "local-v1"
+                    else LocalReportCapture(report_version)
+                )
             except OSError:
                 # The optional output must not prevent the ordinary LOCAL review.
                 log.warning("could not allocate optional LOCAL report directory")
@@ -1429,7 +1434,7 @@ async def _dispatch_cli(
                 cli_args.extend(["--report-version", "v1"])
             if local_capture is not None:
                 cli_args.extend(
-                    ["--report-version", "local-v1", "--json-report-file", str(local_capture.path)]
+                    ["--report-version", report_version, "--json-report-file", str(local_capture.path)]
                 )
         if deadline is None:
             result = await _run_cli_budgeted(*cli_args, workspace=workspace, env=env, **raw_option)
@@ -1462,7 +1467,7 @@ async def _dispatch_cli(
                 **({"idle_timeout_s": idle_s} if deadline is None and idle_s is not None else {}),
             )
         except BaseException:
-            if report_version == "local-v1":
+            if report_version in LOCAL_REPORT_VERSIONS:
                 cleanup = asyncio.create_task(_kill_and_reap(proc, inner_task))
                 try:
                     await _wait_for_shielded_task(cleanup)
@@ -1604,7 +1609,8 @@ def _make_inprocess_result(
         "Long-running: returns inline if <20s, otherwise returns job_id for "
         "polling via forge_job_status. When available, findings_count counts SARIF report records, "
         "not unique code defects. Use the verdict and exit code, not the count, for gating. "
-        "report_version=local-v1 explicitly requests ordinary LOCAL review and an optional local_report."
+        "report_version=local-v1 or local-summary-v1 explicitly requests ordinary LOCAL review "
+        "and an optional local_report; local-summary-v1 includes the structured review summary."
     ),
     annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=False),
 )
@@ -1624,12 +1630,12 @@ async def forge_review(
     report_version: str = "v1",
 ) -> CallToolResult:
     """Run forge review pipeline."""
-    if type(report_version) is not str or report_version not in {"v1", "v2", "local-v1"}:
-        raise ToolError("report_version must be v1, v2, or local-v1")
+    if type(report_version) is not str or report_version not in ({"v1", "v2"} | LOCAL_REPORT_VERSIONS):
+        raise ToolError("report_version must be v1, v2, local-v1, or local-summary-v1")
     if report_version == "v2" and (canary or whole_file):
         raise ToolError("report_version=v2 does not support canary or whole_file review")
-    if report_version == "local-v1" and (canary or whole_file):
-        raise ToolError("report_version=local-v1 does not support canary or whole_file review")
+    if report_version in LOCAL_REPORT_VERSIONS and (canary or whole_file):
+        raise ToolError(f"report_version={report_version} does not support canary or whole_file review")
     timeout_s = _validate_timeout(timeout_s)
     workspace = await _workspace_for(ctx, project_dir=project_dir)
     whole_files = _normalize_whole_file(whole_file, workspace=workspace)
@@ -1647,8 +1653,8 @@ async def forge_review(
     if outlet == "sampling":
         raise ToolError(SAMPLING_REMOVED)
 
-    if report_version == "local-v1" and outlet not in (None, "", "subprocess", "cli"):
-        raise ToolError("report_version=local-v1 requires the subprocess review outlet")
+    if report_version in LOCAL_REPORT_VERSIONS and outlet not in (None, "", "subprocess", "cli"):
+        raise ToolError(f"report_version={report_version} requires the subprocess review outlet")
 
     _check_backend(workspace)
     _validate_backend(backend, workspace)
@@ -1656,7 +1662,7 @@ async def forge_review(
     cli_args: list[str] = ["review", "--no-color"]
     if report_version == "v2":
         cli_args.extend(["--report-version", "v2", "--mode", "ci"])
-    elif report_version == "local-v1":
+    elif report_version in LOCAL_REPORT_VERSIONS:
         cli_args.extend(["--mode", "local"])
     elif not canary and not whole_files:
         # Keep legacy MCP review on v1 if the ordinary CLI default changes.
@@ -1887,7 +1893,9 @@ async def forge_job_status(job_id: str) -> CallToolResult:
                 if entry.get("report_version") != "v2" and not r.get("stdout_lost")
                 else None
             ),
-            local_report=r.get("local_report") if entry.get("report_version") == "local-v1" else None,
+            local_report=r.get("local_report")
+            if entry.get("report_version") in LOCAL_REPORT_VERSIONS
+            else None,
             duration_s=r.get("duration_s", 0.0),
             output=output,
             report_classification=_report_classification_from_stdout(job_stdout),

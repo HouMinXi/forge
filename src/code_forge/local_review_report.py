@@ -10,6 +10,8 @@ from pathlib import Path
 
 from .state import Mode, Verdict
 
+LOCAL_REPORT_VERSIONS = frozenset({"local-v1", "local-summary-v1"})
+
 
 def publish_local_review_report(
     path: Path, verdict: Verdict, host_attribution: dict[str, int] | None
@@ -33,7 +35,7 @@ def publish_review_report_file(
                 "mode": mode.value.lower(),
                 "verdict": verdict.value,
                 "hostAttribution": host_attribution,
-                **({"summary": summary} if summary is not None else {}),
+                **({"summary": summary} if summary is not None or version == "local-summary-v1" else {}),
             },
             separators=(",", ":"),
         )
@@ -64,6 +66,42 @@ _LOCAL_COUNTS = {
 _MAX_LOCAL_REPORT_BYTES = 4096
 
 
+_SUMMARY_COUNTS = {
+    "confirmedCodeFindingRecords",
+    "attributedReviewInterruptions",
+    "independentEvidenceBlockerRecords",
+    "interruptionOnlyReceiptRecords",
+    "unclassifiedRecords",
+}
+_COMPLETION_FIELDS = {"recordedReviewCompletion", "truncatedL1Passes"}
+_PASS_ORDER = ("qodo", "expert", "adversarial")
+
+
+def _valid_summary(summary) -> bool:
+    if summary is None:
+        return True
+    if type(summary) is not dict or summary.keys() not in (
+        _SUMMARY_COUNTS,
+        _SUMMARY_COUNTS | _COMPLETION_FIELDS,
+    ):
+        return False
+    for key in _SUMMARY_COUNTS:
+        count = summary[key]
+        if key == "attributedReviewInterruptions" and count is None:
+            continue
+        if type(count) is not int or count < 0:
+            return False
+    if "recordedReviewCompletion" not in summary:
+        return True
+    passes = summary["truncatedL1Passes"]
+    return (
+        summary["recordedReviewCompletion"] == "incomplete"
+        and type(passes) is list
+        and passes == [name for name in _PASS_ORDER if name in passes]
+        and (bool(passes) or bool(summary["attributedReviewInterruptions"]))
+    )
+
+
 def _unique_object(pairs):
     result = dict(pairs)
     if len(result) != len(pairs):
@@ -74,7 +112,10 @@ def _unique_object(pairs):
 class LocalReportCapture:
     """One parent-owned scratch directory; the child filename starts absent."""
 
-    def __init__(self) -> None:
+    def __init__(self, version: str = "local-v1") -> None:
+        if version not in LOCAL_REPORT_VERSIONS:
+            raise ValueError("unsupported LOCAL report version")
+        self.version = version
         self._directory = tempfile.TemporaryDirectory(
             prefix="forge-mcp-local-report-", ignore_cleanup_errors=True
         )
@@ -100,10 +141,13 @@ class LocalReportCapture:
             report = json.loads(raw.decode("utf-8"), object_pairs_hook=_unique_object)
         except (OSError, ValueError, RecursionError):
             return None
+        keys = {"reportVersion", "mode", "verdict", "hostAttribution"}
+        if self.version == "local-summary-v1":
+            keys.add("summary")
         if (
             type(report) is not dict
-            or report.keys() != {"reportVersion", "mode", "verdict", "hostAttribution"}
-            or report["reportVersion"] != "local-v1"
+            or report.keys() != keys
+            or report["reportVersion"] != self.version
             or report["mode"] != "local"
             or report["verdict"] != verdict
         ):
@@ -115,5 +159,7 @@ class LocalReportCapture:
             or any(type(value) is not int or value < 0 for value in counts.values())
             or counts["version"] != 1
         ):
+            return None
+        if self.version == "local-summary-v1" and not _valid_summary(report["summary"]):
             return None
         return report

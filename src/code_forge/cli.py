@@ -843,15 +843,15 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     review_parser.add_argument(
         "--report-version",
-        choices=["v1", "v2", "local-v1", "ci-v1", "ci-summary-v1"],
+        choices=["v1", "v2", "local-v1", "local-summary-v1", "ci-v1", "ci-summary-v1"],
         help="report presentation version (omit for the ordinary CI text summary; "
         "v1: legacy; v2: ordinary single-repository CI subprocess only; "
-        "local-v1 / ci-v1 / ci-summary-v1: ordinary LOCAL / CI subprocess JSON file)",
+        "local-v1 / local-summary-v1 / ci-v1 / ci-summary-v1: ordinary LOCAL / CI subprocess JSON file)",
     )
     review_parser.add_argument(
         "--json-report-file",
         type=Path,
-        help="new destination for an explicit local-v1, ci-v1 or ci-summary-v1 report",
+        help="new destination for an explicit LOCAL or CI JSON report",
     )
     review_parser.add_argument(
         "--host-attributed",
@@ -4636,14 +4636,16 @@ def _run(args, env, cwd: Path, *, audit_diagnostics=None) -> Verdict:
     # An explicit v1 keeps the legacy presentation (including MCP's v1 pin).
     requested_report = getattr(args, "report_version", "v1")
     report_version = "v1" if requested_report is None else requested_report
-    if report_version not in ("v1", "v2", "local-v1", "ci-v1", "ci-summary-v1"):
+    if report_version not in ("v1", "v2", "local-v1", "local-summary-v1", "ci-v1", "ci-summary-v1"):
         raise CliError("unsupported report version")
     report_file = getattr(args, "json_report_file", None)
-    if (report_version in ("local-v1", "ci-v1", "ci-summary-v1")) != isinstance(report_file, Path):
+    if (report_version in ("local-v1", "local-summary-v1", "ci-v1", "ci-summary-v1")) != isinstance(
+        report_file, Path
+    ):
         raise CliError(
-            "--report-version local-v1, ci-v1 or ci-summary-v1 and --json-report-file must be used together"
+            "--report-version local-v1, local-summary-v1, ci-v1 or ci-summary-v1 and --json-report-file must be used together"
         )
-    if report_version == "local-v1" and (
+    if report_version in ("local-v1", "local-summary-v1") and (
         resolve_mode(args.mode, env, sys.stdout.isatty()) != Mode.LOCAL
         or getattr(args, "whole_file", None)
         or getattr(args, "canary", False)
@@ -4652,7 +4654,7 @@ def _run(args, env, cwd: Path, *, audit_diagnostics=None) -> Verdict:
         or getattr(args, "diagnostic_ticket_dir", None) is not None
     ):
         raise CliError(
-            "--report-version local-v1 requires ordinary single-repository LOCAL subprocess review"
+            f"--report-version {report_version} requires ordinary single-repository LOCAL subprocess review"
         )
     if report_version in ("v2", "ci-v1", "ci-summary-v1") and (
         resolve_mode(args.mode, env, sys.stdout.isatty()) != Mode.CI
@@ -4774,7 +4776,7 @@ def _run(args, env, cwd: Path, *, audit_diagnostics=None) -> Verdict:
     # gate.yaml raw for BACKEND consumption; the review_focus read below is
     # gated separately by is_trusted_focus, independent of backend trust.
     cfgs, gate_data = _load_gate_backends(gate_yaml_path)
-    if report_version in ("v2", "local-v1", "ci-v1", "ci-summary-v1"):
+    if report_version in ("v2", "local-v1", "local-summary-v1", "ci-v1", "ci-summary-v1"):
         # Cross-repository dispatch reads siblings independently of backend trust.
         _, report_siblings = _load_gate_siblings(gate_yaml_path)
         if (
@@ -4878,7 +4880,10 @@ def _run(args, env, cwd: Path, *, audit_diagnostics=None) -> Verdict:
         has_explicit_backend=has_explicit_backend,
         reachability_fn=_reachability,
     )
-    if report_version in ("v2", "local-v1", "ci-v1", "ci-summary-v1") and outlet != "subprocess":
+    if (
+        report_version in ("v2", "local-v1", "local-summary-v1", "ci-v1", "ci-summary-v1")
+        and outlet != "subprocess"
+    ):
         raise CliError(f"--report-version {report_version} requires subprocess review")
     if scope_ticket_directory is not None and (outlet != "subprocess" or kernel_cfg.enabled):
         raise CliError("--scope-ticket-dir supports only subprocess cross-repository review")
@@ -5594,8 +5599,10 @@ def _run(args, env, cwd: Path, *, audit_diagnostics=None) -> Verdict:
             local_summary = (
                 []
                 if mode is Mode.LOCAL
-                and default_summary
-                and not getattr(args, "local_attribution_json", False)
+                and (
+                    report_version == "local-summary-v1"
+                    or (default_summary and not getattr(args, "local_attribution_json", False))
+                )
                 else None
             )
             if mode is Mode.CI and (default_summary or report_version == "ci-summary-v1"):
@@ -5678,12 +5685,12 @@ def _run(args, env, cwd: Path, *, audit_diagnostics=None) -> Verdict:
                 emit_local_assertion_report(state_path, assertion_outcome)
                 if getattr(args, "local_attribution_json", False):
                     _emit_host_attributed_view(host_attribution, state_path, as_json=True)
-                if report_version == "local-v1" and verdict is not Verdict.PENDING:
+                if report_version in ("local-v1", "local-summary-v1") and verdict is not Verdict.PENDING:
                     # Detach counts before another review can replace state.
                     # Publication still waits for successful audit finalization.
                     report_payload = (
                         _local_review_report_counts(state_path, verdict, host_attribution),
-                        None,
+                        local_summary[0] if local_summary else None,
                     )
     except BaseException as exc:  # noqa: BLE001 - retain original primary during cleanup
         primary = exc
@@ -5695,10 +5702,13 @@ def _run(args, env, cwd: Path, *, audit_diagnostics=None) -> Verdict:
         if ordinary_audit is not None:
             ordinary_audit.finalize(primary)
 
-    if report_version in ("local-v1", "ci-v1", "ci-summary-v1") and report_payload is not None:
+    if (
+        report_version in ("local-v1", "local-summary-v1", "ci-v1", "ci-summary-v1")
+        and report_payload is not None
+    ):
         counts, summary = report_payload
         _emit_review_report_file(report_file, lock_path, report_version, mode, verdict, counts, summary)
-    if local_summary:
+    if local_summary and report_version != "local-summary-v1":
         try:
             _emit_review_summary(Mode.LOCAL, local_summary[0])
         except OSError:
