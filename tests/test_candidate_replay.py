@@ -200,3 +200,46 @@ def test_ambiguous_target_lines_produce_no_report(tmp_path, monkeypatch, capsys,
     captured = capsys.readouterr()
     assert not captured.out
     assert "cannot verify the frozen diff" in captured.err
+
+
+@pytest.mark.parametrize(
+    ("source", "quote", "accepted"),
+    [
+        ("      after()  ", "after()  ", True),
+        ("    after()", "  after()", True),
+        ("\t  after()", "  after()", True),
+        ("  after() ", "after()", False),
+        ("  after()", "after ()", False),
+        ("  after()", "\tafter()", False),
+        ("  after()", "    after()", False),
+        ("    ", "  ", False),
+        ("  " + "x" * 1100, "x" * 1100, False),
+    ],
+    ids=[
+        "missing-indent",
+        "partial-indent",
+        "missing-tab",
+        "missing-trailing-space",
+        "changed-body",
+        "changed-indent",
+        "added-indent",
+        "whitespace-only",
+        "canonical-too-long",
+    ],
+)
+def test_replay_omitted_indentation(tmp_path, monkeypatch, capsys, source, quote, accepted):
+    patch = _PATCH.replace("+after()\n", f"+{source}\n")
+    finding = dict(_FINDING, excerpt=quote)
+    assert _invoke(tmp_path, monkeypatch, [{"findings": [finding]}], patch=patch) == 3
+    report = json.loads(capsys.readouterr().out)
+    reply = report["replies"][0]
+    reply_bytes = (tmp_path / "reply-0.json").read_bytes()
+    assert json.loads(reply_bytes)["findings"] == [finding]
+    assert report["clean_pass"] is False
+    assert report["coverage"]["status"] == "unmeasured"
+    if accepted:
+        assert reply["status"] == "source_bound"
+        assert reply["sha256"] == hashlib.sha256(reply_bytes).hexdigest()
+        assert reply["candidates"] == [dict(finding, excerpt=source)]
+    else:
+        assert reply == {"reply": 1, "status": "rejected", "candidates": []}
