@@ -13,7 +13,7 @@ import threading
 
 import pytest
 
-from code_forge import invocation_audit
+from code_forge import invocation_audit, invocation_io
 from code_forge.backend import BackendConfig
 from code_forge.invocation_audit import AttemptRecorder
 from code_forge.invocation_host import HostAuditLimits, HostAuditSession
@@ -33,7 +33,21 @@ REPLY = json.dumps(
 
 
 @pytest.fixture
-def rig(disk_root, monkeypatch):
+def isolated_audit_io(monkeypatch):
+    # The production singleton outlives hosts; do not leave this fixture's
+    # worker running in the shared pytest process.
+    monkeypatch.setattr(invocation_io, "_PROCESS", None)
+    yield
+    process = invocation_io._PROCESS
+    if process is not None:
+        process.close()
+        if process._worker is not None:
+            process._worker.join(2)
+            assert not process._worker.is_alive(), "audit fixture left a live worker"
+
+
+@pytest.fixture
+def rig(disk_root, monkeypatch, isolated_audit_io):
     monkeypatch.setenv("NO_PROXY", "127.0.0.1")
     monkeypatch.setenv("FORGE_BOUNDED_TEST_KEY", "test-only")
     root = disk_root
