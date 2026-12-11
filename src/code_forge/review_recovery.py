@@ -4,7 +4,9 @@
 from dataclasses import dataclass
 import re
 
-from .state import PassOutcome, State, _PASS_NAMES
+from .state import PassOutcome, State, Verdict, _PASS_NAMES
+
+L1_CHECKLIST_VERDICTS = frozenset({Verdict.FAIL, Verdict.ESCALATED})
 
 _MISSING = frozenset({"timeout", "error", "schema_fail", "incomplete"})
 _REASON = "verified-resume-identity-unavailable"

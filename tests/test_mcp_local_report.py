@@ -385,3 +385,42 @@ def test_mcp_summary_rejects_invalid_rerun_checklist(fault):
         assert cap.read("FAIL") is None
     finally:
         cap.close()
+
+
+@pytest.mark.parametrize(
+    ("verdict", "accepted"),
+    [(Verdict.PASS, False), (Verdict.FAIL, True), (Verdict.ESCALATED, True)],
+    ids=["pass", "fail", "escalated"],
+)
+def test_mcp_rerun_checklist_requires_failed_or_escalated_verdict(verdict, accepted):
+    from code_forge.local_review_report import publish_review_report_file
+    from code_forge.state import Mode
+
+    summary = {
+        "confirmedCodeFindingRecords": 0,
+        "attributedReviewInterruptions": None,
+        "independentEvidenceBlockerRecords": 0,
+        "interruptionOnlyReceiptRecords": 0,
+        "unclassifiedRecords": 1,
+        "l1RerunChecklist": {
+            "cycle": 1,
+            "retainedPasses": ["qodo", "expert"],
+            "missingPasses": {"adversarial": "error"},
+            "unknownPasses": [],
+            "selectiveRerun": "not-authorized",
+            "reason": "verified-resume-identity-unavailable",
+        },
+    }
+    cap = LocalReportCapture("local-summary-v1")
+    try:
+        publish_review_report_file(
+            cap.path, "local-summary-v1", Mode.LOCAL, verdict, None, summary=summary
+        )
+        report = cap.read(verdict.value)
+        if accepted:
+            assert report is not None
+            assert report["summary"] == summary
+        else:
+            assert report is None
+    finally:
+        cap.close()

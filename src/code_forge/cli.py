@@ -77,6 +77,7 @@ from .machine import StateMachine, TimeoutBreaker
 from .mode_resolver import resolve_mode
 from .mutation_findings import is_mutation_diagnostic, is_mutation_survivor
 from .registry import load_registry
+from .review_recovery import L1_CHECKLIST_VERDICTS
 from .source import compute_source_hash
 from .state import Mode, Verdict, load_state as _load_state
 
@@ -279,7 +280,7 @@ def _local_terminal_summary(
 
 
 def _add_rerun_checklist(summary: dict, state, receipt_snapshot) -> None:
-    if state.verdict in (Verdict.FAIL, Verdict.ESCALATED) and receipt_snapshot is not None:
+    if state.verdict in L1_CHECKLIST_VERDICTS and receipt_snapshot is not None:
         if checklist := receipt_snapshot.checklist(state):
             summary["l1RerunChecklist"] = checklist
 

@@ -1095,3 +1095,64 @@ def test_recovery_capture_rejects_wrong_receipt_identity(fault):
             }[fault]
         )
     assert capture_l1_receipts(1, "current", rows) is None
+
+
+def test_terminal_summary_omits_previous_cycle_checklist_without_final_receipt_batch(
+    offline_workspace, monkeypatch
+):
+    from dataclasses import replace
+    import json
+
+    from code_forge import llm_invoke, receipt
+    from code_forge.cli import _local_terminal_summary
+
+    machine, calls = _harness._new_machine(
+        offline_workspace, monkeypatch, fault="no-json", fault_rounds={1}, rounds=2, mixed_product=True
+    )
+    transport = llm_invoke._invoke_api
+    original_write = receipt.write_receipts
+
+    def with_raw_response(prompt, *args, **kwargs):
+        result = transport(prompt, *args, **kwargs)
+        return replace(result, raw_response=json.dumps(result.content))
+
+    def fail_terminal_write(**kwargs):
+        if kwargs["round_index"] == 1:
+            raise OSError("fixture: terminal receipt batch not written")
+        return original_write(**kwargs)
+
+    def observe_first_round(round_index):
+        if round_index != 0:
+            return
+        snapshot = machine.report_l1_receipts
+        assert snapshot is not None
+        checklist = snapshot.checklist(machine._state)
+        assert checklist is not None
+        assert checklist["cycle"] == 1
+        assert checklist["retainedPasses"] == ["qodo", "expert"]
+        assert checklist["missingPasses"] == {"adversarial": "error"}
+
+    monkeypatch.setattr(llm_invoke, "_invoke_api", with_raw_response)
+    monkeypatch.setattr(receipt, "write_receipts", fail_terminal_write)
+    machine.post_round_hook = observe_first_round
+    machine.capture_report_state = True
+    verdict = machine.run()
+    _harness._assert_calls(calls, [1, 2])
+    assert verdict is Verdict.FAIL
+    assert machine.report_l1_receipts is None
+    path = offline_workspace / ".code-forge" / "state.json"
+    before = path.read_bytes()
+    state = _harness.load_state(path)
+    assert state is not None and state.round == 1 and state.verdict is verdict
+    assert not list((path.parent / "receipts").glob("receipt-c2p*.json"))
+    summary = _local_terminal_summary(
+        path,
+        verdict,
+        machine.host_attribution_state_sha256,
+        machine.host_attribution,
+        machine.report_l1_receipts,
+    )
+    assert summary is not None
+    assert summary["confirmedCodeFindingRecords"] == 1
+    assert "l1RerunChecklist" not in summary
+    assert path.read_bytes() == before
