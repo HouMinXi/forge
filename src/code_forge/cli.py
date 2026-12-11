@@ -254,7 +254,7 @@ def _local_review_report_counts(
 
 
 def _local_terminal_summary(
-    state_path: Path, verdict: Verdict, digest: str | None, host_attribution: Any
+    state_path: Path, verdict: Verdict, digest: str | None, host_attribution: Any, receipt_snapshot=None
 ) -> dict | None:
     """Classify only the saved state of this terminal invocation."""
     from .host_attributed_view import ci_summary_counts
@@ -267,13 +267,21 @@ def _local_terminal_summary(
         if not matches or state is None or state.mode is not Mode.LOCAL or state.verdict is not verdict:
             return None
         current = host_attribution if isinstance(host_attribution, dict) else None
-        return ci_summary_counts(
+        summary = ci_summary_counts(
             state,
             captured=list(current.get("captured") or []) if current is not None else None,
             booked=list(current.get("booked") or []) if current is not None else [],
         )
+        _add_rerun_checklist(summary, state, receipt_snapshot)
+        return summary
     except Exception:  # noqa: BLE001 -- Optional presentation cannot change the verdict.
         return None
+
+
+def _add_rerun_checklist(summary: dict, state, receipt_snapshot) -> None:
+    if state.verdict in (Verdict.FAIL, Verdict.ESCALATED) and receipt_snapshot is not None:
+        if checklist := receipt_snapshot.checklist(state):
+            summary["l1RerunChecklist"] = checklist
 
 
 def _emit_review_summary(mode: Mode, summary: dict) -> None:
@@ -293,6 +301,14 @@ def _emit_review_summary(mode: Mode, summary: dict) -> None:
                     completeness += (
                         "; cause unknown: inspect the provider response before changing limits"
                     )
+    if checklist := summary.get("l1RerunChecklist"):
+        retained = ",".join(checklist["retainedPasses"]) or "none"
+        missing = ",".join(f"{name}:{status}" for name, status in checklist["missingPasses"].items())
+        unknown = ",".join(checklist["unknownPasses"]) or "none"
+        completeness += (
+            f" l1-cycle={checklist['cycle']} retained-receipts={retained} "
+            f"missing-results={missing} unverified-passes={unknown} selective-rerun=not-authorized"
+        )
     print(
         f"code-forge: {mode.value} review summary "
         f"confirmed-code={summary['confirmedCodeFindingRecords']} "
@@ -343,6 +359,7 @@ def _emit_ci_output(
     detached_for: Verdict | None = None,
     with_summary: bool = False,
     summary_state_sha256: str | None = None,
+    summary_receipt_snapshot=None,
 ) -> tuple[dict[str, int] | None, dict | None] | None:
     """Emit SARIF to stdout and summary to stderr in CI mode.
 
@@ -552,6 +569,13 @@ def _emit_ci_output(
             booked=list(current.get("booked") or []),
             include_recorded_completion=recorded_completion_matches,
         )
+        if (
+            summary_state_sha256 is not None
+            and recorded_completion_matches
+            and final_state.mode is Mode.CI
+            and final_state.verdict is detached_for
+        ):
+            _add_rerun_checklist(summary_counts, final_state, summary_receipt_snapshot)
         _emit_review_summary(Mode.CI, summary_counts)
     return detached_counts, summary_counts
 
@@ -5606,6 +5630,7 @@ def _run(args, env, cwd: Path, *, audit_diagnostics=None) -> Verdict:
     report_payload = None
     local_summary: list[dict] | None = None
     ci_summary_state: list[str] | None = None
+    ci_summary_receipts = []
     try:
         with ForgeLock(lock_path):
             # Cross-repository and inline dispatches return above. Explicit views
@@ -5664,7 +5689,11 @@ def _run(args, env, cwd: Path, *, audit_diagnostics=None) -> Verdict:
                 ctx_canary=_load_canary_config(args, gate_data) is not None,
                 local_contract_sha256=local_contract_sha256,
                 **({"local_summary": local_summary} if local_summary is not None else {}),
-                **({"ci_summary_state": ci_summary_state} if ci_summary_state is not None else {}),
+                **(
+                    {"ci_summary_state": ci_summary_state, "ci_summary_receipts": ci_summary_receipts}
+                    if ci_summary_state is not None
+                    else {}
+                ),
                 **({"invocation_audit": ordinary_audit} if ordinary_audit is not None else {}),
             )
             # Keep advice and the final state reload in the same review lock.
@@ -5704,6 +5733,11 @@ def _run(args, env, cwd: Path, *, audit_diagnostics=None) -> Verdict:
                     ),
                     **({"host_attribution": host_attribution} if host_attribution is not None else {}),
                     **({"summary_state_sha256": ci_summary_state[-1]} if ci_summary_state else {}),
+                    **(
+                        {"summary_receipt_snapshot": ci_summary_receipts[-1]}
+                        if ci_summary_receipts
+                        else {}
+                    ),
                 )
             elif mode == Mode.LOCAL:
                 emit_local_assertion_report(state_path, assertion_outcome)
@@ -5777,6 +5811,7 @@ def _run_hold_loop(
     invocation_audit=None,
     local_summary: list[dict] | None = None,
     ci_summary_state: list[str] | None = None,
+    ci_summary_receipts: list | None = None,
 ) -> Verdict:
     """HOLD-resume loop. Bounded by MAX_HOLD_CYCLES."""
     for _cycle in range(MAX_HOLD_CYCLES):
@@ -5896,9 +5931,15 @@ def _run_hold_loop(
                 digest := getattr(sm, "host_attribution_state_sha256", None)
             ):
                 ci_summary_state.append(digest)
+                if ci_summary_receipts is not None:
+                    ci_summary_receipts.append(getattr(sm, "report_l1_receipts", None))
             if local_summary is not None:
                 summary = _local_terminal_summary(
-                    state_path, verdict, sm.host_attribution_state_sha256, sm.host_attribution
+                    state_path,
+                    verdict,
+                    sm.host_attribution_state_sha256,
+                    sm.host_attribution,
+                    getattr(sm, "report_l1_receipts", None),
                 )
                 if summary is not None:
                     local_summary.append(summary)

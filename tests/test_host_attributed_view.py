@@ -1026,3 +1026,72 @@ def test_truncation_recovery_does_not_transfer_limit_evidence_between_records():
             "qodo": "cause-unknown",
             "expert": "check-output-budget",
         }
+
+
+@pytest.mark.parametrize("response_evidence", [True, False], ids=["mixed", "receipt-without-response"])
+def test_real_l1_receipts_report_only_recorded_recovery(
+    offline_workspace, monkeypatch, response_evidence
+):
+    from dataclasses import replace
+    import json
+
+    from code_forge import llm_invoke
+    from code_forge.cli import _local_terminal_summary
+
+    machine, calls = _harness._new_machine(offline_workspace, monkeypatch, fault="no-json")
+    transport = llm_invoke._invoke_api
+
+    def with_raw_response(prompt, *args, **kwargs):
+        result = transport(prompt, *args, **kwargs)
+        if not response_evidence and _harness._reviewer_role(prompt) == "expert":
+            return result
+        return replace(result, raw_response=json.dumps(result.content))
+
+    monkeypatch.setattr(llm_invoke, "_invoke_api", with_raw_response)
+    machine.capture_report_state = True
+    verdict = machine.run()
+    _harness._assert_calls(calls, [1])
+    assert verdict is Verdict.FAIL
+    path = offline_workspace / ".code-forge" / "state.json"
+    before = path.read_bytes()
+    summary = _local_terminal_summary(
+        path,
+        verdict,
+        machine.host_attribution_state_sha256,
+        machine.host_attribution,
+        machine.report_l1_receipts,
+    )
+    assert summary["l1RerunChecklist"] == {
+        "cycle": 1,
+        "retainedPasses": ["qodo", "expert"] if response_evidence else ["qodo"],
+        "missingPasses": {"adversarial": "error"},
+        "unknownPasses": [] if response_evidence else ["expert"],
+        "selectiveRerun": "not-authorized",
+        "reason": "verified-resume-identity-unavailable",
+    }
+    assert path.read_bytes() == before
+    _harness._assert_calls(calls, [1])
+
+
+@pytest.mark.parametrize(
+    "fault", ["wrong-source", "wrong-cycle", "wrong-pass", "repeat-pass", "partial-batch"]
+)
+def test_recovery_capture_rejects_wrong_receipt_identity(fault):
+    from code_forge.review_recovery import capture_l1_receipts
+
+    rows = [
+        {"cycle": 1, "pass": number, "diff_sha256": "current", "pass_status": status}
+        for number, status in enumerate(("completed", "completed", "error"), 1)
+    ]
+    if fault == "partial-batch":
+        rows.pop()
+    else:
+        rows[1].update(
+            {
+                "wrong-source": {"diff_sha256": "previous"},
+                "wrong-cycle": {"cycle": 2},
+                "wrong-pass": {"pass": True},
+                "repeat-pass": {"pass": 1},
+            }[fault]
+        )
+    assert capture_l1_receipts(1, "current", rows) is None

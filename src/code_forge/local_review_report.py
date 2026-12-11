@@ -8,6 +8,7 @@ import tempfile
 from contextlib import suppress
 from pathlib import Path
 
+from .review_recovery import valid_l1_checklist
 from .state import Mode, Verdict
 
 LOCAL_REPORT_VERSIONS = frozenset({"local-v1", "local-summary-v1"})
@@ -80,11 +81,13 @@ _PASS_ORDER = ("qodo", "expert", "adversarial")
 def _valid_summary(summary) -> bool:
     if summary is None:
         return True
-    if type(summary) is not dict or summary.keys() not in (
+    if type(summary) is not dict or summary.keys() - {"l1RerunChecklist"} not in (
         _SUMMARY_COUNTS,
         _SUMMARY_COUNTS | _COMPLETION_FIELDS,
         _SUMMARY_COUNTS | _COMPLETION_FIELDS | {"truncationRecovery"},
     ):
+        return False
+    if "l1RerunChecklist" in summary and not valid_l1_checklist(summary["l1RerunChecklist"]):
         return False
     for key in _SUMMARY_COUNTS:
         count = summary[key]

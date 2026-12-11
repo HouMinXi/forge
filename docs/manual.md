@@ -423,6 +423,25 @@ requires the state saved by the same review to match its final verdict; it is
 absent on no-diff and unresolved HOLD runs. It does not change stdout, write a
 report file, or affect verdict and exit code. The existing `local-v1` schema and default MCP output remain unchanged.
 
+**Read-only L1 rerun checklist:** An unsuccessful ordinary review can add
+`l1RerunChecklist` to `local-summary-v1` (including MCP direct and polled
+results) or `ci-summary-v1`. The ordinary CLI summary prints the same pass
+breakdown. The checklist describes receipts observed at publication for the
+terminal cycle only, when the saved state still matches the invocation and
+the batch identifies that cycle and its source:
+
+- `retainedPasses`: completed receipts with a recorded response digest.
+  This is not retention of raw replies, successful falsification, or coverage.
+- `missingPasses`: passes without a completed result as recorded by the writer,
+  mapped to the recorded outcome (`timeout`, `error`, `schema_fail`, or `incomplete`).
+- `unknownPasses`: the remaining passes without positive retained-result evidence.
+
+The checklist is informational. `selectiveRerun: "not-authorized"` means this
+report cannot prove a reusable source/configuration/task identity; it never
+starts a partial rerun or grants credit. A missing checklist is not permission
+to reuse results. The legacy reports, SARIF, receipts, verdicts, and exit codes
+are unchanged.
+
 **LOCAL assertion advice:** ordinary single-repository LOCAL subprocess reviews
 write `local-assertion-report.json` beside the state file (normally
 `.code-forge/local-assertion-report.json`) and a `code-forge: test_assertion=...`

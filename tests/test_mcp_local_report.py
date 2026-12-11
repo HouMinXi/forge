@@ -347,3 +347,41 @@ def test_summary_reader_rejects_ambiguous_reports(fault):
     finally:
         cap.close()
         legacy.close()
+
+
+@pytest.mark.parametrize("fault", ["ambiguous-pass", "unsupported-rerun", "non-integer-cycle"])
+def test_mcp_summary_rejects_invalid_rerun_checklist(fault):
+    from code_forge.local_review_report import publish_review_report_file
+    from code_forge.state import Mode
+
+    checklist = {
+        "cycle": 1,
+        "retainedPasses": ["qodo", "expert"],
+        "missingPasses": {"adversarial": "error"},
+        "unknownPasses": [],
+        "selectiveRerun": "not-authorized",
+        "reason": "verified-resume-identity-unavailable",
+    }
+    checklist.update(
+        {
+            "ambiguous-pass": {"retainedPasses": ["qodo", "adversarial"]},
+            "unsupported-rerun": {"selectiveRerun": "allowed"},
+            "non-integer-cycle": {"cycle": True},
+        }[fault]
+    )
+    summary = {
+        "confirmedCodeFindingRecords": 1,
+        "attributedReviewInterruptions": None,
+        "independentEvidenceBlockerRecords": 0,
+        "interruptionOnlyReceiptRecords": 0,
+        "unclassifiedRecords": 1,
+        "l1RerunChecklist": checklist,
+    }
+    cap = LocalReportCapture("local-summary-v1")
+    try:
+        publish_review_report_file(
+            cap.path, "local-summary-v1", Mode.LOCAL, Verdict.FAIL, None, summary=summary
+        )
+        assert cap.read("FAIL") is None
+    finally:
+        cap.close()
