@@ -8,11 +8,11 @@ Public pure interfaces only:
 Phase 1 DTO → wire mapping (actual shipped shapes, not Part B sketch):
   ReportRecord → RecordView.fields (18-key inventory) + ProductRecord /
     HostDiagnostic. Copied fields: id←finding_id, fingerprint, file,
-    line_range (tuple→list), description, disposition, source (W2-6). AssociatedDiagnostic
-    reason is also copied into fields.error / fields.evidence_downgrade for
-    §3.2 local coherence. Fields absent from ReportRecord (anchor,
-    evidence_files, is_timeout, backend, severity, excerpt, falsify_reasoning,
-    diagnostic_kind, provider_failure) are emitted as JSON null.
+    line_range (tuple->list), description, disposition, source, severity,
+    excerpt, falsify_reasoning. AssociatedDiagnostic reason is also copied
+    into fields.error / fields.evidence_downgrade for local coherence.
+    Fields absent from ReportRecord (anchor, evidence_files, is_timeout,
+    backend, diagnostic_kind, provider_failure) are emitted as JSON null.
   ReportRecord.host_failure_kind (Phase 5 WP2, naming-domain b) is a
     parallel report-only sibling on ProductRecord / HostDiagnostic — NOT
     part of FIELD_INVENTORY / RecordView.fields. wire_to_json always emits
@@ -484,6 +484,10 @@ def _record_view_from_report_record(r: ReportRecord) -> RecordView:
     fields["description"] = r.description
     fields["disposition"] = r.disposition
     fields["source"] = r.source
+    # The parallel v2 record does not carry these optional v1 fields.
+    fields["severity"] = getattr(r, "severity", None)
+    fields["excerpt"] = getattr(r, "excerpt", None)
+    fields["falsify_reasoning"] = getattr(r, "falsify_reasoning", None)
     # Restore field slots implied by associated diagnostics (owned reason copy).
     for d in r.associated_diagnostics:
         if d.kind == "falsifier-failure":
@@ -1202,7 +1206,8 @@ def _serialize_stdout(doc: dict[str, JSONValue]) -> str:
 
 
 def _block_fits(legacy_stdout: str, extended_stdout: str) -> bool:
-    if len(extended_stdout) > _MAX_SARIF_REPORT_CHARS:
+    # The CLI adds a newline; MCP checks the complete stdout.
+    if len(extended_stdout) + 1 > _MAX_SARIF_REPORT_CHARS:
         return False
     ok, _ = _legacy_envelope_accepted(extended_stdout)
     return ok
@@ -1344,8 +1349,7 @@ def add_host_attribution_counts(stdout: str, counts: dict[str, int]) -> str:
         return stdout
     props["hostAttribution"] = counts
     candidate = _serialize_stdout(doc)
-    # The CLI prints this JSON with a trailing newline; MCP counts it too.
-    return candidate if _block_fits(stdout, candidate + "\n") else stdout
+    return candidate if _block_fits(stdout, candidate) else stdout
 
 
 def _cross_envelope_cardinality_ok(block: dict[str, Any], accepted_run: dict[str, Any]) -> bool:
