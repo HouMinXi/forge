@@ -270,10 +270,11 @@ class TestStateFindingFieldCount:
     """
 
     def test_field_count(self):
-        expected = 19  # id, fingerprint, source, disposition, file,
+        expected = 20  # id, fingerprint, source, disposition, file,
         # line_range, description, error, anchor, evidence_files,
         # is_timeout, backend, severity, excerpt, falsify_reasoning,
-        # evidence_downgrade (#46), diagnostic_kind, provider_failure, receipt_subtype (W2-6)
+        # evidence_downgrade (#46), diagnostic_kind, provider_failure,
+        # receipt_subtype (W2-6), output_limit_reported
         assert len(fields(StateFinding)) == expected
 
 
