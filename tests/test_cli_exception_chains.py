@@ -848,6 +848,8 @@ def test_local_summary_requires_this_terminal_state(tmp_path, scenario):
             "independentEvidenceBlockerRecords": 1,
             "interruptionOnlyReceiptRecords": 0,
             "unclassifiedRecords": 0,
+            "recordedReviewCompletion": "incomplete",
+            "truncatedL1Passes": [],
         }
     elif scenario == "healthy":
         assert result is not None and result["attributedReviewInterruptions"] is None
@@ -912,3 +914,98 @@ def test_local_summary_stderr_error_preserves_cli_result(
     assert output.err.splitlines()[-1].endswith(
         f"command done: verdict={verdict.value} exit={exit_code}"
     )
+
+
+@pytest.mark.parametrize("mode", ["ci", "local"])
+@pytest.mark.parametrize("case", ["host-truncations", "untyped-lookalikes", "stale"])
+def test_cli_review_completion_separates_truncation_from_code(pipeline, monkeypatch, capsys, mode, case):
+    import json
+    import re
+
+    from code_forge.state import FindingDiagnosticKind, Mode, save_state
+    from tests.test_host_attributed_view import _interrupt, _product, _state
+
+    root, _ = pipeline
+    argv = [
+        "code-forge",
+        "review",
+        "--mode",
+        mode,
+        "--allow-main",
+        "--backend",
+        "test",
+        "--registry",
+        "custom.yaml",
+        "--falsification-engine",
+        "stub",
+        "a.py",
+    ]
+    report = root / "summary.json"
+
+    def settle(*, state_path, mode, local_summary=None, ci_summary_state=None, **kwargs):
+        product = _product()
+        product.excerpt = "changed line"
+        qodo = _interrupt("qodo", kind="truncated")
+        expert = _interrupt("expert", kind="truncated")
+        lookalike = _interrupt("adversarial", kind="truncated")
+        for finding in (qodo, expert, lookalike):
+            finding.provider_failure["stderr"] = "fixture-private-details"
+            if case != "untyped-lookalikes":
+                finding.diagnostic_kind = FindingDiagnosticKind.PROVIDER_CAPACITY
+        lookalike.fingerprint = "not-a-host-produced-identity"
+        state = _state([product, expert, lookalike, qodo, qodo], mode=mode)
+        digest = save_state(state, state_path, capture_sha256=True)
+        if case == "stale":
+            state.round += 1
+            save_state(state, state_path)
+        if ci_summary_state is not None:
+            ci_summary_state.append(digest)
+        if local_summary is not None:
+            summary = cli._local_terminal_summary(state_path, Verdict.FAIL, digest, None)
+            if summary is not None:
+                local_summary.append(summary)
+        return Verdict.FAIL
+
+    monkeypatch.setattr(cli, "_run_hold_loop", settle)
+    monkeypatch.setattr(sys, "argv", [*argv, "--report-version", "v1"])
+    assert cli.main() == 1
+    legacy = capsys.readouterr()
+    options = (
+        ["--report-version", "ci-summary-v1", "--json-report-file", str(report)] if mode == "ci" else []
+    )
+    monkeypatch.setattr(sys, "argv", [*argv, *options])
+    assert cli.main() == 1
+    new = capsys.readouterr()
+    assert new.out == legacy.out
+    prefix = f"code-forge: {Mode(mode.upper()).value} review summary "
+    lines = [line for line in new.err.splitlines(keepends=True) if line.startswith(prefix)]
+
+    def without_elapsed(stderr):
+        return re.sub(r"(\[forge\] t\+)\d+\.\d+s", r"\g<1>Xs", stderr)
+
+    if mode == "local" and case == "stale":
+        assert not lines
+        assert without_elapsed(new.err) == without_elapsed(legacy.err)
+        return
+    assert len(lines) == 1
+    assert "confirmed-code=1" in lines[0]
+    assert "interruptions=unknown" in lines[0]
+    assert "fixture-private-details" not in lines[0]
+    assert without_elapsed(new.err.replace(lines[0], "", 1)) == without_elapsed(legacy.err)
+    if case == "host-truncations":
+        assert lines[0].endswith(" review-incomplete truncated-passes=qodo,expert\n")
+    else:
+        assert "review-incomplete" not in lines[0]
+    if mode == "ci":
+        document = json.loads(report.read_bytes())
+        assert document["verdict"] == "FAIL"
+        summary = document["summary"]
+        assert summary["confirmedCodeFindingRecords"] == 1
+        assert summary["attributedReviewInterruptions"] is None
+        if case == "host-truncations":
+            assert summary["recordedReviewCompletion"] == "incomplete"
+            assert summary["truncatedL1Passes"] == ["qodo", "expert"]
+        else:
+            assert "recordedReviewCompletion" not in summary
+            assert "truncatedL1Passes" not in summary
+        assert "fixture-private-details" not in report.read_text()

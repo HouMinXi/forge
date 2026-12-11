@@ -376,7 +376,15 @@ defects or a new gate. Only confirmed, source-located L0/L1/rulepack findings
 without an evidence downgrade are counted as code; other active records may
 remain unclassified; the known counts are not exhaustive when records remain
 unclassified. Stale or unavailable live attribution is `null` in JSON
-and `unknown` in the human summary. One receipt can carry independent evidence
+and `unknown` in the human summary. If the saved state records a host-typed
+L1 truncation or an interruption is attributed to this run, the text adds
+`review-incomplete` and the JSON summary adds
+`recordedReviewCompletion: "incomplete"`. `truncatedL1Passes` lists distinct
+pass names from typed truncation records in that state (also printed as
+`truncated-passes=` when nonempty). A truncation is not a code finding and
+does not identify the cause of truncation. These are recorded interruptions,
+not retry instructions; absence of these fields is not proof of a complete
+review. The existing counters retain their meanings. One receipt can carry independent evidence
 failure as well as an interruption; it remains an evidence blocker and the
 separately attributed interruption still counts. The file follows the same
 publication rules as `ci-v1`. This only changes the text default for ordinary

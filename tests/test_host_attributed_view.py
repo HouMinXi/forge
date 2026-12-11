@@ -987,6 +987,23 @@ def test_ci_summary_from_real_receipt_booking(offline_workspace, monkeypatch, ca
         legacy = json.loads(old_stdout)["runs"][0]["properties"]["hostAttribution"]
         assert legacy["attributedInterruptCount"] == 2
         assert legacy["attributedReceiptBlockCount"] == 0
-    assert tuple(summary.values()) == expected, summary
+    assert (
+        tuple(
+            summary[key]
+            for key in (
+                "confirmedCodeFindingRecords",
+                "attributedReviewInterruptions",
+                "independentEvidenceBlockerRecords",
+                "interruptionOnlyReceiptRecords",
+                "unclassifiedRecords",
+            )
+        )
+        == expected
+    ), summary
+    if expected[1]:
+        assert summary["recordedReviewCompletion"] == "incomplete"
+        assert summary["truncatedL1Passes"] == []
+    else:
+        assert "recordedReviewCompletion" not in summary
     assert out.getvalue() == old_stdout
     assert err.getvalue().startswith(old_stderr + "code-forge: CI review summary ")

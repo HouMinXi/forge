@@ -10,7 +10,12 @@ apart, so neither is dropped.
 """
 
 from .disposition import Disposition
-from .state import StateFinding, Verdict, reporting_product_findings
+from .state import (
+    StateFinding,
+    Verdict,
+    recorded_truncated_l1_passes,
+    reporting_product_findings,
+)
 
 _INTERRUPT_FILES = {"<llm-invoke>"}
 _RECEIPT_FILE = "<receipt-evidence>"
@@ -198,7 +203,9 @@ def host_attributed_report(
     }
 
 
-def ci_summary_counts(state, *, captured: list[dict] | None, booked: list[dict]) -> dict:
+def ci_summary_counts(
+    state, *, captured: list[dict] | None, booked: list[dict], include_recorded_completion: bool = True
+) -> dict:
     """Count active records, not unique defects or policy decisions."""
     findings = list(state.findings)
     interruptions = _captured_indices(findings, captured) if captured is not None else set()
@@ -241,12 +248,20 @@ def ci_summary_counts(state, *, captured: list[dict] | None, booked: list[dict])
             code += 1
         else:
             unclassified += 1
+    truncated = recorded_truncated_l1_passes(findings) if include_recorded_completion else []
     return {
         "confirmedCodeFindingRecords": code,
         "attributedReviewInterruptions": len(interruptions) if captured is not None else None,
         "independentEvidenceBlockerRecords": blockers,
         "interruptionOnlyReceiptRecords": len(related - independent),
         "unclassifiedRecords": unclassified,
+        # This is positive evidence of incomplete passes, not proof of
+        # completeness when absent. Do not reinterpret the older counters.
+        **(
+            {"recordedReviewCompletion": "incomplete", "truncatedL1Passes": truncated}
+            if include_recorded_completion and (interruptions or truncated)
+            else {}
+        ),
     }
 
 

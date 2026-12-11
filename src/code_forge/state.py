@@ -278,6 +278,20 @@ def is_provider_capacity(finding: StateFinding) -> bool:
     )
 
 
+def recorded_truncated_l1_passes(findings: list[StateFinding]) -> list[str]:
+    """Return the distinct L1 pass names with host-typed truncation records."""
+    truncated = {
+        finding.id
+        for finding in findings
+        if finding.is_timeout is False and is_provider_capacity(finding)
+    }
+    return [
+        name
+        for name in _PASS_NAMES
+        if f"l1-{name}-invoke-fail" in truncated or f"l1-{name}-spawn-fail" in truncated
+    ]
+
+
 def is_provider_diagnostic(finding: StateFinding) -> bool:
     """Capacity acquisition and its independently validated incomplete proof."""
     return is_provider_capacity(finding) or (
