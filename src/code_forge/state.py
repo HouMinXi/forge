@@ -158,6 +158,8 @@ class StateFinding:
     provider_failure: dict | None = None
     # Additive display-only label set at a receipt/schema/coverage producer.
     receipt_subtype: str | None = None
+    # Host evidence for the summary, not part of the legacy provider payload.
+    output_limit_reported: bool = False
 
 
 def is_receipt_audit(finding: StateFinding) -> bool:
@@ -242,6 +244,7 @@ def record_provider_failure(
     )
     if kind == "truncated":
         finding.diagnostic_kind = FindingDiagnosticKind.PROVIDER_CAPACITY
+        finding.output_limit_reported = error.output_limit_reported is True
 
 
 def _host_diagnostic_shape(finding: StateFinding) -> bool:
@@ -278,18 +281,26 @@ def is_provider_capacity(finding: StateFinding) -> bool:
     )
 
 
-def recorded_truncated_l1_passes(findings: list[StateFinding]) -> list[str]:
-    """Return the distinct L1 pass names with host-typed truncation records."""
-    truncated = {
-        finding.id
-        for finding in findings
-        if finding.is_timeout is False and is_provider_capacity(finding)
-    }
-    return [
-        name
-        for name in _PASS_NAMES
-        if f"l1-{name}-invoke-fail" in truncated or f"l1-{name}-spawn-fail" in truncated
-    ]
+def recorded_l1_truncation_recovery(findings: list[StateFinding]) -> dict[str, str]:
+    """Map truncated passes to advice from their host records only."""
+    records = {}
+    for finding in findings:
+        if finding.is_timeout is False and is_provider_capacity(finding):
+            # Duplicate records may represent different chunks. An unknown
+            # observation must not borrow the positive evidence of a sibling.
+            records[finding.id] = (
+                records.get(finding.id, True)
+                and finding.file == "<llm-invoke>"
+                and finding.output_limit_reported is True
+            )
+    recovery = {}
+    for name in _PASS_NAMES:
+        evidence = [
+            records[key] for kind in ("invoke", "spawn") if (key := f"l1-{name}-{kind}-fail") in records
+        ]
+        if evidence:
+            recovery[name] = "check-output-budget" if all(evidence) else "cause-unknown"
+    return recovery
 
 
 def is_provider_diagnostic(finding: StateFinding) -> bool:
@@ -810,6 +821,7 @@ def _finding_from_dict(d: dict) -> StateFinding:
         ),
         provider_failure=d.get("provider_failure"),
         receipt_subtype=d.get("receipt_subtype"),
+        output_limit_reported=d.get("output_limit_reported") is True,
     )
 
 
@@ -970,6 +982,7 @@ def _finding_to_dict(f: StateFinding) -> dict:
         "diagnostic_kind": None if f.diagnostic_kind is None else f.diagnostic_kind.value,
         "provider_failure": f.provider_failure,
         "receipt_subtype": f.receipt_subtype,
+        **({"output_limit_reported": True} if f.output_limit_reported is True else {}),
     }
     return d
 

@@ -63,6 +63,7 @@ def test_max_tokens_stop_is_a_truncated_response(monkeypatch):
     err = caught.value
     assert err.retryable is False
     assert err.kind == "truncated"
+    assert err.output_limit_reported is True
     assert err.content == "partial answer"
     assert err.usage_data == {"input_tokens": 12, "output_tokens": 1000}
     assert err.resolved_cap == 1000

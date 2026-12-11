@@ -91,6 +91,7 @@ class LLMInvokeError(Exception):
         kind: str = "",
         usage: Usage | None = None,
         observed_usage: Usage | None = None,
+        output_limit_reported: bool = False,
     ):
         super().__init__(message)
         self.exit_code = exit_code
@@ -112,6 +113,7 @@ class LLMInvokeError(Exception):
         # fallback routing immune to message rewording and to model output
         # that happens to contain a keyword.
         self.kind = kind
+        self.output_limit_reported = output_limit_reported
 
 
 class ProviderRefusalError(LLMInvokeError):
@@ -194,12 +196,8 @@ class TruncationBreakerError(LLMInvokeError):
 
     def __init__(self, count, threshold):
         super().__init__(
-            "backend hit %d truncations (>=%d) this run; review output "
-            "keeps reaching its length limit -- either the provider cap, or "
-            "the budget a reasoning loop burns before writing an answer. "
-            "Raise output_ceiling only if the configured cap is the limit; "
-            "if replies come back empty after spending the budget on "
-            "reasoning, lower reasoning_effort or thinking_budget instead." % (count, threshold),
+            "backend hit %d truncations (>=%d) this run; stopped further attempts. "
+            "Inspect the individual failed replies before changing output limits." % (count, threshold),
             kind="truncated",
             retryable=False,
         )
@@ -4093,13 +4091,14 @@ def _is_forge_envelope(parsed, expected_keys, *, strict_response=False):
     return "findings" in parsed and "code_excerpts" in parsed
 
 
-def _exhaustion_error(budget, last_failure):
-    """The exhaustion LLMInvokeError for a spent continuation budget."""
+def _exhaustion_error(budget, last_failure, *, output_limit_reported):
+    """Keep what the initial reply proved, not a guess from recovery failure."""
     return LLMInvokeError(
-        "output truncated at provider cap; continuation exhausted "
+        "output truncated; continuation exhausted "
         "after %d attempts; last failure: %s" % (budget, last_failure or "unknown"),
         kind="truncated",
         retryable=False,
+        output_limit_reported=output_limit_reported,
     )
 
 
@@ -4137,7 +4136,9 @@ def _continue_truncated(
         ledger.add(observed)
 
     def exhausted():
-        error = _exhaustion_error(budget, last_failure)
+        error = _exhaustion_error(
+            budget, last_failure, output_limit_reported=truncated.output_limit_reported
+        )
         total = ledger.usage if ledger is not None and ledger.usage is not None else observed
         error.observed_usage = total
         error.usage = total if {"input_tokens", "output_tokens"} <= total.known_fields else None
@@ -4296,7 +4297,10 @@ def _continue_truncated(
     except TruncationBreakerError as exc:
         if _blocking_send_audit_failed(_audit_scope):
             raise
-        # Retain this invocation's observations, not the run-wide event count.
+        # This call already received its first reply. A breaker that trips
+        # here does not erase that evidence, or pass it to a later call that
+        # the breaker stops before sending.
+        exc.output_limit_reported = truncated.output_limit_reported
         if ledger is not None and ledger.usage is not None:
             observed = ledger.usage
         exc.observed_usage = observed
@@ -5314,9 +5318,8 @@ def _invoke_openai_impl(
             raise _TruncatedResponse(
                 "%s backend response truncated at %s output tokens "
                 "(finish_reason=length, input=%s). The configured "
-                "output cap is %d, so the backend clamped below it "
-                "on its own; raising the configured cap will not help "
-                "-- use a backend/model with a higher hard output limit."
+                "output cap is %d. The reply stopped below that cap; "
+                "inspect the provider response before changing the output budget."
                 % (backend.name, out_tok, in_tok, resolved_cap),
                 content=content,
                 usage_data=usage_data,
@@ -5325,17 +5328,27 @@ def _invoke_openai_impl(
                 retryable=False,
             )
         if isinstance(resolved_cap, int) and resolved_cap > 0:
+            # OpenAI-compatible length alone need not identify the requested
+            # output limit (it may also be a context or gateway limit).
+            at_requested_limit = type(resolved_cap) is int and spent_out == resolved_cap
             raise _TruncatedResponse(
                 "%s backend response truncated (finish_reason=length, "
-                "input=%s output=%s). Review output truncated: output "
-                "capacity (%d tokens) insufficient for this diff. Raise "
-                "output_ceiling on this backend in gate.yaml or use a "
-                "higher-output model." % (backend.name, in_tok, out_tok, resolved_cap),
+                "input=%s output=%s; requested output capacity (%d tokens)). %s"
+                % (
+                    backend.name,
+                    in_tok,
+                    out_tok,
+                    resolved_cap,
+                    "Check the configured output budget and reasoning settings."
+                    if at_requested_limit
+                    else "The reply does not establish that the requested output budget was reached.",
+                ),
                 content=content,
                 usage_data=usage_data,
                 resolved_cap=resolved_cap,
                 kind="truncated",
                 retryable=False,
+                output_limit_reported=at_requested_limit,
             )
         # A backend configured with max_tokens: 0 has no usable cap to
         # raise; the number is the config's absence marker, not a
@@ -5344,9 +5357,8 @@ def _invoke_openai_impl(
         raise _TruncatedResponse(
             "%s backend response truncated (finish_reason=length, "
             "input=%s output=%s). Review output truncated: no usable "
-            "output cap is configured for this backend, so its own "
-            "limit ended the response. Set max_tokens or "
-            "output_ceiling on this backend in gate.yaml." % (backend.name, in_tok, out_tok),
+            "output cap is configured for this backend. "
+            "The reply does not establish the cause." % (backend.name, in_tok, out_tok),
             content=content,
             usage_data=usage_data,
             resolved_cap=resolved_cap,
@@ -5478,6 +5490,7 @@ def _invoke_anthropic(
             resolved_cap=resolved_cap,
             kind="truncated",
             retryable=False,
+            output_limit_reported=True,
         )
 
     # Extract first text block from Anthropic response.  Some backends
@@ -5692,6 +5705,7 @@ def _invoke_vertex(
             resolved_cap=resolved_cap,
             kind="truncated",
             retryable=False,
+            output_limit_reported=True,
         )
 
     try:

@@ -83,6 +83,7 @@ def _valid_summary(summary) -> bool:
     if type(summary) is not dict or summary.keys() not in (
         _SUMMARY_COUNTS,
         _SUMMARY_COUNTS | _COMPLETION_FIELDS,
+        _SUMMARY_COUNTS | _COMPLETION_FIELDS | {"truncationRecovery"},
     ):
         return False
     for key in _SUMMARY_COUNTS:
@@ -94,11 +95,21 @@ def _valid_summary(summary) -> bool:
     if "recordedReviewCompletion" not in summary:
         return True
     passes = summary["truncatedL1Passes"]
+    if (
+        summary["recordedReviewCompletion"] != "incomplete"
+        or type(passes) is not list
+        or passes != [name for name in _PASS_ORDER if name in passes]
+        or not (passes or summary["attributedReviewInterruptions"])
+    ):
+        return False
+    if "truncationRecovery" not in summary:
+        return True
+    recovery = summary["truncationRecovery"]
     return (
-        summary["recordedReviewCompletion"] == "incomplete"
-        and type(passes) is list
-        and passes == [name for name in _PASS_ORDER if name in passes]
-        and (bool(passes) or bool(summary["attributedReviewInterruptions"]))
+        bool(passes)
+        and type(recovery) is dict
+        and recovery.keys() == set(passes)
+        and all(action in ("check-output-budget", "cause-unknown") for action in recovery.values())
     )
 
 

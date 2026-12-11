@@ -294,7 +294,16 @@ async def test_capture_allocation_failure_still_runs_local(tmp_path, monkeypatch
 
 
 @pytest.mark.parametrize(
-    "fault", ["legacy-wire", "bool-counter", "extra", "duplicate-pass", "wrong-pass"]
+    "fault",
+    [
+        "legacy-wire",
+        "bool-counter",
+        "extra",
+        "duplicate-pass",
+        "wrong-pass",
+        "wrong-action",
+        "missing-action",
+    ],
 )
 def test_summary_reader_rejects_ambiguous_reports(fault):
     from code_forge.local_review_report import publish_review_report_file
@@ -319,6 +328,10 @@ def test_summary_reader_rejects_ambiguous_reports(fault):
         summary["truncatedL1Passes"] = ["qodo", "qodo"]
     elif fault == "wrong-pass":
         summary["truncatedL1Passes"] = ["invented"]
+    elif fault == "wrong-action":
+        summary["truncationRecovery"] = {"qodo": True, "expert": "cause-unknown"}
+    elif fault == "missing-action":
+        summary["truncationRecovery"] = {"qodo": "check-output-budget"}
     try:
         if fault == "legacy-wire":
             publish_local_review_report(cap.path, Verdict.FAIL, None)
