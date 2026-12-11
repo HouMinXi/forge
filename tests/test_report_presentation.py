@@ -148,6 +148,133 @@ def test_prepare_report_views_empty_safe_projection_available():
     assert wire_to_json(rc)["product"] == []
 
 
+@pytest.mark.parametrize("disposition", list(Disposition))
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("severity", "P2"),
+        ("excerpt", "    if ready:\n        return value\n"),
+        ("falsify_reasoning", "Not reproduced: \u672a\u9a8c\u8bc1\n  keep evidence separate.\n"),
+    ],
+)
+def test_prepare_report_views_preserves_finding_evidence(disposition, field, value):
+    finding = _sf(disposition=disposition, **{field: value})
+    state = _state([finding])
+    before = copy.deepcopy(state)
+    doc = build_sarif_log(state, tool_versions={}, forge_version="0.0-test")
+    safe = prepare_legacy_report(doc, stdout=_stdout_for(doc), stderr="original summary\n")
+    projection = classify_report_records(state)
+    # The projection owns its values; serialization must not re-read mutable state.
+    setattr(finding, field, "changed after projection")
+    prepared = prepare_report_views(safe, projection)
+    out_doc = json.loads(prepared.stdout)
+    block = out_doc["runs"][0]["properties"]["report_classification"]
+    bucket = "unresolved_product_candidates" if disposition is Disposition.UNCERTAIN else "product"
+    record_fields = block[bucket][0]["record"]["fields"]
+    assert record_fields[field] == value
+    assert record_fields["disposition"] == disposition.value
+    assert block["product_path_record_count"] == 1
+    assert block["unresolved_candidate_count"] == int(disposition is Disposition.UNCERTAIN)
+    assert block["product_list_count"] == int(disposition is not Disposition.UNCERTAIN)
+    assert block["classification_complete"] is True
+    assert prepared.stderr == "original summary\n"
+    assert out_doc["runs"][0]["results"] == doc["runs"][0]["results"]
+    parsed = parse_report_classification(out_doc["runs"][0], legacy_report_state="accepted")
+    assert wire_to_json(parsed) == block
+    setattr(finding, field, value)
+    assert state == before
+
+
+@pytest.mark.parametrize("value", [None, "", 1, [], {}])
+def test_prepare_report_views_optional_evidence_does_not_change_classification(value):
+    finding = _sf(severity=value, excerpt=value, falsify_reasoning=value)
+    state = _state([finding])
+    before = copy.deepcopy(state)
+    doc = build_sarif_log(state, tool_versions={}, forge_version="0.0-test")
+    safe = prepare_legacy_report(doc, stdout=_stdout_for(doc), stderr="")
+    prepared = prepare_report_views(safe, classify_report_records(state))
+    block = json.loads(prepared.stdout)["runs"][0]["properties"]["report_classification"]
+    assert block["classification_complete"] is True
+    assert block["product_list_count"] == 1
+    assert block["product_path_record_count"] == 1
+    assert block["quarantine"] == []
+    record_fields = block["product"][0]["record"]["fields"]
+    expected = "" if value == "" else None
+    assert {key: record_fields[key] for key in ("severity", "excerpt", "falsify_reasoning")} == {
+        "severity": expected,
+        "excerpt": expected,
+        "falsify_reasoning": expected,
+    }
+    assert state == before
+
+
+def test_prepare_report_views_unencodable_evidence_does_not_erase_classification():
+    finding = _sf(severity="P2", excerpt="unpaired " + chr(0xD800), falsify_reasoning="keep")
+    state = _state([finding])
+    doc = build_sarif_log(state, tool_versions={}, forge_version="0.0-test")
+    safe = prepare_legacy_report(doc, stdout=_stdout_for(doc), stderr="original summary\n")
+    prepared = prepare_report_views(safe, classify_report_records(state))
+    blocks = json.loads(prepared.stdout.encode("utf-8"))["runs"][0]
+    classification = blocks["properties"]["report_classification"]
+    assert classification["classification_complete"] is True
+    assert classification["product_path_record_count"] == 1
+    fields = classification["product"][0]["record"]["fields"]
+    assert (fields["severity"], fields["excerpt"], fields["falsify_reasoning"]) == ("P2", None, "keep")
+    assert blocks["results"] == doc["runs"][0]["results"]
+    assert prepared.stderr == "original summary\n"
+    assert finding.excerpt == "unpaired " + chr(0xD800)
+
+
+def test_prepare_report_views_budgets_final_newline_for_mcp(tmp_path, capsys, monkeypatch):
+    from code_forge import cli, mcp_server, report_presentation
+    from code_forge.state import save_state
+
+    state_path = tmp_path / "state.json"
+    state = _state([_sf(excerpt="evidence" * 500)])
+    save_state(state, state_path)
+    cli._emit_ci_output(state_path, {}, report_version="v1")
+    full_report = capsys.readouterr().out
+    monkeypatch.setattr(report_presentation, "_MAX_SARIF_REPORT_CHARS", len(full_report))
+    cli._emit_ci_output(state_path, {}, report_version="v1")
+    assert capsys.readouterr().out == full_report
+    exact_limit = len(full_report) - 1
+    monkeypatch.setattr(report_presentation, "_MAX_SARIF_REPORT_CHARS", exact_limit)
+    monkeypatch.setattr(mcp_server, "_MAX_SARIF_REPORT_CHARS", exact_limit)
+    cli._emit_ci_output(state_path, {}, report_version="v1")
+    result = capsys.readouterr()
+    assert len(result.out) <= exact_limit
+    assert mcp_server._sarif_projection(result.out)[0] == 1
+    block = json.loads(result.out)["runs"][0]["properties"]["report_classification"]
+    assert block["unavailable_reason"] == "budget-exceeded"
+
+
+def test_prepare_report_views_evidence_over_budget_is_explicitly_unavailable():
+    finding = _sf(excerpt="x" * (1024 * 1024))
+    state = _state([finding])
+    doc = build_sarif_log(state, tool_versions={}, forge_version="0.0-test")
+    safe = prepare_legacy_report(doc, stdout=_stdout_for(doc), stderr="original summary\n")
+    assert safe.sarif_document is not None
+    prepared = prepare_report_views(safe, classify_report_records(state))
+    assert prepared.report_classification.availability == "unavailable"
+    assert prepared.report_classification.unavailable_reason == "budget-exceeded"
+    assert "additive report budget exceeded" in prepared.stderr
+    assert json.loads(prepared.stdout)["runs"][0]["results"] == doc["runs"][0]["results"]
+
+
+def test_v2_projection_keeps_optional_evidence_absent():
+    from code_forge.report_presentation_v2 import serialize_report_projection_v2
+    from code_forge.report_projection_v2 import classify_report_records_v2
+
+    state = _state([_sf(severity="P2", excerpt="return value", falsify_reasoning="Evidence")])
+    wire = serialize_report_projection_v2(classify_report_records_v2(state))
+    fields = json.loads(json.dumps(wire_to_json(wire)))["product"][0]["record"]["fields"]
+    assert {key: fields[key] for key in ("severity", "excerpt", "falsify_reasoning")} == {
+        "severity": None,
+        "excerpt": None,
+        "falsify_reasoning": None,
+    }
+
+
 def test_prepare_report_views_no_classifier_call(monkeypatch):
     doc = _minimal_sarif()
     stdout = _stdout_for(doc)

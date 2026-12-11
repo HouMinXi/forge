@@ -7,7 +7,7 @@ import pytest
 
 from code_forge import cli, report_runtime_v2 as runtime
 from code_forge.report_preparation_v2 import FinalText
-from code_forge.state import State, Mode, Verdict, save_state
+from code_forge.state import Disposition, State, StateFinding, Mode, Verdict, save_state
 
 
 def state_file(tmp_path):
@@ -77,6 +77,51 @@ def test_actual_optional_fallback_exact(tmp_path, capsys, monkeypatch):
     assert output.err == baseline.err + (
         "code-forge: report-v2 unavailable; using unchanged v1 report [snapshot-rejected]\n"
     )
+
+
+def test_actual_optional_fallback_preserves_finding_evidence(tmp_path, capsys, monkeypatch):
+    evidence = {
+        "severity": "P2",
+        "excerpt": "    return value\n",
+        "falsify_reasoning": "Not reproduced: \u672a\u9a8c\u8bc1\n  keep note.\n",
+    }
+    path = tmp_path / "state.json"
+    state = State(
+        mode=Mode.CI,
+        verdict=Verdict.FAIL,
+        findings=[
+            StateFinding(
+                id="finding",
+                fingerprint="fingerprint",
+                source="L1",
+                disposition=Disposition.CONFIRMED,
+                file="a.py",
+                line_range=[1, 2],
+                description="Recorded finding",
+                severity=evidence["severity"],
+                excerpt=evidence["excerpt"],
+                falsify_reasoning=evidence["falsify_reasoning"],
+            )
+        ],
+    )
+    save_state(state, path)
+    saved = path.read_bytes()
+    cli._emit_ci_output(path, {}, report_version="v1")
+    baseline = capsys.readouterr()
+    monkeypatch.setattr(runtime, "SNAPSHOT_LIMITS", runtime.SnapshotLimits(1, 1, 1))
+    cli._emit_ci_output(path, {}, report_version="v2")
+    output = capsys.readouterr()
+    assert output.out == baseline.out
+    assert output.err == baseline.err + (
+        "code-forge: report-v2 unavailable; using unchanged v1 report [snapshot-rejected]\n"
+    )
+    assert runtime.select_report_bytes(output.out.encode()).selected_version == "v1"
+    block = json.loads(output.out)["runs"][0]["properties"]["report_classification"]
+    assert block["product_list_count"] == block["product_path_record_count"] == 1
+    assert block["unresolved_candidate_count"] == 0
+    fields = block["product"][0]["record"]["fields"]
+    assert {key: fields[key] for key in evidence} == evidence
+    assert path.read_bytes() == saved
 
 
 @pytest.mark.parametrize("error", [RuntimeError("bug"), KeyboardInterrupt(), MemoryError()])

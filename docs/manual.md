@@ -275,6 +275,22 @@ honest about being un-enforced).
 真跑过的证据。inline 跑不产出真 receipt、不产出真 verdict——这是有意的(它对"未被
 强制"这件事诚实)。
 
+**Finding evidence (classification v1):** the existing
+`runs[0].properties.report_classification` projected record fields retain `severity`,
+`excerpt`, and `falsify_reasoning` from the review state. UTF-8 strings are copied
+without trimming or translation, including empty strings. Absent, non-string
+or unencodable values become `null` without changing record classification.
+These fields preserve the recorded judgment, not proof of independent
+reproduction. They can include reviewed source and model-generated text;
+check the report before sharing it outside the review's audience. The existing
+report size limit still applies; oversized classification output is marked
+unavailable rather than truncated.
+Verdicts and existing result entries are unchanged. Within that limit,
+classification counts and the legacy summary are also unchanged.
+Old report files are not rewritten, and this does not add change analysis.
+If an opted-in v2 report falls back to v1, the fallback retains these v1
+evidence fields. Native v2 fields remain unchanged.
+
 **Live host attribution (default CI SARIF v1):** when a review has live
 attribution, its SARIF may include `runs[0].properties.hostAttribution`.
 Version `1` contains `attributedInterruptCount` (uniquely matched no-JSON

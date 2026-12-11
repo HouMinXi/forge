@@ -97,6 +97,9 @@ class ReportRecord:
     host_failure_kind: HostFailureKind | None = None
     # W2-6: origin only, not an assertion that INFRA is a non-product finding.
     source: str | None = None
+    severity: str | None = None
+    excerpt: str | None = None
+    falsify_reasoning: str | None = None
 
 
 @dataclass(frozen=True)
@@ -141,6 +144,17 @@ class ReportProjection:
 
 def _safe_str(v) -> str | None:
     return v if type(v) is str else None
+
+
+def _safe_optional_evidence(value: object) -> str | None:
+    """Accept the existing report wire's UTF-8 string domain."""
+    if type(value) is not str:
+        return None
+    try:
+        value.encode("utf-8")
+    except UnicodeEncodeError:
+        return None
+    return value
 
 
 def _safe_line_range(v) -> tuple[int, ...] | None:
@@ -420,6 +434,10 @@ def _build_record(
         associated_diagnostics=diags,
         host_failure_kind=_derive_host_failure_kind(f, shape),
         source=_require_str(f.source, "source"),
+        # Optional report data must not change classification on malformed input.
+        severity=_safe_optional_evidence(f.severity),
+        excerpt=_safe_optional_evidence(f.excerpt),
+        falsify_reasoning=_safe_optional_evidence(f.falsify_reasoning),
     )
 
 
