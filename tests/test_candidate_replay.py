@@ -165,3 +165,38 @@ def test_target_range_rejection_stops_cli_output(tmp_path, monkeypatch, capsys):
     monkeypatch.setattr("code_forge.candidate_replay._next_target_end", reject_range)
     assert _invoke(tmp_path, monkeypatch, [{"findings": [_FINDING]}]) == 2
     assert not capsys.readouterr().out
+
+
+@pytest.mark.parametrize(
+    "patch",
+    [
+        _PATCH + "@@ -2 +1,0 @@\n-removed()\n",
+        _PATCH.replace(
+            "@@ -1 +1 @@\n-before()\n+after()\n",
+            "@@ -1 +0,0 @@\n-removed()\n@@ -2 +1 @@\n-before()\n+after()\n",
+        ),
+    ],
+    ids=["deletion-after-added-line", "deletion-before-first-line"],
+)
+def test_adjacent_deletion_keeps_bound_candidate(tmp_path, monkeypatch, capsys, patch):
+    assert _invoke(tmp_path, monkeypatch, [{"findings": [_FINDING]}], patch=patch) == 3
+    out = json.loads(capsys.readouterr().out)
+    assert out["replies"][0]["candidates"] == [_FINDING]
+    assert out["finding_status"] == "pending_semantic_review"
+    assert not out["clean_pass"]
+
+
+@pytest.mark.parametrize(
+    ("patch", "line"),
+    [
+        (_PATCH + "@@ -2,2 +1,2 @@\n after()\n-old_tail()\n+new_tail()\n", 1),
+        (_PATCH.replace("@@ -1 +1 @@", "@@ -1 +0 @@"), 0),
+    ],
+    ids=["added-overlaps-context", "nonempty-target-starts-at-zero"],
+)
+def test_ambiguous_target_lines_produce_no_report(tmp_path, monkeypatch, capsys, patch, line):
+    reply = {"findings": [dict(_FINDING, line=line)]}
+    assert _invoke(tmp_path, monkeypatch, [reply], patch=patch) == 2
+    captured = capsys.readouterr()
+    assert not captured.out
+    assert "cannot verify the frozen diff" in captured.err

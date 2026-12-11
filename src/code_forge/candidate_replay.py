@@ -44,7 +44,7 @@ def _read_file(path: Path, limit: int) -> bytes:
 
 
 def _next_target_end(previous_end: int, start: int, length: int) -> int:
-    # A zero-length Git range names the line before the gap.
+    # Compare zero-based half-open ranges. A Git gap follows its named line.
     begin = start - 1 if length else start
     if begin < previous_end:
         raise ValueError("overlapping or unordered target hunk ranges")
