@@ -278,13 +278,18 @@ def _local_terminal_summary(
 
 def _emit_review_summary(mode: Mode, summary: dict) -> None:
     interrupts = summary["attributedReviewInterruptions"]
+    completeness = ""
+    if summary.get("recordedReviewCompletion") == "incomplete":
+        completeness = " review-incomplete"
+        if passes := summary["truncatedL1Passes"]:
+            completeness += " truncated-passes=" + ",".join(passes)
     print(
         f"code-forge: {mode.value} review summary "
         f"confirmed-code={summary['confirmedCodeFindingRecords']} "
         f"interruptions={interrupts if interrupts is not None else 'unknown'} "
         f"independent-evidence-blockers={summary['independentEvidenceBlockerRecords']} "
         f"interruption-only-receipts={summary['interruptionOnlyReceiptRecords']} "
-        f"unclassified={summary['unclassifiedRecords']}",
+        f"unclassified={summary['unclassifiedRecords']}{completeness}",
         file=sys.stderr,
     )
 
@@ -327,6 +332,7 @@ def _emit_ci_output(
     show_host_attribution_summary: bool = False,
     detached_for: Verdict | None = None,
     with_summary: bool = False,
+    summary_state_sha256: str | None = None,
 ) -> tuple[dict[str, int] | None, dict | None] | None:
     """Emit SARIF to stdout and summary to stderr in CI mode.
 
@@ -371,8 +377,13 @@ def _emit_ci_output(
         loaded_path = resolved
     except (OSError, ValueError, RuntimeError):
         pass
-    final_state, attribution_matches = _load_report_state(
-        state_path, host_attribution if report_version == "v1" else None
+    authority = host_attribution if report_version == "v1" else None
+    if authority is None and with_summary and summary_state_sha256 is not None:
+        authority = {"state_sha256": summary_state_sha256}
+    final_state, snapshot_matches = _load_report_state(state_path, authority)
+    attribution_matches = snapshot_matches and authority is host_attribution
+    recorded_completion_matches = snapshot_matches and (
+        summary_state_sha256 is None or authority.get("state_sha256") == summary_state_sha256
     )
     if final_state is None:
         return None
@@ -529,6 +540,7 @@ def _emit_ci_output(
             final_state,
             captured=list(current.get("captured") or []) if attribution_matches else None,
             booked=list(current.get("booked") or []),
+            include_recorded_completion=recorded_completion_matches,
         )
         _emit_review_summary(Mode.CI, summary_counts)
     return detached_counts, summary_counts
@@ -831,15 +843,15 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     review_parser.add_argument(
         "--report-version",
-        choices=["v1", "v2", "local-v1", "ci-v1", "ci-summary-v1"],
+        choices=["v1", "v2", "local-v1", "local-summary-v1", "ci-v1", "ci-summary-v1"],
         help="report presentation version (omit for the ordinary CI text summary; "
         "v1: legacy; v2: ordinary single-repository CI subprocess only; "
-        "local-v1 / ci-v1 / ci-summary-v1: ordinary LOCAL / CI subprocess JSON file)",
+        "local-v1 / local-summary-v1 / ci-v1 / ci-summary-v1: ordinary LOCAL / CI subprocess JSON file)",
     )
     review_parser.add_argument(
         "--json-report-file",
         type=Path,
-        help="new destination for an explicit local-v1, ci-v1 or ci-summary-v1 report",
+        help="new destination for an explicit LOCAL or CI JSON report",
     )
     review_parser.add_argument(
         "--host-attributed",
@@ -4624,14 +4636,16 @@ def _run(args, env, cwd: Path, *, audit_diagnostics=None) -> Verdict:
     # An explicit v1 keeps the legacy presentation (including MCP's v1 pin).
     requested_report = getattr(args, "report_version", "v1")
     report_version = "v1" if requested_report is None else requested_report
-    if report_version not in ("v1", "v2", "local-v1", "ci-v1", "ci-summary-v1"):
+    if report_version not in ("v1", "v2", "local-v1", "local-summary-v1", "ci-v1", "ci-summary-v1"):
         raise CliError("unsupported report version")
     report_file = getattr(args, "json_report_file", None)
-    if (report_version in ("local-v1", "ci-v1", "ci-summary-v1")) != isinstance(report_file, Path):
+    if (report_version in ("local-v1", "local-summary-v1", "ci-v1", "ci-summary-v1")) != isinstance(
+        report_file, Path
+    ):
         raise CliError(
-            "--report-version local-v1, ci-v1 or ci-summary-v1 and --json-report-file must be used together"
+            "--report-version local-v1, local-summary-v1, ci-v1 or ci-summary-v1 and --json-report-file must be used together"
         )
-    if report_version == "local-v1" and (
+    if report_version in ("local-v1", "local-summary-v1") and (
         resolve_mode(args.mode, env, sys.stdout.isatty()) != Mode.LOCAL
         or getattr(args, "whole_file", None)
         or getattr(args, "canary", False)
@@ -4640,7 +4654,7 @@ def _run(args, env, cwd: Path, *, audit_diagnostics=None) -> Verdict:
         or getattr(args, "diagnostic_ticket_dir", None) is not None
     ):
         raise CliError(
-            "--report-version local-v1 requires ordinary single-repository LOCAL subprocess review"
+            f"--report-version {report_version} requires ordinary single-repository LOCAL subprocess review"
         )
     if report_version in ("v2", "ci-v1", "ci-summary-v1") and (
         resolve_mode(args.mode, env, sys.stdout.isatty()) != Mode.CI
@@ -4762,7 +4776,7 @@ def _run(args, env, cwd: Path, *, audit_diagnostics=None) -> Verdict:
     # gate.yaml raw for BACKEND consumption; the review_focus read below is
     # gated separately by is_trusted_focus, independent of backend trust.
     cfgs, gate_data = _load_gate_backends(gate_yaml_path)
-    if report_version in ("v2", "local-v1", "ci-v1", "ci-summary-v1"):
+    if report_version in ("v2", "local-v1", "local-summary-v1", "ci-v1", "ci-summary-v1"):
         # Cross-repository dispatch reads siblings independently of backend trust.
         _, report_siblings = _load_gate_siblings(gate_yaml_path)
         if (
@@ -4866,7 +4880,10 @@ def _run(args, env, cwd: Path, *, audit_diagnostics=None) -> Verdict:
         has_explicit_backend=has_explicit_backend,
         reachability_fn=_reachability,
     )
-    if report_version in ("v2", "local-v1", "ci-v1", "ci-summary-v1") and outlet != "subprocess":
+    if (
+        report_version in ("v2", "local-v1", "local-summary-v1", "ci-v1", "ci-summary-v1")
+        and outlet != "subprocess"
+    ):
         raise CliError(f"--report-version {report_version} requires subprocess review")
     if scope_ticket_directory is not None and (outlet != "subprocess" or kernel_cfg.enabled):
         raise CliError("--scope-ticket-dir supports only subprocess cross-repository review")
@@ -5564,6 +5581,7 @@ def _run(args, env, cwd: Path, *, audit_diagnostics=None) -> Verdict:
     primary = None
     report_payload = None
     local_summary: list[dict] | None = None
+    ci_summary_state: list[str] | None = None
     try:
         with ForgeLock(lock_path):
             # Cross-repository and inline dispatches return above. Explicit views
@@ -5581,10 +5599,14 @@ def _run(args, env, cwd: Path, *, audit_diagnostics=None) -> Verdict:
             local_summary = (
                 []
                 if mode is Mode.LOCAL
-                and default_summary
-                and not getattr(args, "local_attribution_json", False)
+                and (
+                    report_version == "local-summary-v1"
+                    or (default_summary and not getattr(args, "local_attribution_json", False))
+                )
                 else None
             )
+            if mode is Mode.CI and (default_summary or report_version == "ci-summary-v1"):
+                ci_summary_state = []
             if mode == Mode.LOCAL:
                 clear_local_assertion_report(state_path)
             verdict = _run_hold_loop(
@@ -5618,6 +5640,7 @@ def _run(args, env, cwd: Path, *, audit_diagnostics=None) -> Verdict:
                 ctx_canary=_load_canary_config(args, gate_data) is not None,
                 local_contract_sha256=local_contract_sha256,
                 **({"local_summary": local_summary} if local_summary is not None else {}),
+                **({"ci_summary_state": ci_summary_state} if ci_summary_state is not None else {}),
                 **({"invocation_audit": ordinary_audit} if ordinary_audit is not None else {}),
             )
             # Keep advice and the final state reload in the same review lock.
@@ -5656,17 +5679,18 @@ def _run(args, env, cwd: Path, *, audit_diagnostics=None) -> Verdict:
                         else {}
                     ),
                     **({"host_attribution": host_attribution} if host_attribution is not None else {}),
+                    **({"summary_state_sha256": ci_summary_state[-1]} if ci_summary_state else {}),
                 )
             elif mode == Mode.LOCAL:
                 emit_local_assertion_report(state_path, assertion_outcome)
                 if getattr(args, "local_attribution_json", False):
                     _emit_host_attributed_view(host_attribution, state_path, as_json=True)
-                if report_version == "local-v1" and verdict is not Verdict.PENDING:
+                if report_version in ("local-v1", "local-summary-v1") and verdict is not Verdict.PENDING:
                     # Detach counts before another review can replace state.
                     # Publication still waits for successful audit finalization.
                     report_payload = (
                         _local_review_report_counts(state_path, verdict, host_attribution),
-                        None,
+                        local_summary[0] if local_summary else None,
                     )
     except BaseException as exc:  # noqa: BLE001 - retain original primary during cleanup
         primary = exc
@@ -5678,10 +5702,13 @@ def _run(args, env, cwd: Path, *, audit_diagnostics=None) -> Verdict:
         if ordinary_audit is not None:
             ordinary_audit.finalize(primary)
 
-    if report_version in ("local-v1", "ci-v1", "ci-summary-v1") and report_payload is not None:
+    if (
+        report_version in ("local-v1", "local-summary-v1", "ci-v1", "ci-summary-v1")
+        and report_payload is not None
+    ):
         counts, summary = report_payload
         _emit_review_report_file(report_file, lock_path, report_version, mode, verdict, counts, summary)
-    if local_summary:
+    if local_summary and report_version != "local-summary-v1":
         try:
             _emit_review_summary(Mode.LOCAL, local_summary[0])
         except OSError:
@@ -5725,6 +5752,7 @@ def _run_hold_loop(
     local_contract_sha256=None,
     invocation_audit=None,
     local_summary: list[dict] | None = None,
+    ci_summary_state: list[str] | None = None,
 ) -> Verdict:
     """HOLD-resume loop. Bounded by MAX_HOLD_CYCLES."""
     for _cycle in range(MAX_HOLD_CYCLES):
@@ -5794,7 +5822,11 @@ def _run_hold_loop(
             ctx_whole_file=ctx_whole_file,
             ctx_canary=ctx_canary,
             local_contract_sha256=local_contract_sha256,
-            **({"capture_report_state": True} if local_summary is not None else {}),
+            **(
+                {"capture_report_state": True}
+                if local_summary is not None or ci_summary_state is not None
+                else {}
+            ),
             **({"invocation_audit": invocation_audit} if invocation_audit is not None else {}),
         )
         verdict = sm.run()
@@ -5836,6 +5868,10 @@ def _run_hold_loop(
                 cost_line += " (wall: %.1fs)" % (time.monotonic() - wall_t0)
             print(cost_line, file=sys.stderr)
         if verdict != Verdict.PENDING:
+            if ci_summary_state is not None and (
+                digest := getattr(sm, "host_attribution_state_sha256", None)
+            ):
+                ci_summary_state.append(digest)
             if local_summary is not None:
                 summary = _local_terminal_summary(
                     state_path, verdict, sm.host_attribution_state_sha256, sm.host_attribution

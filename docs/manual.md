@@ -364,6 +364,17 @@ keeps its verdict and exit code and reports the optional write failure on
 stderr. This does not change either published SARIF version or add a CI
 file selector to MCP. It is not a confirmed code-finding count.
 
+**LOCAL structured review summary (opt-in):** Call
+`forge_review(report_version="local-summary-v1")` for ordinary single-repository
+LOCAL subprocess review. Read `structuredContent.local_report.summary` in
+an immediate response, or `structuredContent.result.local_report.summary`
+after polling `forge_job_status`. The summary carries the same confirmed-code
+counts and recorded interruption fields as the CI summary below. A missing
+report, or `summary: null`, is not proof that a review completed. Use the
+returned verdict and exit code for gating. Default MCP and `local-v1` are
+unchanged. This version is also available from direct CLI:
+`code-forge review --mode local --report-version local-summary-v1 --json-report-file /path/to/new.json`.
+
 **CI review summary:** Ordinary single-repository CI subprocess reviews with
 no `--report-version` add a summary line to stderr without writing a report file.
 Use `--report-version v1` to keep the legacy text. To also save a JSON summary, run
@@ -376,7 +387,15 @@ defects or a new gate. Only confirmed, source-located L0/L1/rulepack findings
 without an evidence downgrade are counted as code; other active records may
 remain unclassified; the known counts are not exhaustive when records remain
 unclassified. Stale or unavailable live attribution is `null` in JSON
-and `unknown` in the human summary. One receipt can carry independent evidence
+and `unknown` in the human summary. If the saved state records a host-typed
+L1 truncation or an interruption is attributed to this run, the text adds
+`review-incomplete` and the JSON summary adds
+`recordedReviewCompletion: "incomplete"`. `truncatedL1Passes` lists distinct
+pass names from typed truncation records in that state (also printed as
+`truncated-passes=` when nonempty). A truncation is not a code finding and
+does not identify the cause of truncation. These are recorded interruptions,
+not retry instructions; absence of these fields is not proof of a complete
+review. The existing counters retain their meanings. One receipt can carry independent evidence
 failure as well as an interruption; it remains an evidence blocker and the
 separately attributed interruption still counts. The file follows the same
 publication rules as `ci-v1`. This only changes the text default for ordinary
@@ -389,8 +408,7 @@ with no report selector add the same record breakdown to stderr, before the
 final command marker. Use `--report-version v1` for legacy text. The summary
 requires the state saved by the same review to match its final verdict; it is
 absent on no-diff and unresolved HOLD runs. It does not change stdout, write a
-report file, or affect verdict and exit code. The optional LOCAL JSON schemas
-and MCP output remain unchanged.
+report file, or affect verdict and exit code. The existing `local-v1` schema and default MCP output remain unchanged.
 
 **LOCAL assertion advice:** ordinary single-repository LOCAL subprocess reviews
 write `local-assertion-report.json` beside the state file (normally

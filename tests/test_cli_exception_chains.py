@@ -848,6 +848,8 @@ def test_local_summary_requires_this_terminal_state(tmp_path, scenario):
             "independentEvidenceBlockerRecords": 1,
             "interruptionOnlyReceiptRecords": 0,
             "unclassifiedRecords": 0,
+            "recordedReviewCompletion": "incomplete",
+            "truncatedL1Passes": [],
         }
     elif scenario == "healthy":
         assert result is not None and result["attributedReviewInterruptions"] is None
@@ -912,3 +914,199 @@ def test_local_summary_stderr_error_preserves_cli_result(
     assert output.err.splitlines()[-1].endswith(
         f"command done: verdict={verdict.value} exit={exit_code}"
     )
+
+
+@pytest.mark.parametrize("mode", ["ci", "local"])
+@pytest.mark.parametrize("case", ["host-truncations", "untyped-lookalikes", "stale"])
+def test_cli_review_completion_separates_truncation_from_code(pipeline, monkeypatch, capsys, mode, case):
+    import json
+    import re
+
+    from code_forge.state import FindingDiagnosticKind, Mode, save_state
+    from tests.test_host_attributed_view import _interrupt, _product, _state
+
+    root, _ = pipeline
+    argv = [
+        "code-forge",
+        "review",
+        "--mode",
+        mode,
+        "--allow-main",
+        "--backend",
+        "test",
+        "--registry",
+        "custom.yaml",
+        "--falsification-engine",
+        "stub",
+        "a.py",
+    ]
+    report = root / "summary.json"
+
+    def settle(*, state_path, mode, local_summary=None, ci_summary_state=None, **kwargs):
+        product = _product()
+        product.excerpt = "changed line"
+        qodo = _interrupt("qodo", kind="truncated")
+        expert = _interrupt("expert", kind="truncated")
+        lookalike = _interrupt("adversarial", kind="truncated")
+        for finding in (qodo, expert, lookalike):
+            finding.provider_failure["stderr"] = "fixture-private-details"
+            if case != "untyped-lookalikes":
+                finding.diagnostic_kind = FindingDiagnosticKind.PROVIDER_CAPACITY
+        lookalike.fingerprint = "not-a-host-produced-identity"
+        state = _state([product, expert, lookalike, qodo, qodo], mode=mode)
+        digest = save_state(state, state_path, capture_sha256=True)
+        if case == "stale":
+            state.round += 1
+            save_state(state, state_path)
+        if ci_summary_state is not None:
+            ci_summary_state.append(digest)
+        if local_summary is not None:
+            summary = cli._local_terminal_summary(state_path, Verdict.FAIL, digest, None)
+            if summary is not None:
+                local_summary.append(summary)
+        return Verdict.FAIL
+
+    monkeypatch.setattr(cli, "_run_hold_loop", settle)
+    monkeypatch.setattr(sys, "argv", [*argv, "--report-version", "v1"])
+    assert cli.main() == 1
+    legacy = capsys.readouterr()
+    options = (
+        ["--report-version", "ci-summary-v1", "--json-report-file", str(report)] if mode == "ci" else []
+    )
+    monkeypatch.setattr(sys, "argv", [*argv, *options])
+    assert cli.main() == 1
+    new = capsys.readouterr()
+    assert new.out == legacy.out
+    prefix = f"code-forge: {Mode(mode.upper()).value} review summary "
+    lines = [line for line in new.err.splitlines(keepends=True) if line.startswith(prefix)]
+
+    def without_elapsed(stderr):
+        return re.sub(r"(\[forge\] t\+)\d+\.\d+s", r"\g<1>Xs", stderr)
+
+    if mode == "local" and case == "stale":
+        assert not lines
+        assert without_elapsed(new.err) == without_elapsed(legacy.err)
+        return
+    assert len(lines) == 1
+    assert "confirmed-code=1" in lines[0]
+    assert "interruptions=unknown" in lines[0]
+    assert "fixture-private-details" not in lines[0]
+    assert without_elapsed(new.err.replace(lines[0], "", 1)) == without_elapsed(legacy.err)
+    if case == "host-truncations":
+        assert lines[0].endswith(" review-incomplete truncated-passes=qodo,expert\n")
+    else:
+        assert "review-incomplete" not in lines[0]
+    if mode == "ci":
+        document = json.loads(report.read_bytes())
+        assert document["verdict"] == "FAIL"
+        summary = document["summary"]
+        assert summary["confirmedCodeFindingRecords"] == 1
+        assert summary["attributedReviewInterruptions"] is None
+        if case == "host-truncations":
+            assert summary["recordedReviewCompletion"] == "incomplete"
+            assert summary["truncatedL1Passes"] == ["qodo", "expert"]
+        else:
+            assert "recordedReviewCompletion" not in summary
+            assert "truncatedL1Passes" not in summary
+        assert "fixture-private-details" not in report.read_text()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("queued", [False, True], ids=["direct", "queued"])
+@pytest.mark.parametrize("stale", [False, True], ids=["current", "stale"])
+async def test_mcp_local_summary_from_cli_state(pipeline, monkeypatch, queued, stale):
+    import asyncio
+    from contextlib import redirect_stderr, redirect_stdout
+    from datetime import timedelta
+    from pathlib import Path
+    from unittest.mock import AsyncMock
+
+    from mcp.shared.memory import create_connected_server_and_client_session
+
+    from code_forge import mcp_jobs as jobs, mcp_server as server
+    from code_forge.state import FindingDiagnosticKind, Mode, save_state
+    from tests.test_host_attributed_view import _interrupt, _product, _state
+
+    root, _ = pipeline
+    (root / "tools.yaml").write_text("tools: {}\n")
+    ready = asyncio.Event()
+    paths = []
+
+    def settle(*, state_path, mode, local_summary, **kwargs):
+        assert mode is Mode.LOCAL
+        product = _product()
+        product.excerpt = "current code evidence"
+        failures = [_interrupt(name, kind="truncated") for name in ("expert", "qodo")]
+        for failure in failures:
+            failure.diagnostic_kind = FindingDiagnosticKind.PROVIDER_CAPACITY
+        state = _state([product, *failures], mode=mode)
+        digest = save_state(state, state_path, capture_sha256=True)
+        if stale:
+            state.round += 1
+            save_state(state, state_path)
+        summary = cli._local_terminal_summary(state_path, Verdict.FAIL, digest, None)
+        if summary is not None:
+            local_summary.append(summary)
+        return Verdict.FAIL
+
+    async def invoke(*args, **kwargs):
+        assert args[args.index("--mode") + 1] == "local"
+        assert args[args.index("--report-version") + 1] == "local-summary-v1"
+        path = Path(args[args.index("--json-report-file") + 1])
+        paths.append(path)
+        stdout, stderr = io.StringIO(), io.StringIO()
+        with monkeypatch.context() as patch:
+            patch.setattr(sys, "argv", ["code-forge", *args, "--registry", "custom.yaml", "a.py"])
+            with redirect_stdout(stdout), redirect_stderr(stderr):
+                exit_code = cli.main()
+        assert exit_code == 1, stderr.getvalue()
+        if queued:
+
+            async def finish():
+                await ready.wait()
+                return stdout.getvalue().encode(), stderr.getvalue().encode()
+
+            return asyncio.create_task(finish()), SimpleNamespace(returncode=exit_code), None
+        return stdout.getvalue(), exit_code, 0.1, stderr.getvalue()
+
+    monkeypatch.setenv("FORGE_MODE", "ci")
+    monkeypatch.setenv("FORGE_OUTLET", "subprocess")
+    monkeypatch.setattr(cli, "_run_hold_loop", settle)
+    monkeypatch.setattr(server, "_workspace_for", AsyncMock(return_value=root))
+    monkeypatch.setattr(server, "_check_backend", lambda _: None)
+    monkeypatch.setattr(server, "_backend_names_for", lambda _: [])
+    monkeypatch.setattr(server, "_run_cli_budgeted", invoke)
+    async with create_connected_server_and_client_session(
+        server.mcp, read_timeout_seconds=timedelta(seconds=10)
+    ) as session:
+        response = await session.call_tool(
+            "forge_review", {"report_version": "local-summary-v1", "timeout_s": 30, "backend": "test"}
+        )
+        assert not response.isError, response.content
+        result = response.structuredContent
+        if queued:
+            job_id = result["job_id"]
+            try:
+                pending = await session.call_tool("forge_job_status", {"job_id": job_id})
+                assert pending.structuredContent["result"] is None
+                assert paths[0].exists()
+                ready.set()
+                await asyncio.wait_for(asyncio.shield(jobs.get_job(job_id)["wait_task"]), timeout=5)
+                done = await session.call_tool("forge_job_status", {"job_id": job_id})
+                result = done.structuredContent["result"]
+                again = await session.call_tool("forge_job_status", {"job_id": job_id})
+                assert again.structuredContent["result"] == result
+            finally:
+                await jobs.cleanup_all()
+        assert (result["verdict"], result["exit_code"]) == ("FAIL", 1)
+        assert not paths[0].parent.exists()
+        report = result["local_report"]
+        assert report["reportVersion"] == "local-summary-v1"
+        assert report["mode"] == "local"
+        assert report["verdict"] == "FAIL"
+        if stale:
+            assert report["summary"] is None
+        else:
+            assert report["summary"]["confirmedCodeFindingRecords"] == 1
+            assert report["summary"]["recordedReviewCompletion"] == "incomplete"
+            assert report["summary"]["truncatedL1Passes"] == ["qodo", "expert"]
