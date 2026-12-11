@@ -330,7 +330,9 @@ the current directory's normal source selection without starting a review.
 `--version` retains its original text. The object identifies the package
 version, package directory, installation layout, source selection and
 `source_binding_sha256`. That SHA-256 is the launcher's binding fingerprint,
-not a Git commit or a hash of the original wheel archive. On unusual paths,
+not a Git commit or a hash of the original wheel archive. Even the same
+wheel can have different fingerprints when installed in different environments.
+On unusual paths,
 `package_path_escaped` indicates that the displayed path contains escapes.
 
 For a particular review, call `forge_review(include_runtime_identity=true)`.
@@ -338,6 +340,10 @@ The newest server returns `structuredContent.runtime_identity` inline or
 `structuredContent.result.runtime_identity` after polling. Its `server` and
 `review_child` entries are independent launch observations. An entry is
 `null` when unobserved, for example if the subprocess uses an older Forge.
+MCP child capture is supported only on POSIX, and requires a private capture
+directory that supports hard links. On Windows, `review_child` is always
+`null`, including for a current launcher; the standalone CLI flag can still
+report its own identity.
 A child observation identifies the launcher that loaded the CLI for this
 call; it is not proof that the review ran to completion. Do not use
 `forge_server_status` or a separate CLI probe as a substitute for the child

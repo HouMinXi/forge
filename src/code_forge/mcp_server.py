@@ -1653,7 +1653,8 @@ def _make_inprocess_result(
         "not unique code defects. Use the verdict and exit code, not the count, for gating. "
         "report_version=local-v1 or local-summary-v1 explicitly requests ordinary LOCAL review "
         "and an optional local_report; local-summary-v1 includes the structured review summary. "
-        "include_runtime_identity=true reports the server and the actual review launcher separately."
+        "include_runtime_identity=true reports the server and the actual review launcher separately. "
+        "Review child capture is POSIX-only; review_child is null on Windows or when unobserved."
     ),
     annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=False),
 )

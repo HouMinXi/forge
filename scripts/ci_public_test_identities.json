@@ -42010,6 +42010,8 @@
     "tests/test_review_runtime_identity.py::test_identity_handoff_failure_reaps_before_capture_cleanup",
     "tests/test_review_runtime_identity.py::test_job_deadline_preserves_observed_child_without_claiming_pass",
     "tests/test_review_runtime_identity.py::test_launcher_observation_is_private_and_not_overwritten",
+    "tests/test_review_runtime_identity.py::test_opt_in_identity_follows_review_result[no-getuid-inline]",
+    "tests/test_review_runtime_identity.py::test_opt_in_identity_follows_review_result[no-getuid-queued]",
     "tests/test_review_runtime_identity.py::test_opt_in_identity_follows_review_result[observed-inline]",
     "tests/test_review_runtime_identity.py::test_opt_in_identity_follows_review_result[observed-queued]",
     "tests/test_review_runtime_identity.py::test_opt_in_identity_follows_review_result[unknown-inline]",

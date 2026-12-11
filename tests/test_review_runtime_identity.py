@@ -6,7 +6,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from code_forge import mcp_jobs as jobs, mcp_server as server
+from code_forge import mcp_jobs as jobs, mcp_server as server, runtime_identity
 from code_forge.runtime_identity import ReviewIdentityCapture, publish_launch_identity
 
 IDENTITY = {
@@ -48,8 +48,6 @@ def test_capture_rejects_unbound_or_invalid_observation(tmp_path, fault):
 
 
 def test_launcher_observation_is_private_and_not_overwritten(monkeypatch):
-    from code_forge import runtime_identity
-
     cap = ReviewIdentityCapture()
     cap.pid = 42
     monkeypatch.setattr(runtime_identity.os, "getpid", lambda: 42)
@@ -65,8 +63,8 @@ def test_launcher_observation_is_private_and_not_overwritten(monkeypatch):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("queued", [False, True], ids=["inline", "queued"])
-@pytest.mark.parametrize("observed", [True, False], ids=["observed", "unknown"])
-async def test_opt_in_identity_follows_review_result(tmp_path, monkeypatch, queued, observed):
+@pytest.mark.parametrize("capture_kind", ["observed", "unknown", "no-getuid"])
+async def test_opt_in_identity_follows_review_result(tmp_path, monkeypatch, queued, capture_kind):
     monkeypatch.setattr(server.code_forge, "_launcher_runtime_identity", SERVER, raising=False)
     paths = []
     release = asyncio.Event()
@@ -74,10 +72,20 @@ async def test_opt_in_identity_follows_review_result(tmp_path, monkeypatch, queu
     def observe(cap):
         cap.pid = 42
         paths.append(cap.directory)
-        if observed:
+        if capture_kind == "observed":
             (cap.directory / "identity.json").write_text(
                 json.dumps({"pid": 42, "identity": IDENTITY}), encoding="ascii"
             )
+        elif capture_kind == "no-getuid":
+            # Run the real publisher with the Windows capability missing,
+            # without changing the process-wide os module used by pytest.
+            without_getuid = SimpleNamespace(
+                getpid=lambda: cap.pid, link=runtime_identity.os.link, unlink=runtime_identity.os.unlink
+            )
+            with monkeypatch.context() as patch:
+                patch.setattr(runtime_identity, "os", without_getuid)
+                publish_launch_identity(str(cap.directory), IDENTITY)
+            assert list(cap.directory.iterdir()) == []
 
     async def run(*_args, workspace, env, identity_capture=None):
         if identity_capture is None:
@@ -109,7 +117,7 @@ async def test_opt_in_identity_follows_review_result(tmp_path, monkeypatch, queu
             jobs._jobs.pop(job_id, None)
     assert result.pop("runtime_identity") == {
         "server": SERVER,
-        "review_child": IDENTITY if observed else None,
+        "review_child": IDENTITY if capture_kind == "observed" else None,
     }
     assert {k: v for k, v in result.items() if k != "duration_s"} == {
         k: v for k, v in baseline.structuredContent.items() if k != "duration_s"
