@@ -285,7 +285,9 @@ def _add_rerun_checklist(summary: dict, state, receipt_snapshot) -> None:
             summary["l1RerunChecklist"] = checklist
 
 
-def _emit_review_summary(mode: Mode, summary: dict) -> None:
+def _emit_review_summary(
+    mode: Mode, summary: dict, *, l1_supplement_origin_issued: bool = False
+) -> None:
     interrupts = summary["attributedReviewInterruptions"]
     completeness = ""
     if summary.get("recordedReviewCompletion") == "incomplete":
@@ -310,6 +312,17 @@ def _emit_review_summary(mode: Mode, summary: dict) -> None:
             f" l1-cycle={checklist['cycle']} retained-receipts={retained} "
             f"missing-results={missing} unverified-passes={unknown} selective-rerun=not-authorized"
         )
+        if mode is Mode.LOCAL:
+            if l1_supplement_origin_issued:
+                completeness += (
+                    "; to fetch a candidate only, use --supplement-l1 with the origin shown above "
+                    "and the same review options; this does not resume the review"
+                )
+            else:
+                completeness += (
+                    "; no single-pass supplement was authorized for this run; "
+                    "start a fresh review for a new verdict"
+                )
     print(
         f"code-forge: {mode.value} review summary "
         f"confirmed-code={summary['confirmedCodeFindingRecords']} "
@@ -5726,6 +5739,7 @@ def _run(args, env, cwd: Path, *, audit_diagnostics=None) -> Verdict:
     primary = None
     report_payload = None
     local_summary: list[dict] | None = None
+    l1_supplement_origin_issued = False
     ci_summary_state: list[str] | None = None
     ci_summary_receipts = []
     try:
@@ -5802,6 +5816,7 @@ def _run(args, env, cwd: Path, *, audit_diagnostics=None) -> Verdict:
                     )
                     if origin_id:
                         print(f"code-forge: L1 supplement origin: {origin_id}", file=sys.stderr)
+                        l1_supplement_origin_issued = True
                 except Exception:  # noqa: BLE001, S110 - optional recording cannot alter review verdict
                     pass
             # Keep advice and the final state reload in the same review lock.
@@ -5876,7 +5891,9 @@ def _run(args, env, cwd: Path, *, audit_diagnostics=None) -> Verdict:
         _emit_review_report_file(report_file, lock_path, report_version, mode, verdict, counts, summary)
     if local_summary and report_version != "local-summary-v1":
         try:
-            _emit_review_summary(Mode.LOCAL, local_summary[0])
+            _emit_review_summary(
+                Mode.LOCAL, local_summary[0], l1_supplement_origin_issued=l1_supplement_origin_issued
+            )
         except OSError:
             # A failed optional write cannot replace the completed review result.
             pass

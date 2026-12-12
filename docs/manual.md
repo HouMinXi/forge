@@ -477,6 +477,16 @@ starts a partial rerun or grants credit. A missing checklist is not permission
 to reuse results. The legacy reports, SARIF, receipts, verdicts, and exit codes
 are unchanged.
 
+In the default LOCAL text, the checklist also explains the next step. If no
+supplement was authorized, start a fresh review for a new verdict. If you
+explicitly prepared the original run and an origin was printed, use it with
+`--supplement-l1` and the same review options to fetch a candidate only.
+That does not resume adjudication. Neither preparation nor sending is enabled
+by this advice. Reports without a checklist add no recovery advice.
+To compare installed builds locally, run
+`python scripts/check_local_recovery_hint.py /path/to/base/bin /path/to/candidate/bin`
+with MCP installed in both environments. It uses only a local HTTP recorder.
+
 **LOCAL assertion advice:** ordinary single-repository LOCAL subprocess reviews
 write `local-assertion-report.json` beside the state file (normally
 `.code-forge/local-assertion-report.json`) and a `code-forge: test_assertion=...`
