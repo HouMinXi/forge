@@ -32,6 +32,7 @@ FINDING = {
 class Recorder:
     def __init__(self):
         self.calls = {}
+        self.redirect_targets = []
         self.ready = threading.Event()
         self.release = threading.Event()
         self.mutex = threading.Lock()
@@ -62,6 +63,14 @@ class Recorder:
                     requests = recorder.calls.setdefault(name, [])
                     first = not any(previous == lane for previous, _ in requests)
                     requests.append((lane, raw))
+                if "/redirect-target/" in self.path:
+                    recorder.redirect_targets.append((name, lane))
+                if name == "redirect" and lane == "adversarial" and first:
+                    self.send_response(307)
+                    self.send_header("Location", "/redirect/redirect-target/chat/completions")
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+                    return
                 truncated = lane == "adversarial" and first
                 if name == "lost" and lane == "adversarial" and not first:
                     recorder.ready.set()
@@ -95,7 +104,7 @@ def call(cmd, cwd, env):
     return subprocess.run(cmd, cwd=cwd, env=env, text=True, capture_output=True, timeout=40)
 
 
-def setup(root, name, bindir, port):
+def setup(root, name, bindir, port, *, limit=1):
     cwd = root / name
     cwd.mkdir()
     env = {
@@ -126,7 +135,7 @@ backends:
     model: fixture
     max_tokens: 128
     timeout_s: 12
-    openai_post_attempt_limit: 1
+    openai_post_attempt_limit: {limit}
     default: true
 """)
     (config / "tools.yaml").write_text(
@@ -260,6 +269,21 @@ def main(bindir, root):
                     reverted_mcp = asyncio.run(mcp_supplement(bindir, cwd, env, origin, expected=2))
                     assert reverted_mcp["supplement"]["l1Supplement"] == "refused"
                     assert len(recorder.calls[name]) == original_count and digests(cwd) == initial
+                    source.write_text(SOURCE)
+                    registry = cwd / ".code-forge" / "tools.yaml"
+                    saved_registry = registry.read_bytes()
+                    registry.unlink()
+                    try:
+                        no_registry = call(spec, cwd, env)
+                        assert no_registry.returncode == 2 and not no_registry.stdout
+                        mcp_error = asyncio.run(mcp_supplement(bindir, cwd, env, origin, expected=2))
+                        assert (
+                            "supplement" not in mcp_error
+                            and "existing tools registry" in mcp_error["output"]
+                        )
+                        assert len(recorder.calls[name]) == original_count and digests(cwd) == initial
+                    finally:
+                        registry.write_bytes(saved_registry)
                     source.write_text(SOURCE.replace("n + 2\n", "n + 2 \n"))
                     changed = call(spec, cwd, env)
                     assert changed.returncode == 2 and len(recorder.calls[name]) == original_count, (
@@ -325,6 +349,17 @@ def main(bindir, root):
                     "supplemental_posts": 1,
                     "origin_bytes_unchanged": True,
                 }
+            cwd, env = setup(root, "unbounded", bindir, server.server_port, limit=0)
+            rejected = call([*cli, "--prepare-l1-supplement"], cwd, env)
+            assert rejected.returncode == 2 and "to disable redirects" in rejected.stderr
+            assert not ORIGIN.search(rejected.stderr) and not recorder.calls.get("unbounded")
+            cwd, env = setup(root, "redirect", bindir, server.server_port)
+            rejected = call([*cli, "--prepare-l1-supplement"], cwd, env)
+            assert rejected.returncode == 1 and not ORIGIN.search(rejected.stderr), rejected
+            assert sum(role == "adversarial" for role, _ in recorder.calls["redirect"]) == 1
+            assert not recorder.redirect_targets
+            checks["redirect"] = {"origin_issued": False, "redirect_target_posts": 0}
+            checks["unbounded"] = {"origin_issued": False, "posts": 0}
             print(json.dumps(checks, sort_keys=True))
         finally:
             recorder.release.set()

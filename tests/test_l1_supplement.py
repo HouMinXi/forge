@@ -133,3 +133,16 @@ os._exit(17)
     )
     assert result.returncode == 17, result.stderr
     assert load(origin).row is None
+
+
+def test_old_grant_without_redirect_policy_is_refused(tmp_path, origin):
+    import json
+    from contextlib import closing
+
+    path = tmp_path / "state" / "code-forge" / "l1-supplements-v1" / "local.sqlite3"
+    with closing(sqlite3.connect(path)) as conn, conn:
+        details = json.loads(conn.execute("SELECT details FROM grants").fetchone()[0])
+        details.pop("redirect_policy")
+        conn.execute("UPDATE grants SET details=?", (json.dumps(details),))
+    with pytest.raises(Refused):
+        load(origin)

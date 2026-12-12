@@ -343,10 +343,18 @@ class _SendOpener:
             # An opted-in send may not fall back to unrecorded I/O, even with
             # best-effort audit. No availability of the provider is inferred.
             raise CaptureUnavailable("audit_send_unavailable")
-        observer = observe_original_send.get()
-        if observer is not None and parent._opens == 0:
-            observer(parent.backend_name, request, parent.cause)
+        observer = observe_original_send.get() if parent._opens == 0 else None
         parent._opens += 1
-        if budget is not None:
+        if budget is None:
+            return parent._transport.open(request, timeout=left)
+        # Only the bounded route disables redirect following. A 3xx is a
+        # different route instruction, not an eligible original lane.
+        if observer is None:
             return budget.open(parent._transport, request, timeout=left)
-        return parent._transport.open(request, timeout=left)
+        observer(parent.backend_name, request, parent.cause)
+        try:
+            return budget.open(parent._transport, request, timeout=left)
+        except urllib.error.HTTPError as error:
+            if 300 <= error.code < 400:
+                observer(parent.backend_name, request, "redirect-response")
+            raise

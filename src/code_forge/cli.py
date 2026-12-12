@@ -5052,6 +5052,13 @@ def _run(args, env, cwd: Path, *, audit_diagnostics=None) -> Verdict:
         or backend.api_key_file
     ):
         raise CliError("L1 supplement requires a named OpenAI API backend using api_key_env")
+    if supplement_enabled and (
+        type(backend.openai_post_attempt_limit) is not int
+        or not 1 <= backend.openai_post_attempt_limit <= 3
+    ):
+        raise CliError(
+            "L1 supplement requires openai_post_attempt_limit=1, 2, or 3 to disable redirects"
+        )
 
     # Fast-fail: verify the selected backend's credentials are available
     # before entering the review state machine.  Without this, each of

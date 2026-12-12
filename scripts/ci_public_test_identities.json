@@ -19402,6 +19402,7 @@
     "tests/test_l1_supplement.py::test_changed_receipt_does_not_consume_original",
     "tests/test_l1_supplement.py::test_claim_consumed_before_request_and_cross_connection",
     "tests/test_l1_supplement.py::test_copied_workspace_cannot_use_grant",
+    "tests/test_l1_supplement.py::test_old_grant_without_redirect_policy_is_refused",
     "tests/test_l1_supplement.py::test_private_store_does_not_retain_request_or_key",
     "tests/test_l1_supplement.py::test_process_exit_after_claim_before_transport",
     "tests/test_l1_supplement.py::test_reject_changed_request_before_spending",

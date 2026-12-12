@@ -663,6 +663,9 @@ falsifier, another clean round, or a change to the original verdict.
 
 Use a working-tree review with local context, one ungrouped repository
 and a named OpenAI-compatible backend using an environment credential.
+The backend must set `openai_post_attempt_limit` to 1, 2, or 3 so the
+original review and the supplement both prohibit redirects. If the
+original lane returns a redirect response, Forge does not issue an origin.
 Opt in on the original review, then repeat the same selection explicitly:
 
 ```sh
@@ -689,6 +692,10 @@ Review artifacts should be excluded from the worktree diff as usual.
 After valid CLI setup, the command returns its own JSON result (including
 when the working-tree diff has been fully reverted): `received` (exit 0, unadjudicated),
 `refused` (exit 2), or `outcome-unknown` (exit 1, including a spent origin).
+Invalid invocation or setup (for example, a malformed origin or a missing
+tools registry) can instead return an ordinary CLI error with exit 2 and
+no JSON. MCP then has no `supplement` field; inspect `output`. Do not infer
+a structured refusal from the exit code alone.
 An exit 0 here is **not** a Forge review PASS. The first authorized attempt
 consumes the claim before entering HTTP. If delivery or reply is ambiguous,
 repeat calls do not resend; no retry, continuation or redirect is performed.

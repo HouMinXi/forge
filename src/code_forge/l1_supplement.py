@@ -119,7 +119,10 @@ class OriginCapture:
 
     def observer(self, role):
         def record(backend, request, cause):
-            if cause == "initial" and role not in self.tags:
+            if cause == "redirect-response":
+                # Keep the refusal sticky even if another recovery edge runs.
+                self.tags[role] = ""
+            elif cause == "initial" and role not in self.tags:
                 try:
                     self.tags[role] = _request_tag(self.key, backend, request)
                 except (ValueError, TypeError, OSError):
@@ -160,6 +163,7 @@ class OriginCapture:
                             "state": state_digest,
                             "receipts": bound_receipts,
                             "role": role,
+                            "redirect_policy": "deny",
                             "tag": self.tags[role],
                             "key": self.key.hex(),
                         }
@@ -197,7 +201,8 @@ class Supplement:
 
     def _validate(self, authority, row):
         if (
-            row["authority"] != authority
+            row.get("redirect_policy") != "deny"
+            or row["authority"] != authority
             or sha256(self.diff.encode()).hexdigest() != row["diff"]
             or self.read_current_diff() != self.diff
             or _bounded_digest(self.cwd / ".code-forge" / "state.json") != row["state"]
