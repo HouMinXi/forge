@@ -315,8 +315,9 @@ def _emit_review_summary(
         if mode is Mode.LOCAL:
             if l1_supplement_origin_issued:
                 completeness += (
-                    "; to fetch a candidate only, use --supplement-l1 with the origin shown above "
-                    "and the same review options; this does not resume the review"
+                    "; the original adjudication cannot be resumed. To fetch an unadjudicated "
+                    "candidate only, replace --prepare-l1-supplement with --supplement-l1 ORIGIN "
+                    "(use the origin shown above) and keep the other review options"
                 )
             else:
                 completeness += (

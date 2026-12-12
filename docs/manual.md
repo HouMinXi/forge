@@ -479,10 +479,12 @@ are unchanged.
 
 In the default LOCAL text, the checklist also explains the next step. If no
 supplement was authorized, start a fresh review for a new verdict. If you
-explicitly prepared the original run and an origin was printed, use it with
-`--supplement-l1` and the same review options to fetch a candidate only.
-That does not resume adjudication. Neither preparation nor sending is enabled
-by this advice. Reports without a checklist add no recovery advice.
+explicitly prepared the original run and an origin was printed, replace
+`--prepare-l1-supplement` with `--supplement-l1 ORIGIN`, using the printed
+origin and keeping the other review options. This fetches only an
+unadjudicated candidate; it does not resume the original adjudication.
+Neither preparation nor sending is enabled by this advice. Reports without
+a checklist add no recovery advice.
 To compare installed builds locally, run
 `python scripts/check_local_recovery_hint.py /path/to/base/bin /path/to/candidate/bin`
 with MCP installed in both environments. It uses only a local HTTP recorder.

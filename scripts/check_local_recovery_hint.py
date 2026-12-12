@@ -13,12 +13,16 @@ from pathlib import Path
 from mcp import ClientSession, StdioServerParameters
 from mcp.client.stdio import stdio_client
 
-from check_l1_supplement import ORIGIN, SOURCE, Recorder, call, setup
+from check_l1_supplement import ORIGIN, SOURCE, Recorder, call, digests, parsed, setup
 
 NO_ORIGIN = (
     "no single-pass supplement was authorized for this run; start a fresh review for a new verdict"
 )
-WITH_ORIGIN = "to fetch a candidate only, use --supplement-l1 with the origin shown above"
+WITH_ORIGIN = (
+    "the original adjudication cannot be resumed. To fetch an unadjudicated candidate only, "
+    "replace --prepare-l1-supplement with --supplement-l1 ORIGIN (use the origin shown above) "
+    "and keep the other review options"
+)
 CHECKLIST = "retained-receipts=qodo,expert missing-results=adversarial:"
 
 
@@ -70,12 +74,13 @@ def observe(bindir, root, *, candidate):
                 reply = call([*cli, *extra], cwd, env)
                 exit_code = 0 if name == "unchanged" else 1
                 assert reply.returncode == exit_code, reply
-                marker = reply.stderr.splitlines()[-1].split("command done: ", 1)[-1]
-                assert "command done: " in reply.stderr.splitlines()[-1], reply
+                marker = f"verdict={'PASS' if exit_code == 0 else 'FAIL'} exit={exit_code}"
+                assert reply.stderr.splitlines()[-1].endswith(f" command done: {marker}"), reply
                 assert (NO_ORIGIN in reply.stderr) is (candidate and name == "interrupted"), reply
                 assert (WITH_ORIGIN in reply.stderr) is (candidate and name == "prepared"), reply
                 assert (CHECKLIST in reply.stderr) is (name in ("interrupted", "prepared")), reply
-                issued = len(ORIGIN.findall(reply.stderr))
+                origins = ORIGIN.findall(reply.stderr)
+                issued = len(origins)
                 assert issued == (1 if name == "prepared" else 0), reply
                 registry_count = len(list(Path(env["XDG_STATE_HOME"]).rglob("l1-supplements-v1")))
                 assert registry_count == issued, reply
@@ -85,6 +90,18 @@ def observe(bindir, root, *, candidate):
                     "stdout": reply.stdout,
                     "posts": sorted(role for role, _ in recorder.calls.get(name, [])),
                 }
+                if issued:
+                    original = digests(cwd)
+                    requests = recorder.calls[name]
+                    before = len(requests)
+                    original_lane = next(entry for entry in requests if entry[0] == "adversarial")
+                    supplement = call([*cli, "--supplement-l1", origins[0]], cwd, env)
+                    data = parsed(supplement)
+                    assert supplement.returncode == 0 and data["l1Supplement"] == "received", data
+                    assert data["reviewCredit"] is False and "verdict" not in data, data
+                    assert len(requests) == before + 1 and requests[-1] == original_lane
+                    assert digests(cwd) == original
+                    checks[name]["replacement_posts"] = len(requests) - before
             for selector in (None, "local-summary-v1"):
                 name = selector or "mcp-default"
                 cwd, env = setup(root, name, bindir, server.server_port)
