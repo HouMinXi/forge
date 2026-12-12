@@ -686,7 +686,8 @@ private registry lives in the normal Forge user state directory, outside
 the checkout. Do not copy it between workspaces or delete claims to retry.
 Review artifacts should be excluded from the worktree diff as usual.
 
-The command returns its own JSON result: `received` (exit 0, unadjudicated),
+After valid CLI setup, the command returns its own JSON result (including
+when the working-tree diff has been fully reverted): `received` (exit 0, unadjudicated),
 `refused` (exit 2), or `outcome-unknown` (exit 1, including a spent origin).
 An exit 0 here is **not** a Forge review PASS. The first authorized attempt
 consumes the claim before entering HTTP. If delivery or reply is ambiguous,

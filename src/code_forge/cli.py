@@ -5122,6 +5122,10 @@ def _run(args, env, cwd: Path, *, audit_diagnostics=None) -> Verdict:
             "baseline resolution failed: %s" % exc,
             remediation="Check that the ref exists: git rev-parse <ref>. Omit --baseline to skip delta.",
         ) from exc
+    if supplement_id is not None and resolved.target_kind == "WORKING" and not resolved.git_diff:
+        from .l1_supplement import SupplementResult
+
+        return SupplementResult("refused")
     if supplement_enabled and (resolved.target_kind != "WORKING" or not resolved.git_diff):
         raise CliError("L1 supplement requires a nonempty working-tree git diff")
     # Late-phase paths: extract from diff if user passed none.

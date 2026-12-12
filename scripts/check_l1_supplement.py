@@ -253,7 +253,14 @@ def main(bindir, root):
                 initial = digests(cwd)
                 original_count = len(recorder.calls[name])
                 if name == "normal":
-                    (cwd / "billing.py").write_text(SOURCE.replace("n + 2\n", "n + 2 \n"))
+                    source = cwd / "billing.py"
+                    source.write_text(SOURCE.replace("n + 2", "n + 1"))
+                    reverted = call(spec, cwd, env)
+                    assert reverted.returncode == 2 and parsed(reverted)["l1Supplement"] == "refused"
+                    reverted_mcp = asyncio.run(mcp_supplement(bindir, cwd, env, origin, expected=2))
+                    assert reverted_mcp["supplement"]["l1Supplement"] == "refused"
+                    assert len(recorder.calls[name]) == original_count and digests(cwd) == initial
+                    source.write_text(SOURCE.replace("n + 2\n", "n + 2 \n"))
                     changed = call(spec, cwd, env)
                     assert changed.returncode == 2 and len(recorder.calls[name]) == original_count, (
                         changed
