@@ -792,6 +792,8 @@ def test_local_default_summary_only_for_ordinary_terminal_output(
     assert not output.out
     assert ("LOCAL review summary" in output.err) is show
     assert ("host-attribution-json" in output.err) is (selector == "json")
+    assert "single-pass supplement" not in output.err
+    assert "--supplement-l1" not in output.err
 
 
 @pytest.mark.parametrize(
@@ -1017,6 +1019,10 @@ def test_cli_review_completion_separates_truncation_from_code(pipeline, monkeypa
     else:
         assert "retained-receipts=adversarial missing-results=qodo:error,expert:error" in lines[0]
         assert "selective-rerun=not-authorized" in lines[0]
+    advice = (
+        "no single-pass supplement was authorized for this run; start a fresh review for a new verdict"
+    )
+    assert (advice in lines[0]) is (mode == "local" and case != "stale")
     if case == "host-truncations":
         assert " review-incomplete truncated-passes=qodo,expert " in lines[0]
         assert "truncation-recovery=qodo:check-output-budget,expert:cause-unknown" in lines[0]
