@@ -61,17 +61,25 @@ class Recorder:
                 )
                 with recorder.mutex:
                     requests = recorder.calls.setdefault(name, [])
-                    first = not any(previous == lane for previous, _ in requests)
+                    attempt = 1 + sum(previous == lane for previous, _ in requests)
+                    first = attempt == 1
                     requests.append((lane, raw))
                 if "/redirect-target/" in self.path:
                     recorder.redirect_targets.append((name, lane))
-                if name == "redirect" and lane == "adversarial" and first:
-                    self.send_response(307)
-                    self.send_header("Location", "/redirect/redirect-target/chat/completions")
+                if name in ("retry-cut", "retry-redirect") and lane == "adversarial" and first:
+                    self.send_response(503)
                     self.send_header("Content-Length", "0")
                     self.end_headers()
                     return
-                truncated = lane == "adversarial" and first
+                if lane == "adversarial" and (
+                    (name == "redirect" and first) or (name == "retry-redirect" and attempt == 2)
+                ):
+                    self.send_response(307)
+                    self.send_header("Location", f"/{name}/redirect-target/chat/completions")
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+                    return
+                truncated = lane == "adversarial" and (first or (name == "retry-cut" and attempt == 2))
                 if name == "lost" and lane == "adversarial" and not first:
                     recorder.ready.set()
                     recorder.release.wait(timeout=25)
@@ -359,6 +367,23 @@ def main(bindir, root):
             assert sum(role == "adversarial" for role, _ in recorder.calls["redirect"]) == 1
             assert not recorder.redirect_targets
             checks["redirect"] = {"origin_issued": False, "redirect_target_posts": 0}
+            for name in ("retry-cut", "retry-redirect"):
+                cwd, env = setup(root, name, bindir, server.server_port, limit=2)
+                reply = call([*cli, "--prepare-l1-supplement"], cwd, env)
+                requests = recorder.calls[name]
+                lane_posts = [raw for role, raw in requests if role == "adversarial"]
+                assert sum(role == "qodo" for role, _ in requests) == 1
+                assert sum(role == "expert" for role, _ in requests) == 1
+                assert len(lane_posts) == 2, [role for role, _ in requests]
+                assert lane_posts[0] == lane_posts[1]
+                assert not recorder.redirect_targets
+                origin_issued = ORIGIN.search(reply.stderr) is not None
+                assert reply.returncode == 1 and origin_issued == (name == "retry-cut"), reply
+                checks[name] = {
+                    "original_lane_posts": len(lane_posts),
+                    "origin_issued": origin_issued,
+                    "redirect_target_posts": len(recorder.redirect_targets),
+                }
             checks["unbounded"] = {"origin_issued": False, "posts": 0}
             print(json.dumps(checks, sort_keys=True))
         finally:
