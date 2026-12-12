@@ -342,6 +342,8 @@ class TestContractsYamlGuard:
         # Match the parser default; MagicMock otherwise invents an enabled option.
         args.scope_ticket_dir = None
         args.diagnostic_ticket_dir = None
+        args.prepare_l1_supplement = False
+        args.supplement_l1 = None
         args.backend = None
         args.contract = None
         args.registry = ".code-forge/tools.yaml"

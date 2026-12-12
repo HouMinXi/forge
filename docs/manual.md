@@ -654,3 +654,54 @@ gate.yaml `canary:` 块的字段参考(类型、范围、默认值)见
 - [outlet-alignment.md](outlet-alignment.md) -- how the A / B / C outlets share one flow contract
 - [setup-vscode.md](setup-vscode.md) / [setup-cursor.md](setup-cursor.md) / [setup-pycharm.md](setup-pycharm.md) -- editor env setup
 - [../README.md](../README.md) -- project overview
+
+### Opt-in one-pass L1 supplement (POSIX, local)
+
+This does not resume the review's adjudication. It retrieves an
+**unadjudicated** candidate reply from one missing L1 pass, without a
+falsifier, another clean round, or a change to the original verdict.
+
+Use a working-tree review with local context, one ungrouped repository
+and a named OpenAI-compatible backend using an environment credential.
+The backend must set `openai_post_attempt_limit` to 1, 2, or 3 so the
+original review and the supplement both prohibit redirects. If the
+original lane returns a redirect response, Forge does not issue an origin.
+Opt in on the original review, then repeat the same selection explicitly:
+
+```sh
+code-forge review --mode local --outlet subprocess --backend review-default --prepare-l1-supplement
+code-forge review --mode local --outlet subprocess --backend review-default --supplement-l1 ORIGIN
+```
+
+Use the `L1 supplement origin` from stderr, if issued. Forge only issues it
+for a terminal failed/escalated round with two retained, one missing, no
+unverified passes, and the original hosted send observations. The old
+checklist alone is not a grant. In MCP, set `prepare_l1_supplement=true` on
+`forge_review` with a named backend, then call `forge_supplement_l1` with
+that origin, workspace and backend. Do not use custom contract/focus
+arguments on the MCP preparation route. Pass the same baseline/head if
+originally specified; the ordinary `--allow-main` rule still applies.
+
+The supplement refuses changes to the original state, receipt batch, exact
+diff, or prepared request, including locally observable route and header
+changes. It does not prove which upstream served a gateway alias. The
+private registry lives in the normal Forge user state directory, outside
+the checkout. Do not copy it between workspaces or delete claims to retry.
+Review artifacts should be excluded from the worktree diff as usual.
+
+After valid CLI setup, the command returns its own JSON result (including
+when the working-tree diff has been fully reverted): `received` (exit 0, unadjudicated),
+`refused` (exit 2), or `outcome-unknown` (exit 1, including a spent origin).
+Invalid invocation or setup (for example, a malformed origin or a missing
+tools registry) can instead return an ordinary CLI error with exit 2 and
+no JSON. MCP then has no `supplement` field; inspect `output`. Do not infer
+a structured refusal from the exit code alone.
+An exit 0 here is **not** a Forge review PASS. The first authorized attempt
+consumes the claim before entering HTTP. If delivery or reply is ambiguous,
+repeat calls do not resend; no retry, continuation or redirect is performed.
+This is an at-most-one local attempt within the authoritative store, not a
+power-loss or multi-host guarantee. Fresh ordinary reviews remain available.
+
+Replay with an installed wheel including MCP support:
+`python scripts/check_l1_supplement.py /path/to/venv/bin`. It uses only a
+local HTTP recorder and compares original state and receipt bytes.

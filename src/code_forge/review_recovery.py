@@ -18,6 +18,7 @@ class RecordedL1Receipts:
     source_hash: str
     # Only receipt status and presence of a host-recorded response digest.
     passes: tuple[tuple[str, bool], ...]
+    receipt_digests: dict[str, str] | None = None
 
     def checklist(self, state: State) -> dict | None:
         if self.cycle != state.round + 1 or self.source_hash != state.source_hash:

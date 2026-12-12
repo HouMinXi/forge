@@ -838,6 +838,17 @@ def _build_parser() -> argparse.ArgumentParser:
         ),
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )
+    supplement_group = review_parser.add_mutually_exclusive_group()
+    supplement_group.add_argument(
+        "--prepare-l1-supplement",
+        action="store_true",
+        help="opt in to recording one missing LOCAL OpenAI pass for a later explicit supplement",
+    )
+    supplement_group.add_argument(
+        "--supplement-l1",
+        metavar="ORIGIN",
+        help="send at most one POST for an eligible local origin; does not run or pass a review",
+    )
     review_parser.add_argument(
         "--scope-ticket-dir",
         type=Path,
@@ -3389,6 +3400,14 @@ def main() -> int:
                 return _review_terminal_exit(EXIT_FAIL)
             raise
 
+        if getattr(args, "supplement_l1", None) is not None:
+            from .l1_supplement import SupplementResult
+
+            if not isinstance(verdict, SupplementResult):
+                verdict = SupplementResult("refused")
+            print(json.dumps(verdict.document(), ensure_ascii=True))
+            return verdict.exit_code
+
         # B2: PENDING guard before verdict_to_exit.
         if verdict == Verdict.PENDING:
             return _review_terminal_exit(EXIT_BUSY, verdict)
@@ -4825,6 +4844,30 @@ def _run(args, env, cwd: Path, *, audit_diagnostics=None) -> Verdict:
     # gate.yaml raw for BACKEND consumption; the review_focus read below is
     # gated separately by is_trusted_focus, independent of backend trust.
     cfgs, gate_data = _load_gate_backends(gate_yaml_path)
+    supplement_id = getattr(args, "supplement_l1", None)
+    prepare_supplement = getattr(args, "prepare_l1_supplement", False)
+    supplement_enabled = supplement_id is not None or prepare_supplement
+    if supplement_enabled:
+        from .l1_supplement import TOKEN_RE
+
+        _, extra_siblings = _load_gate_siblings(gate_yaml_path)
+        if (
+            not hasattr(os, "getuid")
+            or not has_backend_name
+            or cwd.resolve() != cwd
+            or resolve_mode(args.mode, env, sys.stdout.isatty()) is not Mode.LOCAL
+            or getattr(args, "outlet", None) != "subprocess"
+            or extra_siblings
+            or scope_ticket_directory is not None
+            or diagnostic_ticket_directory is not None
+            or getattr(args, "whole_file", None)
+            or getattr(args, "sandbox", False)
+            or _load_canary_config(args, gate_data) is not None
+            or (supplement_id is not None and (not TOKEN_RE.fullmatch(supplement_id) or report_file))
+        ):
+            raise CliError(
+                "L1 supplement requires ordinary POSIX LOCAL review with an explicit OpenAI backend and --outlet subprocess"
+            )
     if report_version in ("v2", "local-v1", "local-summary-v1", "ci-v1", "ci-summary-v1"):
         # Cross-repository dispatch reads siblings independently of backend trust.
         _, report_siblings = _load_gate_siblings(gate_yaml_path)
@@ -4862,6 +4905,8 @@ def _run(args, env, cwd: Path, *, audit_diagnostics=None) -> Verdict:
         kernel_cfg = validate_kernel_context(gate_data.get("kernel_context", {}))
     except ValueError as exc:
         raise CliError(str(exc)) from exc
+    if supplement_enabled and kernel_cfg.enabled:
+        raise CliError("L1 supplement does not support kernel context")
     kernel_root = resolve_workspace(cwd, env)
     kernel_empty_siblings = False
     if kernel_cfg.enabled:
@@ -4999,6 +5044,21 @@ def _run(args, env, cwd: Path, *, audit_diagnostics=None) -> Verdict:
             raise
 
     # outlet == "subprocess" (Outlet A): fall through to review pipeline
+    if supplement_enabled and (
+        outlet != "subprocess"
+        or backend.type != "api"
+        or backend.format != "openai"
+        or not backend.api_key_env
+        or backend.api_key_file
+    ):
+        raise CliError("L1 supplement requires a named OpenAI API backend using api_key_env")
+    if supplement_enabled and (
+        type(backend.openai_post_attempt_limit) is not int
+        or not 1 <= backend.openai_post_attempt_limit <= 3
+    ):
+        raise CliError(
+            "L1 supplement requires openai_post_attempt_limit=1, 2, or 3 to disable redirects"
+        )
 
     # Fast-fail: verify the selected backend's credentials are available
     # before entering the review state machine.  Without this, each of
@@ -5033,6 +5093,8 @@ def _run(args, env, cwd: Path, *, audit_diagnostics=None) -> Verdict:
     try:
         registry = _safe_load_registry(args.registry)
     except FileNotFoundError as exc:
+        if supplement_id is not None:
+            raise CliError("L1 supplement requires an existing tools registry") from None
         if is_default_registry:
             from .detect import detect_and_init
 
@@ -5045,6 +5107,8 @@ def _run(args, env, cwd: Path, *, audit_diagnostics=None) -> Verdict:
             ) from exc
 
     if registry == {} and is_default_registry:
+        if supplement_id is not None:
+            raise CliError("L1 supplement requires a nonempty tools registry")
         from .detect import detect_and_init
 
         detect_and_init(cwd, quiet=True)
@@ -5065,6 +5129,12 @@ def _run(args, env, cwd: Path, *, audit_diagnostics=None) -> Verdict:
             "baseline resolution failed: %s" % exc,
             remediation="Check that the ref exists: git rev-parse <ref>. Omit --baseline to skip delta.",
         ) from exc
+    if supplement_id is not None and resolved.target_kind == "WORKING" and not resolved.git_diff:
+        from .l1_supplement import SupplementResult
+
+        return SupplementResult("refused")
+    if supplement_enabled and (resolved.target_kind != "WORKING" or not resolved.git_diff):
+        raise CliError("L1 supplement requires a nonempty working-tree git diff")
     # Late-phase paths: extract from diff if user passed none.
     if not initial_paths:
         effective_paths = _paths(args, cwd, resolved=resolved)
@@ -5244,6 +5314,8 @@ def _run(args, env, cwd: Path, *, audit_diagnostics=None) -> Verdict:
     _kernel_source = KernelContextSource(kernel_root, kernel_cfg) if kernel_cfg.enabled else None
     _sources = [_graph_source, RemovedSymbolReaders(cwd), GitHistorySource(cwd)]
     if knowledge_enabled(cwd, gate_data=_trusted_ctx_gate):
+        if supplement_enabled:
+            raise CliError("L1 supplement does not support remote knowledge context")
         _sources.append(KnowledgeSource(client=knowledge_client, enabled=True))
     if _kernel_source is not None:
         _sources.append(_kernel_source)
@@ -5359,6 +5431,8 @@ def _run(args, env, cwd: Path, *, audit_diagnostics=None) -> Verdict:
         _context_sources_text if kernel_cfg.enabled else "",
         lens_text=_lens_text,
     )
+    if supplement_enabled and (engine_choice == "stub" or _l1_est_tokens > _group_budget):
+        raise CliError("L1 supplement requires the real ungrouped L1 review path")
     if _l1_est_tokens <= _group_budget:
         l1_provider = build_l1_provider(
             engine_choice,
@@ -5495,6 +5569,28 @@ def _run(args, env, cwd: Path, *, audit_diagnostics=None) -> Verdict:
                 pass_stagger_s=float(retry_cfg.get("l1_pass_stagger_s", 0.0) or 0.0),
                 review_lenses=review_lenses,
             )
+
+    if supplement_id is not None:
+        from .l1_supplement import Supplement, SupplementResult
+
+        try:
+            with ForgeLock(lock_path):
+                l1_provider.supplement = Supplement(
+                    cwd,
+                    supplement_id,
+                    resolved.git_diff,
+                    read_current_diff=lambda: (
+                        resolve_baseline(baseline_spec, head_spec, initial_paths, cwd).git_diff
+                    ),
+                )
+                return l1_provider()
+        except Exception:  # noqa: BLE001 - no raw diagnostic data from private origins
+            return SupplementResult("refused")
+    supplement_basis = [] if prepare_supplement else None
+    if prepare_supplement:
+        from .l1_supplement import OriginCapture
+
+        l1_provider.supplement_origin = OriginCapture()
 
     from .factories import _L1Call
     from .invocation_review import OrdinaryReviewAudit
@@ -5696,7 +5792,18 @@ def _run(args, env, cwd: Path, *, audit_diagnostics=None) -> Verdict:
                     else {}
                 ),
                 **({"invocation_audit": ordinary_audit} if ordinary_audit is not None else {}),
+                **({"supplement_basis": supplement_basis} if supplement_basis is not None else {}),
             )
+            if supplement_basis:
+                digest, snapshot, origin_state = supplement_basis[-1]
+                try:
+                    origin_id = l1_provider.supplement_origin.seal(
+                        cwd, resolved.git_diff, digest, snapshot, snapshot.receipt_digests, origin_state
+                    )
+                    if origin_id:
+                        print(f"code-forge: L1 supplement origin: {origin_id}", file=sys.stderr)
+                except Exception:  # noqa: BLE001, S110 - optional recording cannot alter review verdict
+                    pass
             # Keep advice and the final state reload in the same review lock.
             assertion_outcome = (
                 _run_test_assertion_phase(resolved.git_diff, backend)
@@ -5813,6 +5920,7 @@ def _run_hold_loop(
     local_summary: list[dict] | None = None,
     ci_summary_state: list[str] | None = None,
     ci_summary_receipts: list | None = None,
+    supplement_basis: list | None = None,
 ) -> Verdict:
     """HOLD-resume loop. Bounded by MAX_HOLD_CYCLES."""
     for _cycle in range(MAX_HOLD_CYCLES):
@@ -5884,7 +5992,9 @@ def _run_hold_loop(
             local_contract_sha256=local_contract_sha256,
             **(
                 {"capture_report_state": True}
-                if local_summary is not None or ci_summary_state is not None
+                if local_summary is not None
+                or ci_summary_state is not None
+                or supplement_basis is not None
                 else {}
             ),
             **({"invocation_audit": invocation_audit} if invocation_audit is not None else {}),
@@ -5928,6 +6038,11 @@ def _run_hold_loop(
                 cost_line += " (wall: %.1fs)" % (time.monotonic() - wall_t0)
             print(cost_line, file=sys.stderr)
         if verdict != Verdict.PENDING:
+            if supplement_basis is not None and verdict in L1_CHECKLIST_VERDICTS:
+                snapshot = sm.report_l1_receipts
+                digest = sm.host_attribution_state_sha256
+                if final_state is not None and final_state.verdict is verdict and snapshot and digest:
+                    supplement_basis.append((digest, snapshot, final_state))
             if ci_summary_state is not None and (
                 digest := getattr(sm, "host_attribution_state_sha256", None)
             ):

@@ -4849,8 +4849,16 @@ class StateMachine:
                     and set(written) == set(paths)
                 ):
                     statuses, report_rows = [], []
+                    bound_receipts = (
+                        {} if getattr(self.l1_provider, "supplement_origin", None) is not None else None
+                    )
                     for number, path in enumerate(paths, 1):
-                        receipt = json.loads(path.read_text(encoding="utf-8"))
+                        if bound_receipts is None:
+                            receipt = json.loads(path.read_text(encoding="utf-8"))
+                        else:
+                            raw = path.read_bytes()
+                            receipt = json.loads(raw.decode("utf-8"))
+                            bound_receipts[str(number)] = hashlib.sha256(raw).hexdigest()
                         if (
                             type(receipt) is not dict
                             or type(receipt.get("pass_status")) is not str
@@ -4868,6 +4876,10 @@ class StateMachine:
                         self.report_l1_receipts = capture_l1_receipts(
                             round_index + 1, self.source_hash, report_rows
                         )
+                        if self.report_l1_receipts is not None and bound_receipts is not None:
+                            self.report_l1_receipts = replace(
+                                self.report_l1_receipts, receipt_digests=bound_receipts
+                            )
             except (ValueError, OSError, RecursionError):
                 self._written_pass_outcomes = ()
 

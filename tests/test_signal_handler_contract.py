@@ -5,15 +5,12 @@ module, so the test reads that instead of guessing a closure cell.
 """
 
 import os
-import signal
 import subprocess
 import sys
 import textwrap
 from pathlib import Path
 
 import pytest
-
-import code_forge.llm_invoke as invoke
 
 
 _CHILD = textwrap.dedent("""
@@ -57,21 +54,37 @@ def test_handler_kills_then_forwards_in_a_fresh_process():
 
 
 def test_cleanup_handlers_attach_to_sigint_and_sigterm():
-    sigint = signal.getsignal(signal.SIGINT)
-    sigterm = signal.getsignal(signal.SIGTERM)
-    assert callable(sigint)
-    assert callable(sigterm)
-    assert sigint is not signal.SIG_DFL
-    assert sigterm is not signal.SIG_DFL
-    saved_int = invoke._original_sigint
-    saved_term = invoke._original_sigterm
-    assert saved_int is not None
-    assert saved_term is not None
-    invoke._install_signal_handlers()
-    assert invoke._original_sigint is saved_int
-    assert invoke._original_sigterm is saved_term
-    assert signal.getsignal(signal.SIGINT) is sigint
-    assert signal.getsignal(signal.SIGTERM) is sigterm
+    # Verify import-time registration before another test or runner plugin
+    # can change the parent interpreter's process-wide handlers.
+    source = Path(__file__).resolve().parents[1] / "src"
+    child = textwrap.dedent("""
+        import signal
+        import sys
+        sys.path.insert(0, sys.argv[1])
+        import code_forge.llm_invoke as invoke
+        sigint = signal.getsignal(signal.SIGINT)
+        sigterm = signal.getsignal(signal.SIGTERM)
+        assert callable(sigint)
+        assert callable(sigterm)
+        assert sigint is not signal.SIG_DFL
+        assert sigterm is not signal.SIG_DFL
+        saved_int = invoke._original_sigint
+        saved_term = invoke._original_sigterm
+        assert saved_int is not None
+        assert saved_term is not None
+        invoke._install_signal_handlers()
+        assert invoke._original_sigint is saved_int
+        assert invoke._original_sigterm is saved_term
+        assert signal.getsignal(signal.SIGINT) is sigint
+        assert signal.getsignal(signal.SIGTERM) is sigterm
+    """)
+    result = subprocess.run(
+        [sys.executable, "-I", "-B", "-c", child, str(source)],
+        capture_output=True,
+        text=True,
+        timeout=10,
+    )
+    assert result.returncode == 0, result.stderr
 
 
 _SRC = Path(__file__).resolve().parents[1] / "src"
