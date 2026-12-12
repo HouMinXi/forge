@@ -1654,7 +1654,8 @@ def _make_inprocess_result(
         "report_version=local-v1 or local-summary-v1 explicitly requests ordinary LOCAL review "
         "and an optional local_report; local-summary-v1 includes the structured review summary. "
         "include_runtime_identity=true reports the server and the actual review launcher separately. "
-        "Review child capture is POSIX-only; review_child is null on Windows or when unobserved."
+        "Review child capture is POSIX-only; review_child is null on Windows or when unobserved. "
+        "prepare_l1_supplement=true explicitly opts an ordinary LOCAL review into local supplement eligibility."
     ),
     annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=False),
 )
@@ -1673,8 +1674,13 @@ async def forge_review(
     timeout_s: _TimeoutSeconds | None = None,
     report_version: str = "v1",
     include_runtime_identity: bool = False,
+    prepare_l1_supplement: bool = False,
 ) -> CallToolResult:
     """Run forge review pipeline."""
+    if prepare_l1_supplement and (
+        not backend or committed or whole_file or canary or contract or focus or report_version == "v2"
+    ):
+        raise ToolError("prepare_l1_supplement requires ordinary LOCAL review with a named backend")
     if type(report_version) is not str or report_version not in ({"v1", "v2"} | LOCAL_REPORT_VERSIONS):
         raise ToolError("report_version must be v1, v2, local-v1, or local-summary-v1")
     if report_version == "v2" and (canary or whole_file):
@@ -1705,6 +1711,10 @@ async def forge_review(
     _validate_backend(backend, workspace)
 
     cli_args: list[str] = ["review", "--no-color"]
+    if prepare_l1_supplement:
+        cli_args.extend(["--outlet", "subprocess", "--prepare-l1-supplement"])
+        if report_version == "v1":
+            cli_args.extend(["--mode", "local"])
     if report_version == "v2":
         cli_args.extend(["--report-version", "v2", "--mode", "ci"])
     elif report_version in LOCAL_REPORT_VERSIONS:
@@ -1743,6 +1753,60 @@ async def forge_review(
         env=child_env,
         **({"timeout_s": timeout_s} if timeout_s is not None else {"idle_s": idle_s}),
     )
+
+
+@mcp.tool(
+    name="forge_supplement_l1",
+    description="Explicitly supplement one missing pass in an eligible local origin, at most one POST. Never grants review credit.",
+    annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=False),
+)
+async def forge_supplement_l1(
+    origin: str,
+    backend: str,
+    project_dir: str = "",
+    baseline: str = "",
+    head: str = "",
+    allow_main: bool = False,
+    ctx: Context = None,
+) -> CallToolResult:
+    from code_forge.l1_supplement import TOKEN_RE
+
+    if not TOKEN_RE.fullmatch(origin) or not backend:
+        raise ToolError("a valid local origin and named backend are required")
+    workspace = await _workspace_for(ctx, project_dir=project_dir)
+    _validate_backend(backend, workspace)
+    args = [
+        "review",
+        "--outlet",
+        "subprocess",
+        "--mode",
+        "local",
+        "--no-color",
+        "--backend",
+        backend,
+        "--supplement-l1",
+        origin,
+    ]
+    if allow_main:
+        args.append("--allow-main")
+    if baseline:
+        args.extend(["--baseline", baseline])
+    if head:
+        args.extend(["--head", head])
+    stdout, stderr, code = await _run_cli_simple(*args, workspace=workspace)
+    result = _make_simple_result(stdout, code, stderr)
+    try:
+        document = json.loads(stdout)
+    except (ValueError, RecursionError):
+        return result
+    if (
+        type(document) is dict
+        and document.keys() == {"l1Supplement", "pass", "unadjudicatedFindings", "reviewCredit"}
+        and document.get("l1Supplement") == {0: "received", 1: "outcome-unknown", 2: "refused"}.get(code)
+        and document["reviewCredit"] is False
+    ):
+        result.structuredContent["supplement"] = document
+    return result
 
 
 @mcp.tool(

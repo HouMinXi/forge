@@ -670,6 +670,15 @@ def build_l1_provider(
                 p + selection_line(pn) for p, (pn, _role) in zip(prompts, pass_configs, strict=True)
             ]
 
+        supplement = getattr(call, "supplement", None)
+        if supplement is not None:
+            return supplement.invoke(
+                dict(zip((name for name, _ in pass_configs), prompts, strict=True)), backend
+            )
+        origin = getattr(call, "supplement_origin", None)
+        if origin is not None and audit_round is not None:
+            origin.begin(audit_round.round_index + 1)
+
         # Resolve immutable pass views before staggering or concurrent work.
         pass_scopes = audit_round.l1_scopes(max_attempts) if audit_round is not None else None
 
@@ -684,6 +693,17 @@ def build_l1_provider(
         serial = is_cli or _serial_passes_requested()
 
         def _run_pass(idx):
+            if origin is not None and audit_round is not None:
+                from .invocation_send_audit import observe_original_send
+
+                token = observe_original_send.set(origin.observer(pass_configs[idx][0]))
+                try:
+                    return _invoke_pass(idx)
+                finally:
+                    observe_original_send.reset(token)
+            return _invoke_pass(idx)
+
+        def _invoke_pass(idx):
             # Serial passes have nothing to stagger. Parallel API passes share
             # one backend, so their starts are staggered -- when
             # retry.l1_pass_stagger_s is above its 0.0 default.

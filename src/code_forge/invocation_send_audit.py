@@ -8,6 +8,7 @@ redirect attempts requires a compatible v2 owner adapter.
 
 from __future__ import annotations
 
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 import hashlib
 import time
@@ -16,6 +17,8 @@ from typing import Any, Protocol
 
 from .invocation_redirect import _NoRedirect, open_with_redirects
 from .invocation_stream import CaptureUnavailable
+
+observe_original_send: ContextVar = ContextVar("observe_l1_supplement_origin", default=None)
 
 
 class SendLifecycleClosed(CaptureUnavailable):
@@ -340,6 +343,9 @@ class _SendOpener:
             # An opted-in send may not fall back to unrecorded I/O, even with
             # best-effort audit. No availability of the provider is inferred.
             raise CaptureUnavailable("audit_send_unavailable")
+        observer = observe_original_send.get()
+        if observer is not None and parent._opens == 0:
+            observer(parent.backend_name, request, parent.cause)
         parent._opens += 1
         if budget is not None:
             return budget.open(parent._transport, request, timeout=left)
