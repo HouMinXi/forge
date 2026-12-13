@@ -219,7 +219,12 @@ def expected_members(source):
                 and (
                     target.endswith(".py")
                     or target.startswith(("code_forge/skills/", "code_forge/rules/"))
-                    or target in {"code_forge/gate.schema.json", "code_forge/THIRD_PARTY_NOTICES.md"}
+                    or target
+                    in {
+                        "code_forge/change-analysis.schema.json",
+                        "code_forge/gate.schema.json",
+                        "code_forge/THIRD_PARTY_NOTICES.md",
+                    }
                 )
             )
         ):

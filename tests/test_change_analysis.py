@@ -1,0 +1,433 @@
+"""Exercise the version-bound producer with real Git objects and an offline backend."""
+
+from copy import deepcopy
+import json
+from pathlib import Path
+import sys
+from types import SimpleNamespace
+
+import pytest
+
+from code_forge import change_analysis as ca, cli
+from code_forge.disposition import Disposition
+from code_forge.state import Mode, State, StateFinding, Verdict, save_state
+from tests.test_change_analysis_export import git, repository, semantic_response
+
+
+@pytest.mark.parametrize("status", ["complete", "partial"])
+def test_published_examples_match_the_packaged_contract(status):
+    docs = Path(__file__).resolve().parents[1] / "docs"
+    example = json.loads((docs / "examples" / f"change-analysis-{status}.json").read_text())
+    validator = ca.schema_validator()
+    validator.check_schema(validator.schema)
+    assert validator.schema == json.loads((docs / "forge-change-analysis.schema.json").read_text())
+    errors = [error.message for error in validator.iter_errors(example)]
+    assert not errors, errors[:5]
+    assert example["status"] == status
+    assert bool(example["coverage"]["gaps"]) == (status == "partial")
+    assert {row["revision"] for row in example["evidence"]} == {
+        example["repository"]["baseline"],
+        example["repository"]["head"],
+    }
+    invalid = deepcopy(example)
+    del invalid["changes"][0]["impact_zh"]
+    assert not validator.is_valid(invalid)
+
+
+@pytest.mark.parametrize(
+    "message", ["", "serve now returns n + 9\n\nDetails in the second paragraph", "fix timeout"]
+)
+def test_declarations_and_dirty_files_cannot_replace_committed_source(tmp_path, message):
+    repo, base, _ = repository(tmp_path)
+    git(repo, "-c", "commit.gpgsign=false", "commit", "--amend", "--allow-empty-message", "-qm", message)
+    head = git(repo, "rev-parse", "HEAD")
+    (repo / "svc.py").write_text("raise Exception('not the reviewed file')\n")
+    packet = ca.collect_packet(repo, base, head, repository="fixture/repo")
+    assert packet["repository"] == {"name": "fixture/repo", "baseline": base, "head": head}
+    assert [e["excerpt"] for e in packet["evidence"] if e["kind"] == "declaration"] == (
+        [message] if message else []
+    )
+    sources = {e["revision"]: e for e in packet["evidence"] if e["kind"] == "source"}
+    assert set(sources) == {base, head}
+    for rev, expression in [(base, "n + 1"), (head, "n + 2")]:
+        row = sources[rev]
+        assert row["path"] == "svc.py"
+        assert (row["start_line"], row["end_line"]) == (1, 2)
+        assert row["excerpt"] == f"def serve(n):\n    return {expression}"
+
+
+@pytest.mark.parametrize("graph_error", [None, "index missing"])
+def test_source_search_reaches_callers_even_after_graph_failure(tmp_path, graph_error):
+    repo, base, _ = repository(tmp_path)
+    (repo / "web.py").write_text("import svc\n\ndef route():\n    return svc.serve(5)\n")
+    git(repo, "add", "web.py")
+    git(repo, "-c", "commit.gpgsign=false", "commit", "-qm", "caller")
+    head = git(repo, "rev-parse", "HEAD")
+    packet = ca.collect_packet(
+        repo, base, head, repository="fixture/repo", paths=["svc.py"], graph_error=graph_error
+    )
+    assert packet["excluded_paths"] == ["web.py"]
+    assert packet["scope_paths"] == ["svc.py"]
+    callers = [e for e in packet["evidence"] if e["path"] == "web.py"]
+    assert any(e["revision"] == head and "svc.serve(5)" in e["excerpt"] for e in callers)
+    if graph_error:
+        assert any(graph_error in g["reason_zh"] and g["paths"] == ["svc.py"] for g in packet["gaps"])
+    else:
+        assert not packet["gaps"]
+
+
+@pytest.mark.parametrize("selection", [[], ["not-changed"], ["../svc.py"], ["/svc.py"], ["*.py"]])
+def test_out_of_scope_selection_fails_before_model(tmp_path, monkeypatch, selection):
+    monkeypatch.setattr(ca, "llm_invoke", lambda *a, **k: pytest.fail("unexpected request"))
+    with pytest.raises(ca.AnalysisError, match="selection|relative"):
+        ca.analyse_changes(*repository(tmp_path), repository="sample", paths=selection, backend=object())
+
+
+@pytest.mark.parametrize(
+    "limits",
+    [
+        ca.Limits(file_bytes=20),
+        ca.Limits(source_bytes=30),
+        ca.Limits(search_hits=0),
+        ca.Limits(search_bytes=16),
+    ],
+)
+def test_bounds_remain_visible_in_final_report(tmp_path, monkeypatch, limits):
+    session = start(tmp_path, monkeypatch, limits=limits)
+    final = session.finalize(State(mode=Mode.CI, findings=[]))
+    assert final["status"] == "partial"
+    assert any(g["paths"] == ["svc.py"] and g["reason_zh"] for g in final["coverage"]["gaps"])
+
+
+def finding(key="current", disposition=Disposition.UNCERTAIN, severity=None):
+    return StateFinding(
+        id="l1-" + key,
+        fingerprint=key,
+        source="L1",
+        file="svc.py",
+        line_range=[2, 2],
+        description="increment contract",
+        disposition=disposition,
+        severity=severity,
+    )
+
+
+def start(tmp_path, monkeypatch, alter=None, **options):
+    def invoke(prompt, **kwargs):
+        data = json.loads(prompt.split("\nINPUT_JSON\n", 1)[1])
+        response = semantic_response(data["packet"], data["native_findings"])
+        if data["prior_analysis"] is not None and alter is not None:
+            alter(response)
+        return SimpleNamespace(content=response, duration_s=0.1, is_truncated=False)
+
+    monkeypatch.setattr(ca, "llm_invoke", invoke)
+    return ca.analyse_changes(
+        *repository(tmp_path), repository="fixture/repo", backend=object(), **options
+    )
+
+
+@pytest.mark.parametrize(
+    "field,value",
+    [
+        ("source_ids", ["previous-run"]),
+        ("change_ids", ["absent"]),
+        ("severity", "P0"),
+        ("disposition", "confirmed"),
+        ("evidence_mode", "runtime"),
+        ("evidence_ids", ["bad-id"]),
+        ("uncertainty_zh", ""),
+        ("attribution", "introduced"),
+        ("id", "C1"),
+    ],
+)
+def test_invalid_judgments_never_replace_native_records(tmp_path, monkeypatch, field, value):
+    session = start(tmp_path, monkeypatch, lambda v: v["issues"][0].update({field: value}))
+    state = State(mode=Mode.CI, findings=[finding()])
+    original = deepcopy(state.findings)
+    with pytest.raises(ca.AnalysisError):
+        session.finalize(state)
+    assert state.findings == original
+
+
+@pytest.mark.parametrize("attribution", ["introduced", "exposed", "preexisting_unrelated"])
+@pytest.mark.parametrize("reverse", [False, True])
+def test_non_unknown_attribution_requires_both_versions(tmp_path, monkeypatch, attribution, reverse):
+    def attribute(value):
+        issue = value["issues"][0]
+        before, after = issue["evidence_ids"]
+        if reverse:
+            before, after = after, before
+        issue.update(
+            attribution=attribution,
+            attribution_basis={
+                "reason_zh": "Compare the caller contract with the two return expressions",
+                "before_evidence_ids": [before],
+                "after_evidence_ids": [after],
+            },
+        )
+
+    session = start(tmp_path, monkeypatch, attribute)
+    state = State(mode=Mode.CI, findings=[finding()])
+    if reverse:
+        with pytest.raises(ca.AnalysisError, match="source version"):
+            session.finalize(state)
+    else:
+        report = session.finalize(state)
+        issue = report["issues"][0]
+        assert issue["attribution"] == attribution
+        assert issue["severity"] is None
+        assert issue["disposition"] == "uncertain"
+        assert {e["revision"] for e in report["evidence"]} == {
+            report["repository"]["baseline"],
+            report["repository"]["head"],
+        }
+
+
+@pytest.mark.parametrize("conflict", [False, True])
+def test_grouping_preserves_every_source_and_cannot_hide_conflicts(tmp_path, monkeypatch, conflict):
+    def group(value):
+        other = value["issues"].pop()
+        value["issues"][0]["source_ids"].extend(other["source_ids"])
+
+    session = start(tmp_path, monkeypatch, group)
+    state = State(
+        mode=Mode.CI, findings=[finding(), finding("other", severity="P1" if conflict else None)]
+    )
+    if conflict:
+        with pytest.raises(ca.AnalysisError, match="severity or disposition"):
+            session.finalize(state)
+    else:
+        assert session.finalize(state)["issues"][0]["source_ids"] == ["current", "other"]
+
+
+@pytest.mark.parametrize("fingerprints", [[""], [" "], ["same", "same"]])
+def test_missing_or_ambiguous_native_identity_is_not_silently_lost(tmp_path, monkeypatch, fingerprints):
+    session = start(tmp_path, monkeypatch)
+    with pytest.raises(ca.AnalysisError, match="ID missing or ambiguous"):
+        session.finalize(State(mode=Mode.CI, findings=[finding(x) for x in fingerprints]))
+
+
+@pytest.mark.parametrize(
+    "invalid",
+    [
+        "missing",
+        "gaps",
+        "basis",
+        "question",
+        "scope",
+        "catalogue",
+        "coverage",
+        "unicode",
+        "foreign",
+        "budget",
+    ],
+)
+def test_invalid_final_preserves_native_export_byte_for_byte(tmp_path, monkeypatch, capsys, invalid):
+    def alter(value):
+        if invalid == "missing":
+            value["issues"].clear()
+        elif invalid == "gaps":
+            value["gaps"] = None
+        elif invalid == "basis":
+            value["issues"][0]["attribution_basis"] = {"before_evidence_ids": ["not-supplied"]}
+        elif invalid == "question":
+            value["questions"] = [
+                {
+                    "id": "Q1",
+                    "issue_ids": ["I1"],
+                    "missing_fact_zh": "contract",
+                    "question_zh": "Is the increment intentional?",
+                    "answers": [{"answer_zh": answer, "effect_zh": "same"} for answer in ("yes", "no")],
+                }
+            ]
+        elif invalid == "unicode":
+            value["summary"]["impact_zh"] = "lone surrogate: \ud800"
+        elif invalid == "foreign":
+            value["changes"][0]["evidence"] = [{"kind": "runtime", "excerpt": "not from Git"}]
+        elif invalid == "budget":
+            value["summary"]["impact_zh"] = "x" * (1024 * 1024)
+        elif invalid == "scope":
+            value["analysed_paths"] = ["outside.py"]
+        elif invalid == "catalogue":
+            value["evidence"] = []
+        else:
+            value["analysed_paths"] = []
+
+    session = start(tmp_path, monkeypatch, alter)
+    state = State(mode=Mode.CI, verdict=Verdict.PENDING, findings=[finding()])
+    path = tmp_path / "state.json"
+    digest = save_state(state, path, capture_sha256=True)
+    cli._emit_ci_output(path, {})
+    ordinary = capsys.readouterr()
+    assert len(session.calls) == 1
+    cli._emit_ci_output(path, {}, change_analysis_session=session, summary_state_sha256=digest)
+    failed = capsys.readouterr()
+    assert len(session.calls) == 2
+    assert "change-analysis unavailable" in failed.err
+    assert failed.out == ordinary.out
+    run = json.loads(failed.out)["runs"][0]
+    assert "change_analysis" not in run.get("properties", {})
+    assert [r["ruleId"] for r in run["results"]] == ["current"]
+
+
+def test_missing_optional_dependency_fails_before_any_request(tmp_path, monkeypatch):
+    monkeypatch.setitem(sys.modules, "jsonschema", None)
+    monkeypatch.setattr(ca, "llm_invoke", lambda *a, **k: pytest.fail("unexpected request"))
+    args = cli._build_parser().parse_args(
+        [
+            "review",
+            "--change-analysis",
+            "fixture/repo",
+            "--report-version",
+            "v1",
+            "--mode",
+            "ci",
+            "--outlet",
+            "subprocess",
+            "--allow-main",
+        ]
+    )
+    with pytest.raises(cli.CliError, match=r"forge\[dev\]"):
+        cli._run(args, {}, tmp_path)
+
+
+def test_selection_prioritizes_changed_code_over_generic_methods(tmp_path):
+    repo, base, _ = repository(tmp_path)
+    (repo / "svc.py").write_text("# padding\n" * 600 + "def serve(n):\n    return n.strip().lower()\n")
+    (repo / "user.py").write_text("def main():\n    return serve('A')\n")
+    (repo / "other.py").write_text("a = b.strip()\n" * 180)
+    git(repo, "add", ".")
+    git(repo, "-c", "commit.gpgsign=false", "commit", "-qm", "consumer")
+    before = git(repo, "rev-parse", "HEAD")
+    (repo / "svc.py").write_text("# padding\n" * 600 + "def serve(n):\n    return n.strip().upper()\n")
+    git(repo, "-c", "commit.gpgsign=false", "commit", "-qam", "upper")
+    head = git(repo, "rev-parse", "HEAD")
+    packet = ca.collect_packet(
+        repo, before, head, repository="sample", limits=ca.Limits(source_bytes=4096)
+    )
+    rows = packet["evidence"]
+    assert any(
+        e["revision"] == before and e["end_line"] == 602 and ".lower()" in e["excerpt"] for e in rows
+    )
+    assert any(
+        e["revision"] == head and e["end_line"] == 602 and ".upper()" in e["excerpt"] for e in rows
+    )
+    assert any(e["path"] == "user.py" and "serve('A')" in e["excerpt"] for e in rows)
+    assert not any(e["path"] == "other.py" for e in rows)
+    assert base != before
+
+
+def test_changed_range_retains_prior_declarations_as_leads(tmp_path):
+    repo, base, first = repository(tmp_path)
+    git(repo, "-c", "commit.gpgsign=false", "commit", "--allow-empty", "-qm", "later")
+    packet = ca.collect_packet(repo, base, git(repo, "rev-parse", "HEAD"), repository="sample")
+    assert {"revision": first, "message": "change"} in packet["prior_declarations"]
+    assert [e["excerpt"] for e in packet["evidence"] if e["kind"] == "declaration"] == ["later"]
+
+
+@pytest.mark.parametrize(
+    "option,graph",
+    [
+        (False, "fail"),
+        (True, "fail"),
+        (True, "stale"),
+        (True, "ok"),
+        (True, "replaced"),
+        (True, "unbound"),
+    ],
+)
+def test_cli_connects_context_review_and_same_run_export(tmp_path, monkeypatch, capsys, option, graph):
+    from code_forge import backend, context_sources
+    from code_forge.backend import BackendConfig
+
+    repo, base, head = repository(tmp_path)
+    registry = tmp_path / "registry.yaml"
+    registry.write_text("tools: {}\n")
+    flags = ["--change-analysis", "fixture/repo"] if option else []
+    args = cli._build_parser().parse_args(
+        [
+            "review",
+            "--mode",
+            "ci",
+            "--report-version",
+            "v1",
+            "--outlet",
+            "subprocess",
+            "--allow-main",
+            "--backend",
+            "test",
+            "--registry",
+            str(registry),
+            "--baseline",
+            base,
+            "--head",
+            head,
+            *flags,
+        ]
+    )
+    requests = []
+
+    def invoke(prompt, **kwargs):
+        data = json.loads(prompt.split("\nINPUT_JSON\n", 1)[1])
+        requests.append(data)
+        response = semantic_response(data["packet"], data["native_findings"])
+        return SimpleNamespace(content=response, duration_s=0.1, is_truncated=False)
+
+    def graph_facts(*a, **kw):
+        if graph == "fail":
+            raise RuntimeError("unavailable")
+        return []
+
+    drafts = []
+
+    def provider(*a, **kwargs):
+        drafts.append(kwargs.get("change_analysis_text", ""))
+        return lambda: None
+
+    def review(machine):
+        assert len(requests) == int(option)
+        path = machine.cwd / ".code-forge" / "state.json"
+        if graph != "unbound":
+            machine._state = State(mode=Mode.CI, verdict=Verdict.PENDING, findings=[finding()])
+            machine._persist_state()
+        if graph in ("replaced", "unbound"):
+            save_state(State(mode=Mode.CI, verdict=Verdict.PENDING, findings=[finding("old")]), path)
+        return Verdict.PENDING
+
+    test_backend = BackendConfig(
+        name="test", type="api", format="openai", base_url="https://example.invalid", model="fixture"
+    )
+    monkeypatch.setenv("FORGE_CONFIG_DIR", str(tmp_path))
+    monkeypatch.setattr(backend, "resolve_backend", lambda *a, **kw: test_backend)
+    monkeypatch.setattr(cli, "_check_backend_credentials", lambda *a, **kw: None)
+    monkeypatch.setattr(
+        context_sources.GraphTriageSource,
+        "snapshot_sha",
+        lambda self: base if graph == "stale" else None,
+    )
+    monkeypatch.setattr(context_sources.GraphTriageSource, "facts", graph_facts)
+    monkeypatch.setattr(ca, "llm_invoke", invoke)
+    monkeypatch.setattr(cli, "build_l1_provider", provider)
+    monkeypatch.setattr(cli.StateMachine, "run", review)
+    monkeypatch.setattr(cli, "_run_test_assertion_review", lambda *a, **kw: [])
+    cli._run(args, {"FORGE_PROJECT_DIR": str(repo)}, repo)
+    captured = capsys.readouterr()
+    run = json.loads(captured.out)["runs"][0]
+    if graph in ("replaced", "unbound"):
+        assert len(requests) == 1
+        assert "change_analysis" not in run.get("properties", {})
+        assert "change-analysis unavailable" in captured.err
+        return
+    assert [r["ruleId"] for r in run["results"]] == ["current"]
+    if not option:
+        assert requests == [] and drafts == [""]
+        assert "change_analysis" not in run.get("properties", {})
+        return
+    assert len(requests) == 2
+    assert requests[0]["packet"] == requests[1]["packet"]
+    assert "Returns n + 2" in drafts[0]
+    analysis = run["properties"]["change_analysis"]
+    assert analysis["issues"][0]["source_ids"] == ["current"]
+    assert analysis["status"] == ("complete" if graph == "ok" else "partial")
+    if graph != "ok":
+        assert any("graph" in g["reason_zh"].lower() for g in analysis["coverage"]["gaps"])

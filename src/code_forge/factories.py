@@ -545,6 +545,7 @@ def build_l1_provider(
     pass_stagger_s: float = 0.0,
     review_lenses: bool = False,
     excerpt_allowance=None,
+    change_analysis_text: str = "",
 ) -> "_L1Call":
     """Build l1_provider. Returns (findings, excerpts, Usage, duration_s) 4-tuple.
 
@@ -656,6 +657,8 @@ def build_l1_provider(
             )
         if split_context:
             shared += "\n## Split Review Context\n" + split_context + "\n"
+        if change_analysis_text:
+            shared += "\n## Behaviour Under Review\n" + change_analysis_text + "\n"
         shared += annotated_diff
 
         prompts = [

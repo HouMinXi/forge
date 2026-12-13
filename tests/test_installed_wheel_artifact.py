@@ -122,10 +122,13 @@ def _unreviewed_ruff_pins(pinned):
 
 
 def test_closed_member_map_metadata_and_record_are_public_source_derived(gate, source):
+    schema = "code_forge/change-analysis.schema.json"
+    source["files"]["src/" + schema] = (ROOT / "src" / schema).read_bytes()
     members = gate.expected_members(source)
     assert [name for name, _, _ in members] == [
         "code_forge_launcher.py",
         "code_forge/__init__.py",
+        schema,
         "code_forge/gate.schema.json",
         "code_forge/skills/public/SKILL.md",
         gate.DIST_INFO + "/licenses/LICENSE",
@@ -148,6 +151,10 @@ def test_closed_member_map_metadata_and_record_are_public_source_derived(gate, s
     ]
     assert contents[gate.DIST_INFO + "/RECORD"].endswith((gate.DIST_INFO + "/RECORD,,\n").encode())
     assert all(CANARY.encode() not in data for _, data, _ in members)
+    assert contents[schema] == source["files"]["src/" + schema]
+    source["files"]["src/code_forge/other.schema.json"] = CANARY.encode()
+    with pytest.raises(ValueError, match="payload path"):
+        gate.expected_members(source)
 
 
 @pytest.mark.parametrize("timestamp", [STARTED, STARTED + 2, FINISHED])
