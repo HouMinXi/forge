@@ -65,3 +65,10 @@ test("commits and source paths fail closed",{skip:!repo},() => {
   a.throws(()=>packet(repo,"main",cases.initial.entry,[],manifest.vocabulary),/exact SHA/);
   a.throws(()=>packet(repo,cases.initial.sha,"../secrets.ts",[],manifest.vocabulary),/invalid source scope/);
 });
+test("effect in the guard's else arm is not a post-if action",() => {
+  a.deepEqual(rows("rec(); if(stop) { return; } else { send(); }"),[]);
+});
+test("effect after the whole if still pairs with the return",() => {
+  const result = rows("rec(); if(stop) { return; } else { observe(); } send();");
+  a.deepEqual(result.map(r=>r.order),["claim_guard_effect"]);
+});

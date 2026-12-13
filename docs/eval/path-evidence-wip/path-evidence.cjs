@@ -101,7 +101,7 @@ function extract(files, entry, spec) {
       if (ts.isBlock(s)) { for (const x of s.statements) visit(x,ctx); return; }
       if (ts.isIfStatement(s)) {
         const last = ts.isBlock(s.thenStatement) ? s.thenStatement.statements.at(-1) : s.thenStatement;
-        if (last && ts.isReturnStatement(last)) exits.push({ guard:s.expression, ret:last, ctx });
+        if (last && ts.isReturnStatement(last)) exits.push({ owner:s, guard:s.expression, ret:last, ctx });
         visit(s.thenStatement, {...ctx, branches:[...ctx.branches,[s, true]]});
         if (s.elseStatement) visit(s.elseStatement, {...ctx, branches:[...ctx.branches,[s,false]]});
         return;
@@ -146,7 +146,9 @@ function extract(files, entry, spec) {
     });
     if (claims.length * exits.length * effects.length > 25000) throw new Error("path search bound");
     for (const a of claims) for (const b of exits) for (const c of effects) {
-      if (!same(a.ctx.regions,b.ctx.regions) || !same(b.ctx.regions,c.ctx.regions) ||
+      // An action in either arm is not an action after the guard.
+      if (c.ctx.branches.some(([owner]) => owner===b.owner) ||
+          !same(a.ctx.regions,b.ctx.regions) || !same(b.ctx.regions,c.ctx.regions) ||
           !prefix(a.ctx.loops,b.ctx.loops) || !same(b.ctx.loops,c.ctx.loops) ||
           !compatible(a.ctx.branches,b.ctx.branches) || !compatible(b.ctx.branches,c.ctx.branches) ||
           !compatible(a.ctx.branches,c.ctx.branches) || b.ret.getEnd() >= c.call.getStart() ||

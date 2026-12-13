@@ -4,7 +4,7 @@
 
 ## 复跑
 
-需要 Node.js（本次为 24.22.3）、TypeScript 6.0.3，以及含有清单中 Git 对象的本机 OmniRoute。不会检出、安装依赖、运行 OmniRoute 或联网。
+需要 Node.js（本次为 24.22.3）、TypeScript 6.0.3，以及含有清单中 Git 对象的本机 OmniRoute。不会检出、安装依赖、运行 OmniRoute 或联网。冻结脚本需 Git 支持 `--attr-source`，在临时空仓库只读借用提交对象；属性取自冻结提交，不继承本机的 diff 排序。
 
 ```sh
 export OMNI_REPO="$HOME/code/OmniRoute"
@@ -13,6 +13,7 @@ node --test path-evidence.test.cjs
 node path-evidence.cjs "$OMNI_REPO" cases.json initial > initial.json
 node path-evidence.cjs "$OMNI_REPO" cases.json repair > repair.json
 sha256sum -c replay.sha256
+python3 test-freeze-holdouts.py
 python3 freeze-holdouts.py "$OMNI_REPO" > holdouts.replay.json
 cmp holdouts.json holdouts.replay.json
 ```
