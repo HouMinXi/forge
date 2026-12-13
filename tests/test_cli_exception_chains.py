@@ -1101,6 +1101,10 @@ async def test_mcp_local_summary_from_cli_state(pipeline, monkeypatch, queued, s
         paths.append(path)
         stdout, stderr = io.StringIO(), io.StringIO()
         with monkeypatch.context() as patch:
+            from code_forge.local_review_report import LOCAL_NEXT_ACTION_CAPTURE_ENV
+
+            assert kwargs["env"][LOCAL_NEXT_ACTION_CAPTURE_ENV] == str(path)
+            patch.setenv(LOCAL_NEXT_ACTION_CAPTURE_ENV, str(path))
             patch.setattr(sys, "argv", ["code-forge", *args, "--registry", "custom.yaml", "a.py"])
             with redirect_stdout(stdout), redirect_stderr(stderr):
                 exit_code = cli.main()
@@ -1153,6 +1157,7 @@ async def test_mcp_local_summary_from_cli_state(pipeline, monkeypatch, queued, s
             assert report["summary"] is None
         else:
             assert report["summary"]["confirmedCodeFindingRecords"] == 1
+            assert report["summary"]["l1NextAction"] == "fresh-review-for-new-verdict"
             assert report["summary"]["l1RerunChecklist"] == {
                 "cycle": 4,
                 "retainedPasses": ["adversarial"],

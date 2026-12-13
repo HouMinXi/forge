@@ -7,6 +7,8 @@ import re
 from .state import PassOutcome, State, Verdict, _PASS_NAMES
 
 L1_CHECKLIST_VERDICTS = frozenset({Verdict.FAIL, Verdict.ESCALATED})
+L1_RECOVERY_FRESH_REVIEW = "fresh-review-for-new-verdict"
+L1_RECOVERY_SUPPLEMENT = "manual-supplement-candidate-only"
 
 _MISSING = frozenset({"timeout", "error", "schema_fail", "incomplete"})
 _REASON = "verified-resume-identity-unavailable"

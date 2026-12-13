@@ -77,7 +77,7 @@ from .machine import StateMachine, TimeoutBreaker
 from .mode_resolver import resolve_mode
 from .mutation_findings import is_mutation_diagnostic, is_mutation_survivor
 from .registry import load_registry
-from .review_recovery import L1_CHECKLIST_VERDICTS
+from .review_recovery import L1_CHECKLIST_VERDICTS, L1_RECOVERY_FRESH_REVIEW, L1_RECOVERY_SUPPLEMENT
 from .source import compute_source_hash
 from .state import Mode, Verdict, load_state as _load_state
 
@@ -5870,9 +5870,27 @@ def _run(args, env, cwd: Path, *, audit_diagnostics=None) -> Verdict:
                 if report_version in ("local-v1", "local-summary-v1") and verdict is not Verdict.PENDING:
                     # Detach counts before another review can replace state.
                     # Publication still waits for successful audit finalization.
+                    summary = local_summary[0] if local_summary else None
+                    from .local_review_report import LOCAL_NEXT_ACTION_CAPTURE_ENV
+
+                    if (
+                        report_version == "local-summary-v1"
+                        and summary
+                        and "l1RerunChecklist" in summary
+                        and report_file is not None
+                        and env.get(LOCAL_NEXT_ACTION_CAPTURE_ENV) == str(report_file)
+                    ):
+                        summary = {
+                            **summary,
+                            "l1NextAction": (
+                                L1_RECOVERY_SUPPLEMENT
+                                if l1_supplement_origin_issued
+                                else L1_RECOVERY_FRESH_REVIEW
+                            ),
+                        }
                     report_payload = (
                         _local_review_report_counts(state_path, verdict, host_attribution),
-                        local_summary[0] if local_summary else None,
+                        summary,
                     )
     except BaseException as exc:  # noqa: BLE001 - retain original primary during cleanup
         primary = exc
