@@ -1,0 +1,21 @@
+{
+  "vocabulary": {
+    "property": "decision",
+    "value": "dispatched",
+    "effect": "handleSingleModel"
+  },
+  "cases": {
+    "initial": {
+      "sha": "7c7b7af439b959418bf4f7d0377d8d516e416fce",
+      "entry": "open-sse/services/combo/roundRobinCombo.ts",
+      "support": []
+    },
+    "repair": {
+      "sha": "aed73870314cbbe783364fbec6da8883a1b88061",
+      "entry": "open-sse/services/combo/roundRobinCombo.ts",
+      "support": [
+        "open-sse/services/combo/roundRobinTrace.ts"
+      ]
+    }
+  }
+}
