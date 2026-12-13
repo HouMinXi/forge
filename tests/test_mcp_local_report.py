@@ -424,3 +424,47 @@ def test_mcp_rerun_checklist_requires_failed_or_escalated_verdict(verdict, accep
             assert report is None
     finally:
         cap.close()
+
+    for action, action_ok in (
+        ("fresh-review-for-new-verdict", True),
+        ("manual-supplement-candidate-only", True),
+        ("resume-verdict", False),
+        (True, False),
+    ):
+        cap = LocalReportCapture("local-summary-v1")
+        try:
+            candidate = {**summary, "l1NextAction": action}
+            publish_review_report_file(
+                cap.path, "local-summary-v1", Mode.LOCAL, verdict, None, summary=candidate
+            )
+            actual = cap.read(verdict.value)
+            assert (actual is not None) is (accepted and action_ok)
+            if actual is not None:
+                assert actual["summary"] == candidate
+        finally:
+            cap.close()
+
+    for candidate in (
+        {
+            k: v
+            for k, v in {**summary, "l1NextAction": "fresh-review-for-new-verdict"}.items()
+            if k != "l1RerunChecklist"
+        },
+        {
+            **summary,
+            "l1RerunChecklist": {
+                **summary["l1RerunChecklist"],
+                "retainedPasses": ["qodo"],
+                "missingPasses": {"expert": "timeout", "adversarial": "error"},
+            },
+            "l1NextAction": "manual-supplement-candidate-only",
+        },
+    ):
+        cap = LocalReportCapture("local-summary-v1")
+        try:
+            publish_review_report_file(
+                cap.path, "local-summary-v1", Mode.LOCAL, verdict, None, summary=candidate
+            )
+            assert cap.read(verdict.value) is None
+        finally:
+            cap.close()

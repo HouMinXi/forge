@@ -1101,6 +1101,10 @@ async def test_mcp_local_summary_from_cli_state(pipeline, monkeypatch, queued, s
         paths.append(path)
         stdout, stderr = io.StringIO(), io.StringIO()
         with monkeypatch.context() as patch:
+            from code_forge.local_review_report import LOCAL_NEXT_ACTION_CAPTURE_ENV
+
+            assert kwargs["env"][LOCAL_NEXT_ACTION_CAPTURE_ENV] == str(path)
+            patch.setenv(LOCAL_NEXT_ACTION_CAPTURE_ENV, str(path))
             patch.setattr(sys, "argv", ["code-forge", *args, "--registry", "custom.yaml", "a.py"])
             with redirect_stdout(stdout), redirect_stderr(stderr):
                 exit_code = cli.main()
@@ -1153,6 +1157,7 @@ async def test_mcp_local_summary_from_cli_state(pipeline, monkeypatch, queued, s
             assert report["summary"] is None
         else:
             assert report["summary"]["confirmedCodeFindingRecords"] == 1
+            assert report["summary"]["l1NextAction"] == "fresh-review-for-new-verdict"
             assert report["summary"]["l1RerunChecklist"] == {
                 "cycle": 4,
                 "retainedPasses": ["adversarial"],
@@ -1167,3 +1172,105 @@ async def test_mcp_local_summary_from_cli_state(pipeline, monkeypatch, queued, s
                 "qodo": "check-output-budget",
                 "expert": "cause-unknown",
             }
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="supplement preparation requires POSIX")
+@pytest.mark.asyncio
+@pytest.mark.parametrize("queued", [False, True], ids=["direct", "queued"])
+async def test_mcp_local_summary_with_issued_origin(tmp_path, queued):
+    """Exercise the real CLI origin writer and both MCP delivery paths."""
+    import asyncio
+    import shlex
+    import sqlite3
+    import threading
+    from contextlib import closing
+    from datetime import timedelta
+    from http.server import ThreadingHTTPServer
+    from pathlib import Path
+
+    from mcp import ClientSession, StdioServerParameters
+    from mcp.client.stdio import stdio_client
+
+    from scripts.check_l1_supplement import ORIGIN, Recorder, setup
+
+    source = Path(__file__).parents[1] / "src"
+    bindir = tmp_path / "bin"
+    bindir.mkdir()
+    launcher = bindir / "code-forge"
+    launcher.write_text(
+        "#!/bin/sh\n"
+        f"exec env PYTHONPATH={shlex.quote(str(source))} "
+        f'{shlex.quote(sys.executable)} -m code_forge "$@"\n'
+    )
+    launcher.chmod(0o700)
+
+    recorder = Recorder()
+    name = "prepared"
+    with ThreadingHTTPServer(("127.0.0.1", 0), recorder.handler()) as httpd:
+        thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+        thread.start()
+        try:
+            cwd, env = setup(tmp_path, name, bindir, httpd.server_port)
+            args = ["-m", "code_forge.mcp_server"]
+            if queued:
+                # Force the real background dispatch without a long sleep.
+                args = [
+                    "-c",
+                    "from functools import partial;"
+                    "from code_forge import mcp_server as s;"
+                    "s._run_cli_budgeted = partial(s._run_cli_budgeted, budget=0);"
+                    "s.main()",
+                ]
+            params = StdioServerParameters(
+                command=sys.executable, args=args, env={**env, "PYTHONPATH": str(source)}, cwd=str(cwd)
+            )
+            async with (
+                stdio_client(params, errlog=sys.stderr) as (reader, writer),
+                ClientSession(reader, writer, read_timeout_seconds=timedelta(seconds=30)) as session,
+            ):
+                await session.initialize()
+                response = await session.call_tool(
+                    "forge_review",
+                    {
+                        "project_dir": str(cwd),
+                        "backend": "fixture",
+                        "allow_main": True,
+                        "report_version": "local-summary-v1",
+                        "prepare_l1_supplement": True,
+                        "timeout_s": 25,
+                    },
+                )
+                assert not response.isError, response.content
+                result = response.structuredContent
+                if queued:
+                    job_id = result["job_id"]
+                    async with asyncio.timeout(25):
+                        while True:
+                            response = await session.call_tool("forge_job_status", {"job_id": job_id})
+                            assert not response.isError, response.content
+                            if response.structuredContent["result"] is not None:
+                                result = response.structuredContent["result"]
+                                break
+                            await asyncio.sleep(0.05)
+                else:
+                    assert "job_id" not in result
+                assert (result["verdict"], result["exit_code"]) == ("FAIL", 1)
+                origins = ORIGIN.findall(result["output"])
+                registry = (
+                    Path(env["XDG_STATE_HOME"]) / "code-forge" / "l1-supplements-v1" / "local.sqlite3"
+                )
+                with closing(sqlite3.connect(f"{registry.as_uri()}?mode=ro", uri=True)) as db:
+                    grants = db.execute("SELECT id, spent FROM grants").fetchall()
+                assert len(grants) == 1
+                assert len(origins) == 1 and grants == [(origins[0], 0)]
+                summary = result["local_report"]["summary"]
+                assert summary.get("l1NextAction") == "manual-supplement-candidate-only"
+                assert summary["l1RerunChecklist"]["selectiveRerun"] == "not-authorized"
+                with recorder.mutex:
+                    requests = sorted(lane for lane, _ in recorder.calls[name])
+                # Three L1 calls and the existing test-assertion request; no supplement POST.
+                assert requests == ["adversarial", "expert", "qodo", "unexpected"]
+        finally:
+            httpd.shutdown()
+            thread.join(timeout=5)
+        assert not thread.is_alive()
