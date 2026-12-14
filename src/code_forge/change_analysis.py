@@ -49,7 +49,15 @@ def schema_validator():
 
 def _git(repo, args, limit, timeout=30, allowed=(0,)):
     """Bound acquired output before decoding, including a noisy Git search."""
-    command = ["git", "--no-pager", "--literal-pathspecs", "-C", str(repo), *args]
+    command = [
+        "git",
+        "--no-replace-objects",
+        "--no-pager",
+        "--literal-pathspecs",
+        "-C",
+        str(repo),
+        *args,
+    ]
     try:
         with subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL) as proc:
             timer = threading.Timer(timeout, proc.kill)

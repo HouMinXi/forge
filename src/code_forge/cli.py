@@ -5228,7 +5228,13 @@ def _run(args, env, cwd: Path, *, audit_diagnostics=None) -> Verdict:
     baseline_spec, head_spec = _build_baseline_specs(args, cwd, warn=warn)
     initial_paths = _paths(args, cwd, resolved=None)
     try:
-        resolved = resolve_baseline(baseline_spec, head_spec, initial_paths, cwd)
+        resolved = resolve_baseline(
+            baseline_spec,
+            head_spec,
+            initial_paths,
+            cwd,
+            **({"original_objects": True} if analysis_requested else {}),
+        )
     except BaselineResolutionError as exc:
         raise CliError(
             "baseline resolution failed: %s" % exc,
@@ -6203,6 +6209,8 @@ def _run_hold_loop(
             digest := getattr(sm, "host_attribution_state_sha256", None)
         ):
             ci_summary_state.append(digest)
+            if verdict != Verdict.PENDING and ci_summary_receipts is not None:
+                ci_summary_receipts.append(getattr(sm, "report_l1_receipts", None))
         if verdict != Verdict.PENDING:
             if supplement_basis is not None and verdict in L1_CHECKLIST_VERDICTS:
                 snapshot = sm.report_l1_receipts

@@ -181,7 +181,7 @@ def is_git_repo(cwd: Path) -> bool:
         return False
 
 
-def resolve_git_ref(ref: str, cwd: Path) -> str:
+def resolve_git_ref(ref: str, cwd: Path, *, original_objects: bool = False) -> str:
     """B1 fix: validate that a git ref exists; return its resolved sha.
 
     Raises:
@@ -190,7 +190,13 @@ def resolve_git_ref(ref: str, cwd: Path) -> str:
     from .errors import BaselineResolutionError
 
     result = subprocess.run(
-        ["git", "rev-parse", "--verify", ref + "^{commit}"],
+        [
+            "git",
+            *(["--no-replace-objects"] if original_objects else []),
+            "rev-parse",
+            "--verify",
+            ref + "^{commit}",
+        ],
         cwd=cwd,
         capture_output=True,
         text=True,
@@ -268,10 +274,16 @@ def write_tree(cwd: Path) -> str | None:
     return result.stdout.strip() or None
 
 
-def tree_of(ref: str, cwd: Path) -> str | None:
+def tree_of(ref: str, cwd: Path, *, original_objects: bool = False) -> str | None:
     """Tree object a commit expression points at, or None."""
     result = subprocess.run(
-        ["git", "rev-parse", "--verify", ref + "^{tree}"],
+        [
+            "git",
+            *(["--no-replace-objects"] if original_objects else []),
+            "rev-parse",
+            "--verify",
+            ref + "^{tree}",
+        ],
         cwd=cwd,
         capture_output=True,
         text=True,
@@ -361,6 +373,8 @@ def git_diff(
     head_ref: str,
     paths: list[Path],
     repo_root: Path,
+    *,
+    original_objects: bool = False,
 ) -> str:
     """Standard `git diff <baseline_ref> <head_ref> -- <paths>`.
 
@@ -374,6 +388,7 @@ def git_diff(
 
     cmd = [
         "git",
+        *(["--no-replace-objects"] if original_objects else []),
         "diff",
         *_MACHINE_DIFF_OPTIONS,
         baseline_ref,
