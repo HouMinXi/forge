@@ -1,4 +1,4 @@
-// Usage: FORGE_TYPESCRIPT="$HOME/code/OmniRoute/node_modules/typescript" node forge-673-development-control.cjs "$HOME/code/OmniRoute"
+// Usage: FORGE_TYPESCRIPT="$HOME/code/OmniRoute/node_modules/typescript" node development-control.cjs "$HOME/code/OmniRoute"
 // Executes only the exact retry-loop slices from two local Git objects, with an in-memory request stub.
 // Not a whole application integration test or a blind holdout. The initial red is expected.
 "use strict";
@@ -42,6 +42,8 @@ async function run(spec, limit) {
   const result=await new vm.Script(compiled.outputText,{filename:spec.name}).runInContext(context,{timeout:1500});
   return {result,events};
 }
+// A pending Promise alone does not keep Node alive. Fail unless every control completes.
+process.exitCode=1;
 (async()=>{
   for (const spec of cases) {
     const actual=await run(spec,0);
@@ -64,4 +66,5 @@ async function run(spec, limit) {
     console.log(spec.name, spec.sha, verdict, JSON.stringify(actual), "positive-control",JSON.stringify(healthy));
   }
   assert.equal(executions,2);
+  process.exitCode=0;
 })().catch(e=>{console.error(e);process.exitCode=1;});
