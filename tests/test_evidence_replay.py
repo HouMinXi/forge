@@ -1,0 +1,228 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Run the standalone replay against host-generated capture fixtures."""
+
+import json
+from pathlib import Path
+import runpy
+import shutil
+import subprocess
+import sys
+
+import pytest
+
+from code_forge.evidence_replay import _candidate, _strict, digest, json_bytes, replay
+
+_REPO = Path(__file__).resolve().parents[1]
+
+
+@pytest.fixture(scope="module")
+def captures(tmp_path_factory):
+    root = tmp_path_factory.mktemp("evidence-replay") / "capture"
+    producer = runpy.run_path(str(_REPO / "docs/eval/evidence-replay/capture_fixture.py"))
+    repository = producer["capture_pair"](root, checkout=_REPO)
+    return root, repository
+
+
+def read(path):
+    return json.loads(path.read_bytes())
+
+
+def write(path, value):
+    path.write_bytes(json_bytes(value))
+
+
+def edit_ref(item, data, *, sha="sha256", size="bytes"):
+    current = digest(data)
+    item[sha], item[size] = current["sha256"], current["bytes"]
+
+
+def resave_manifest(root, value):
+    write(root / "manifest.json", value)
+
+
+def replace_bound_body(root, raw):
+    # Explicitly constructs a separate synthetic malformed envelope control.
+    # Wrong-attempt controls never rewrite or replace this binding.
+    (root / "reply.utf8").write_bytes(raw)
+    binding_file = root / "attempt-binding.json"
+    binding = read(binding_file)
+    binding["files"]["reply.utf8"] = digest(raw)
+    write(binding_file, binding)
+    m = read(root / "manifest.json")
+    edit_ref(m["response"], raw)
+    edit_ref(m["host_binding"], binding_file.read_bytes(), sha="record_sha256", size="record_bytes")
+    resave_manifest(root, m)
+
+
+def test_host_replay_and_cli_are_repeatable(captures):
+    root, repo = captures
+    app = [sys.executable, "-m", "code_forge.evidence_replay", str(root / "run-1"), str(repo)]
+    before = {p: digest(p.read_bytes()) for p in root.rglob("*") if p.is_file()}
+    one, two = (subprocess.run(app, capture_output=True, check=False) for _ in range(2))
+    assert one.returncode == two.returncode == 3
+    assert one.stdout == two.stdout
+    report = json.loads(one.stdout)
+    assert report["review_credit"] is False and report["original_pass"] == "incomplete"
+    assert report["status"] == "processed"
+    assert [(c["index"], c["status"]) for c in report["candidates"]] == [
+        (0, "pending_semantic_review"),
+        (1, "rejected"),
+    ]
+    second = replay(root / "run-2", repo)
+    assert second["candidates"][0]["id"] != report["candidates"][0]["id"]
+    assert {p: digest(p.read_bytes()) for p in root.rglob("*") if p.is_file()} == before
+
+
+@pytest.mark.parametrize(
+    ("file", "section", "sha", "size"),
+    [
+        ("reply.utf8", "response", "sha256", "bytes"),
+        ("pass-validation.json", "original_pass", "diagnostic_sha256", "diagnostic_bytes"),
+    ],
+)
+def test_recomputed_outer_index_cannot_rebind_a_different_attempt(
+    captures, tmp_path, file, section, sha, size
+):
+    root, repo = captures
+    copied = shutil.copytree(root / "run-1", tmp_path / "copy")
+    binding = (copied / "attempt-binding.json").read_bytes()
+    alternate = (root / "run-2" / file).read_bytes()
+    assert alternate != (copied / file).read_bytes()
+    (copied / file).write_bytes(alternate)
+    m = read(copied / "manifest.json")
+    edit_ref(m[section], alternate, sha=sha, size=size)
+    resave_manifest(copied, m)
+    assert (copied / "attempt-binding.json").read_bytes() == binding
+    report = replay(copied, repo)
+    assert report["status"] == "rejected" and report["candidates"] == [] and not report["review_credit"]
+
+
+def test_missing_binding_is_unavailable(captures, tmp_path):
+    root, repo = captures
+    copied = shutil.copytree(root / "run-1", tmp_path / "copy")
+    (copied / "attempt-binding.json").unlink()
+    assert replay(copied, repo)["status"] == "unavailable"
+
+
+def test_symlink_rejected_even_when_bytes_match(captures, tmp_path):
+    root, repo = captures
+    copied = shutil.copytree(root / "run-1", tmp_path / "copy")
+    (copied / "reply.utf8").unlink()
+    (copied / "reply.utf8").symlink_to(root / "run-1" / "reply.utf8")
+    assert replay(copied, repo)["status"] == "rejected"
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [
+        b'{"findings": [], "extra": NaN}',
+        b'{"findings": [], "extra": 1e999}',
+        b'{"findings": [], "extra": {"x": 1, "x": 2}}',
+        b'{"findings": [], "extra": "\\ud800"}',
+        b'{"findings":[}',
+    ],
+)
+def test_bad_envelope_rejected_even_with_matching_binding(captures, tmp_path, raw):
+    root, repo = captures
+    copied = shutil.copytree(root / "run-1", tmp_path / "copy")
+    replace_bound_body(copied, raw)
+    report = replay(copied, repo)
+    assert report["status"] == "rejected" and report["candidates"] == []
+
+
+def test_candidate_anchors_and_byte_sensitive_evidence():
+    capture = {"run_id": "r", "call_id": "c", "pass_name": "qodo", "attempt_index": 1}
+    row = {
+        "file": "x.py",
+        "line": 1,
+        "severity": "P2",
+        "description": "Fixture",
+        "excerpt": "\ufeffvalue\t \r\nunchanged",
+    }
+    source = {"x.py": ["\ufeffvalue\t \r", "unchanged"]}
+    added = {("x.py", 1): "\ufeffvalue\t "}
+    assert _candidate(row, 0, capture, source, added)["status"] == "pending_semantic_review"
+    for wrong in ("value\t \r\nunchanged", "\ufeffvalue\t \nunchanged", "\ufeffvalue\t\r\nunchanged"):
+        assert (
+            _candidate(row | {"excerpt": wrong}, 0, capture, source, added)["reason"] == "quote_mismatch"
+        )
+    for line in (True, 1.0, 0, -1):
+        assert _candidate(row | {"line": line}, 0, capture, source, added)["status"] == "rejected"
+    assert _candidate(row | {"line": 2}, 0, capture, source, added)["reason"] == "anchor_not_added"
+    assert (
+        _candidate(row, 0, capture, source, added)["id"]
+        != _candidate(row, 1, capture, source, added)["id"]
+    )
+
+
+def test_depth_bound():
+    with pytest.raises(ValueError):
+        _strict(b"[" * 270 + b"0" + b"]" * 270)
+
+
+def _rebind_fixture_copy(root, paths, manifest):
+    binding_file = root / "attempt-binding.json"
+    binding = read(binding_file)
+    for path in paths:
+        binding["files"][path] = digest((root / path).read_bytes())
+    write(binding_file, binding)
+    edit_ref(
+        manifest["host_binding"], binding_file.read_bytes(), sha="record_sha256", size="record_bytes"
+    )
+    resave_manifest(root, manifest)
+
+
+def test_prompt_must_match_the_actual_frozen_diff_render(captures, tmp_path):
+    root, repo = captures
+    copied = shutil.copytree(root / "run-1", tmp_path / "copy")
+    manifest = read(copied / "manifest.json")
+    prompt = (copied / "prompt.utf8").read_bytes().replace(b"+value", b"+other")
+    assert prompt != (copied / "prompt.utf8").read_bytes()
+    (copied / "prompt.utf8").write_bytes(prompt)
+    req_file = copied / "request.json"
+    req = read(req_file)
+    req["prompt"] = digest(prompt)
+    write(req_file, req)
+    edit_ref(manifest["request"], prompt, sha="prompt_sha256", size="prompt_bytes")
+    edit_ref(manifest["request"], req_file.read_bytes(), sha="record_sha256", size="record_bytes")
+    _rebind_fixture_copy(copied, ("request.json", "prompt.utf8"), manifest)
+    assert replay(copied, repo)["status"] == "rejected"
+
+
+def test_completed_pass_never_emits_recovered_candidates(captures, tmp_path):
+    root, repo = captures
+    copied = shutil.copytree(root / "run-1", tmp_path / "copy")
+    manifest = read(copied / "manifest.json")
+    diag_path = copied / "pass-validation.json"
+    diag = read(diag_path) | {"integrity": "complete", "rejection_code": None}
+    write(diag_path, diag)
+    manifest["original_pass"].update(integrity="complete", rejection_code=None)
+    edit_ref(
+        manifest["original_pass"],
+        diag_path.read_bytes(),
+        sha="diagnostic_sha256",
+        size="diagnostic_bytes",
+    )
+    _rebind_fixture_copy(copied, ("pass-validation.json",), manifest)
+    assert replay(copied, repo) == {
+        "schema_version": "forge-offline-candidate-sidecar-v1",
+        "review_credit": False,
+        "status": "not_applicable",
+        "original_pass": "complete",
+        "candidates": [],
+    }
+
+
+def test_replay_ignores_changed_worktree_and_local_diff_config(captures):
+    root, repo = captures
+    bundle = root / "run-1"
+    expected = replay(bundle, repo)
+    file = repo / "control.txt"
+    before = file.read_bytes()
+    try:
+        file.write_bytes(b"dirty checkout: not the captured commit\n")
+        subprocess.run(["git", "-C", str(repo), "config", "diff.noprefix", "true"], check=True)
+        assert replay(bundle, repo) == expected
+    finally:
+        file.write_bytes(before)
+        subprocess.run(["git", "-C", str(repo), "config", "--unset", "diff.noprefix"], check=True)

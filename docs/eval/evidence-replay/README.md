@@ -1,0 +1,36 @@
+# Evidence-preserving replay (offline fixture profile)
+
+From an isolated Forge checkout, with its test environment installed:
+
+```sh
+export PYTHONPATH="$PWD/src:$PWD" PYTHONDONTWRITEBYTECODE=1
+scratch=$(mktemp -d)
+python docs/eval/evidence-replay/capture_fixture.py "$scratch/fixture"
+python -m code_forge.evidence_replay "$scratch/fixture/run-1" "$scratch/fixture/source"
+python -m pytest -q tests/test_evidence_replay.py
+```
+
+The replay command returns **3** for a processed sidecar (including
+`not_applicable`) and **2** for rejected/unavailable. Neither is a Forge review
+verdict. It prints the sidecar to stdout, creates no receipt, and does not
+write to the source repository or input bundle. Save its stdout to a separate
+location, never to an input path. No production CLI hooks or model work are
+enabled.
+
+The fixture launches real L1, native invocation audit and the physical receipt
+writer, with a fake nonstreaming OpenAI transport, stub falsification, and
+empty test gate configuration. It requires exactly one initial Qodo attempt,
+checks its exact retained wire and the original rejected content beside the
+pass diagnostic, and writes a private host binding. Correction traffic is not
+combined with the original. The replay accepts this registered fixture adapter
+only. The format detects mismatched files, not coordinated rewrites; it doesn't
+qualify legacy attempted/ artifacts, other transports, or untrusted producers.
+
+This first profile uses SHA-1 commits, one explicit literal regular UTF-8 file,
+a fixed Git diff and the ordinary annotation renderer without lens selection.
+Only candidate quotes starting at their exact added anchor are supported.
+The source split is LF-only; CR, BOM and tabs are not normalized, and context
+lines can follow the anchor. IDs use the host capture identity and original
+zero-based candidate index. The fixture's synthetic finding is not a real
+defect claim or recall result. The broader capture and source shapes in the
+spec are not silently accepted.
