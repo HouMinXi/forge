@@ -30,7 +30,9 @@ This first profile uses SHA-1 commits, one explicit literal regular UTF-8 file,
 a fixed Git diff and the ordinary annotation renderer without lens selection.
 Only candidate quotes starting at their exact added anchor are supported.
 The source split is LF-only; CR, BOM and tabs are not normalized, and context
-lines can follow the anchor. IDs use the host capture identity and original
+lines can follow the anchor. An explicit final LF must exist in the source;
+it terminates the last quoted line without adding a coordinate. A real blank
+line has its own terminator. The excerpt may omit its last line terminator. IDs use the host capture identity and original
 zero-based candidate index. The fixture's synthetic finding is not a real
 defect claim or recall result. The broader capture and source shapes in the
 spec are not silently accepted.

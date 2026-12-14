@@ -12,7 +12,7 @@ import sys
 import pytest
 
 from code_forge import evidence_replay
-from code_forge.evidence_replay import _candidate, _strict, digest, json_bytes, replay
+from code_forge.evidence_replay import _candidate, _lf_lines, _strict, digest, json_bytes, replay
 
 _REPO = Path(__file__).resolve().parents[1]
 
@@ -145,7 +145,7 @@ def test_candidate_anchors_and_byte_sensitive_evidence():
         "description": "Fixture",
         "excerpt": "\ufeffvalue\t \r\nunchanged",
     }
-    source = {"x.py": ("a" * 40, ["\ufeffvalue\t \r", "unchanged"])}
+    source = {"x.py": ("a" * 40, _lf_lines("\ufeffvalue\t \r\nunchanged"))}
     added = {("x.py", 1): "\ufeffvalue\t "}
     accepted = _candidate(row, 0, capture, source, added)
     assert accepted["status"] == "pending_semantic_review"
@@ -300,3 +300,47 @@ def test_git_diff_output_overflow_fails_closed_and_reaps(captures, monkeypatch, 
     assert len(injected) == 1 and injected[0].returncode == -signal.SIGKILL
     assert report["status"] == "unavailable"
     assert report["candidates"] == [] and report["review_credit"] is False
+
+
+def test_host_replay_final_lf_does_not_add_a_source_line(captures, tmp_path):
+    root, repo = captures
+    copied = shutil.copytree(root / "run-1", tmp_path / "copy")
+    reply = read(copied / "reply.utf8")
+    head_bytes = (repo / "control.txt").read_bytes()
+    excerpt = reply["findings"][0]["excerpt"]
+    assert head_bytes == (excerpt + "\n").encode()
+    reply["findings"][0]["excerpt"] = excerpt + "\n"
+    replace_bound_body(copied, json_bytes(reply))
+    report = replay(copied, repo)
+    accepted, rejected = report["candidates"]
+    assert accepted["status"] == "pending_semantic_review"
+    assert accepted["line"] == accepted["end_line"] == 1
+    assert accepted["quote_sha256"] == digest(head_bytes)["sha256"]
+    assert rejected["status"] == "rejected"
+    assert report["original_pass"] == "incomplete" and report["review_credit"] is False
+
+    reply["findings"][0]["excerpt"] += "\n"
+    replace_bound_body(copied, json_bytes(reply))
+    assert replay(copied, repo)["candidates"][0]["reason"] == "quote_mismatch"
+
+
+@pytest.mark.parametrize(
+    ("source", "quote", "end"),
+    [
+        pytest.param("value\n", "value\n", 1, id="terminated"),
+        pytest.param("value\n\n", "value\n\n", 2, id="real-blank-line"),
+        pytest.param("value\n \n", "value\n \n", 2, id="real-whitespace-line"),
+        pytest.param("value\n", "value\n\n", None, id="phantom-blank-line"),
+        pytest.param("value", "value", 1, id="unterminated"),
+        pytest.param("value", "value\n", None, id="invented-terminator"),
+    ],
+)
+def test_candidate_quote_final_line_contract(source, quote, end):
+    capture = {"run_id": "r", "call_id": "c", "pass_name": "qodo", "attempt_index": 1}
+    finding = {"file": "x.py", "line": 1, "severity": "P2", "description": "Fixture", "excerpt": quote}
+    row = _candidate(finding, 0, capture, {"x.py": ("a" * 40, _lf_lines(source))}, {("x.py", 1)})
+    if end is None:
+        assert row["status"] == "rejected" and row["reason"] == "quote_mismatch"
+        assert "end_line" not in row
+    else:
+        assert row["status"] == "pending_semantic_review" and row["end_line"] == end

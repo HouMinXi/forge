@@ -178,6 +178,12 @@ def _blob(repo, rev, path, *, missing=False):
     return mode, oid, data
 
 
+def _lf_lines(text):
+    # Keep real terminators. A terminal separator does not start a new line.
+    parts = text.split("\n")
+    return [part + "\n" for part in parts[:-1]] + ([parts[-1]] if parts[-1] else [])
+
+
 def _subject(repo, spec, patch_raw):
     _fields(spec, "repository_id object_format base_commit base_tree head_commit head_tree patch files")
     if spec["object_format"] != "sha1" or spec["repository_id"] != "fixture/evidence-replay":
@@ -246,7 +252,7 @@ def _subject(repo, spec, patch_raw):
         if rebuilt != patch_raw:
             raise ValueError("patch mismatch")
     # Split only on LF. A coordinate quote keeps CR, tabs, spaces, and BOM.
-    return {path: (ho, data.decode("utf-8").split("\n"))}
+    return {path: (ho, _lf_lines(data.decode("utf-8")))}
 
 
 def _validate(dirfd, repo):
@@ -368,19 +374,21 @@ def _candidate(finding, index, capture, source, added):
             and description.strip()
         ):
             blob, material = source.get(path, (None, []))
-            quoted = quote.split("\n")
+            end_line = line - 1 + len(_lf_lines(quote))
+            actual = "".join(material[line - 1 : end_line])
+            matches = actual == quote or (not quote.endswith("\n") and actual == quote + "\n")
             # First-phase profile accepts exact quotes beginning at the anchor.
             # No shift, fallback, or end-of-line normalization.
             if (path, line) not in added:
                 reason = "anchor_not_added"
-            elif material[line - 1 : line - 1 + len(quoted)] != quoted:
+            elif not matches:
                 reason = "quote_mismatch"
             else:
                 return row | {
                     "status": "pending_semantic_review",
                     "file": path,
                     "line": line,
-                    "end_line": line + len(quoted) - 1,
+                    "end_line": end_line,
                     "head_blob": blob,
                     "quote_sha256": digest(quote.encode("utf-8"))["sha256"],
                     "finding": {"severity": severity, "description": description},
