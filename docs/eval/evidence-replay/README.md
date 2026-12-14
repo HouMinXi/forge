@@ -1,7 +1,11 @@
 # Evidence-preserving replay (offline fixture profile)
 
 From a clean, isolated Forge checkout, with its test environment installed.
-The fixture verifies the collector, fixture helper and loaded Forge modules
+Run the fixture as a standalone command in a fresh Python process. Its
+launcher refuses already-imported producer modules and redirects cache reads
+to a new empty directory before importing Forge, with bytecode writes disabled.
+It does not clear or modify the checkout's caches. The fixture verifies the
+launcher, collector, fixture helper and loaded Forge modules
 against that checkout's committed bytes before and after capture, and writes
 completion metadata only after rechecking the same HEAD. This binds ordinary
 local captures; it is not a signature or protection against a compromised interpreter.

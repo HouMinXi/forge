@@ -3,7 +3,6 @@
 
 import json
 from pathlib import Path
-import runpy
 import shutil
 import signal
 import subprocess
@@ -20,9 +19,9 @@ _REPO = Path(__file__).resolve().parents[1]
 @pytest.fixture(scope="module")
 def captures(tmp_path_factory):
     root = tmp_path_factory.mktemp("evidence-replay") / "capture"
-    producer = runpy.run_path(str(_REPO / "docs/eval/evidence-replay/capture_fixture.py"))
-    repository = producer["capture_pair"](root, checkout=_REPO)
-    return root, repository
+    result = _run_capture(_REPO, root, _REPO / "src", _REPO)
+    assert result.returncode == 0, result.stderr.decode()
+    return root, root / "source"
 
 
 def read(path):
@@ -410,3 +409,76 @@ def test_missing_completion_marker_is_unavailable(captures, tmp_path, record):
     report = replay(copied, repo)
     assert report["status"] == "unavailable"
     assert report["candidates"] == [] and report["review_credit"] is False
+
+
+def test_capture_ignores_existing_bytecode_cache(tmp_path):
+    import os
+
+    source = _REPO / "src/code_forge/evidence_replay.py"
+    old_cache = tmp_path / "existing-cache"
+    events = tmp_path / "reads.log"
+    hook = tmp_path / "sitecustomize.py"
+    hook.write_text(
+        "import os, sys\n"
+        "def watch(event, args):\n"
+        "    if event == 'open' and isinstance(args[0], str):\n"
+        "        path = args[0]\n"
+        "        if path == os.environ['PROBE_SOURCE'] or (\n"
+        "            path.startswith(os.environ['PROBE_OLD_CACHE'] + '/')\n"
+        "            and 'code_forge/evidence_replay.' in path and path.endswith('.pyc')\n"
+        "        ):\n"
+        "            with open(os.environ['PROBE_EVENTS'], 'a') as log:\n"
+        "                log.write(path + '\\n')\n"
+        "sys.addaudithook(watch)\n"
+    )
+    env = os.environ | {
+        "PYTHONPATH": os.pathsep.join(map(str, (tmp_path, _REPO / "src", _REPO))),
+        "PYTHONPYCACHEPREFIX": str(old_cache),
+        "PYTHONDONTWRITEBYTECODE": "1",
+        "PROBE_SOURCE": str(source),
+        "PROBE_OLD_CACHE": str(old_cache),
+        "PROBE_EVENTS": str(events),
+    }
+    # Populate an ordinary, valid cache; no modified bytecode is needed to
+    # observe whether the collector reads a pre-existing cache.
+    subprocess.run([sys.executable, "-m", "py_compile", str(source)], env=env, check=True, timeout=10)
+    assert len(list(old_cache.rglob("evidence_replay.*.pyc"))) == 1
+    events.unlink(missing_ok=True)
+    output = tmp_path / "capture"
+    script = _REPO / "docs/eval/evidence-replay/capture_fixture.py"
+    result = subprocess.run(
+        [sys.executable, str(script), str(output)],
+        env=env,
+        cwd=_REPO,
+        capture_output=True,
+        check=False,
+        timeout=25,
+    )
+    assert result.returncode == 0, result.stderr.decode()
+    observed = events.read_text().splitlines()
+    assert str(source) in observed
+    assert not any(path.endswith(".pyc") for path in observed)
+    assert read(output / "run-1" / "manifest.json")["capture"]["complete"] is True
+
+
+def test_capture_refuses_preloaded_forge(tmp_path):
+    import os
+
+    output = tmp_path / "capture"
+    script = _REPO / "docs/eval/evidence-replay/capture_fixture.py"
+    env = os.environ | {
+        "PYTHONPATH": os.pathsep.join(map(str, (_REPO / "src", _REPO))),
+        "PYTHONDONTWRITEBYTECODE": "1",
+    }
+    command = "import code_forge, runpy, sys; path = sys.argv.pop(1); runpy.run_path(path, run_name='__main__')"
+    result = subprocess.run(
+        [sys.executable, "-c", command, str(script), str(output)],
+        env=env,
+        cwd=_REPO,
+        capture_output=True,
+        check=False,
+        timeout=25,
+    )
+    assert result.returncode != 0
+    assert b"producer modules already imported" in result.stderr
+    assert not output.exists()
