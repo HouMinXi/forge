@@ -10,9 +10,11 @@ import math
 import os
 from pathlib import Path
 import re
+import selectors
 import stat
 import subprocess
 import tempfile
+from time import monotonic
 
 from .candidate_replay import _freeze_patch
 from .diff import annotated_diff_prompt_block
@@ -22,6 +24,10 @@ SCHEMA = "forge-offline-candidate-input-v1"
 PROFILE = "forge-annotated-myers-u3-v1"
 ADAPTER = {"adapter_id": "fixture-host", "adapter_version": "1"}
 _LIMIT = 2 * 1024 * 1024
+_GIT_METADATA_LIMIT = 4096
+_GIT_STDERR_LIMIT = 16 * 1024
+_GIT_BLOB_LIMIT = 128 * 1024
+_GIT_TIMEOUT = 5
 _NAMES = ("subject.patch", "request.json", "prompt.utf8", "reply.utf8", "pass-validation.json")
 _ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}")
 _OID = re.compile(r"[0-9a-f]{40}")
@@ -99,7 +105,7 @@ def _safe_path(path):
     )
 
 
-def _git(repo, *args):
+def _git(repo, *args, stdout_limit=_GIT_METADATA_LIMIT):
     env = {key: value for key, value in os.environ.items() if not key.startswith("GIT_")}
     env.update(
         GIT_NO_LAZY_FETCH="1",
@@ -111,10 +117,41 @@ def _git(repo, *args):
         GIT_ALLOW_PROTOCOL="",
         LC_ALL="C",
     )
+    deadline = monotonic() + _GIT_TIMEOUT
+    command = ["git", "-C", str(repo), *args]
     try:
-        return subprocess.run(
-            ["git", "-C", str(repo), *args], env=env, check=True, capture_output=True, timeout=5
-        ).stdout
+        with subprocess.Popen(
+            command, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE
+        ) as process:
+            try:
+                with selectors.DefaultSelector() as pipes:
+                    pipes.register(process.stdout, selectors.EVENT_READ, "stdout")
+                    pipes.register(process.stderr, selectors.EVENT_READ, "stderr")
+                    stdout = bytearray()
+                    stderr_left = _GIT_STDERR_LIMIT
+                    while pipes.get_map():
+                        remaining = deadline - monotonic()
+                        if remaining <= 0:
+                            raise Unavailable("git output timed out")
+                        for key, _ in pipes.select(remaining):
+                            is_stdout = key.data == "stdout"
+                            left = stdout_limit - len(stdout) if is_stdout else stderr_left
+                            chunk = os.read(key.fd, min(65536, left + 1))
+                            if not chunk:
+                                pipes.unregister(key.fd)
+                            elif len(chunk) > left:
+                                raise Unavailable("git output exceeds fixture profile")
+                            elif is_stdout:
+                                stdout.extend(chunk)
+                            else:
+                                stderr_left -= len(chunk)
+                if process.wait(timeout=max(0, deadline - monotonic())):
+                    raise Unavailable("git objects unavailable")
+                return bytes(stdout)
+            finally:
+                if process.poll() is None:
+                    process.kill()
+                process.wait()
     except (OSError, subprocess.SubprocessError) as exc:
         raise Unavailable("git objects unavailable") from exc
 
@@ -129,9 +166,9 @@ def _blob(repo, rev, path, *, missing=False):
     mode, kind, oid = meta.decode("ascii").split()
     if name.decode("utf-8") != path or mode not in ("100644", "100755") or kind != "blob":
         raise Unavailable("unsupported file type")
-    if int(_git(repo, "cat-file", "-s", oid)) > 128 * 1024:
+    if int(_git(repo, "cat-file", "-s", oid)) > _GIT_BLOB_LIMIT:
         raise Unavailable("blob exceeds fixture profile")
-    data = _git(repo, "cat-file", "blob", oid)
+    data = _git(repo, "cat-file", "blob", oid, stdout_limit=_GIT_BLOB_LIMIT)
     if b"\0" in data:
         raise Unavailable("binary source")
     try:
@@ -204,11 +241,12 @@ def _subject(repo, spec, patch_raw):
             head,
             "--",
             path,
+            stdout_limit=_LIMIT,
         )
         if rebuilt != patch_raw:
             raise ValueError("patch mismatch")
     # Split only on LF. A coordinate quote keeps CR, tabs, spaces, and BOM.
-    return {path: data.decode("utf-8").split("\n")}
+    return {path: (ho, data.decode("utf-8").split("\n"))}
 
 
 def _validate(dirfd, repo):
@@ -311,7 +349,8 @@ def _validate(dirfd, repo):
 
 
 def _candidate(finding, index, capture, source, added):
-    row = {"index": index}
+    identity = [capture[k] for k in ("run_id", "call_id", "pass_name", "attempt_index")]
+    row = {"index": index, "id": digest(json_bytes([SCHEMA, *identity, index]))["sha256"]}
     reason = "invalid_candidate"
     if type(finding) is dict:
         path, line, quote = (finding.get(k) for k in ("file", "line", "excerpt"))
@@ -328,7 +367,7 @@ def _candidate(finding, index, capture, source, added):
             and 0 < len(description) <= 8192
             and description.strip()
         ):
-            material = source.get(path, [])
+            blob, material = source.get(path, (None, []))
             quoted = quote.split("\n")
             # First-phase profile accepts exact quotes beginning at the anchor.
             # No shift, fallback, or end-of-line normalization.
@@ -337,12 +376,12 @@ def _candidate(finding, index, capture, source, added):
             elif material[line - 1 : line - 1 + len(quoted)] != quoted:
                 reason = "quote_mismatch"
             else:
-                identity = [capture[k] for k in ("run_id", "call_id", "pass_name", "attempt_index")]
                 return row | {
-                    "id": digest(json_bytes([SCHEMA, *identity, index]))["sha256"],
                     "status": "pending_semantic_review",
                     "file": path,
                     "line": line,
+                    "end_line": line + len(quoted) - 1,
+                    "head_blob": blob,
                     "quote_sha256": digest(quote.encode("utf-8"))["sha256"],
                     "finding": {"severity": severity, "description": description},
                 }

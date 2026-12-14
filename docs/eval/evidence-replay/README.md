@@ -34,3 +34,15 @@ lines can follow the anchor. IDs use the host capture identity and original
 zero-based candidate index. The fixture's synthetic finding is not a real
 defect claim or recall result. The broader capture and source shapes in the
 spec are not silently accepted.
+
+Both accepted and rejected entries have an ID derived from the bound physical
+attempt and original index. Accepted entries include the head blob OID and the
+inclusive quote end line. Timeout, truncation, and unknown diagnostic reasons
+produce no candidates. Replay bounds Git stdout by operation (4 KiB metadata,
+128 KiB per blob, 2 MiB patch), discards at most 16 KiB of stderr, and terminates
+and reaps a child on overflow or timeout.
+
+Default-path control: run the existing L1 and Outlet C prompt-identity tests,
+CLI phase-1 and Outlet C CLI tests, MCP server tests, and the round and T34
+round-gate tests on both revisions. These exercise the existing contracts, not
+a production integration of this replay command.

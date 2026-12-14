@@ -5,11 +5,13 @@ import json
 from pathlib import Path
 import runpy
 import shutil
+import signal
 import subprocess
 import sys
 
 import pytest
 
+from code_forge import evidence_replay
 from code_forge.evidence_replay import _candidate, _strict, digest, json_bytes, replay
 
 _REPO = Path(__file__).resolve().parents[1]
@@ -69,7 +71,11 @@ def test_host_replay_and_cli_are_repeatable(captures):
         (1, "rejected"),
     ]
     second = replay(root / "run-2", repo)
-    assert second["candidates"][0]["id"] != report["candidates"][0]["id"]
+    assert len({c["id"] for r in (report, second) for c in r["candidates"]}) == 4
+    first = report["candidates"][0]
+    subject = read(root / "run-1" / "manifest.json")["subject"]
+    assert first["head_blob"] == subject["files"][0]["head_blob"]
+    assert first["end_line"] >= first["line"]
     assert {p: digest(p.read_bytes()) for p in root.rglob("*") if p.is_file()} == before
 
 
@@ -139,9 +145,12 @@ def test_candidate_anchors_and_byte_sensitive_evidence():
         "description": "Fixture",
         "excerpt": "\ufeffvalue\t \r\nunchanged",
     }
-    source = {"x.py": ["\ufeffvalue\t \r", "unchanged"]}
+    source = {"x.py": ("a" * 40, ["\ufeffvalue\t \r", "unchanged"])}
     added = {("x.py", 1): "\ufeffvalue\t "}
-    assert _candidate(row, 0, capture, source, added)["status"] == "pending_semantic_review"
+    accepted = _candidate(row, 0, capture, source, added)
+    assert accepted["status"] == "pending_semantic_review"
+    assert accepted["end_line"] == 2 and accepted["head_blob"] == "a" * 40
+    assert _candidate(None, 0, capture, source, added)["id"] == accepted["id"]
     for wrong in ("value\t \r\nunchanged", "\ufeffvalue\t \nunchanged", "\ufeffvalue\t\r\nunchanged"):
         assert (
             _candidate(row | {"excerpt": wrong}, 0, capture, source, added)["reason"] == "quote_mismatch"
@@ -226,3 +235,68 @@ def test_replay_ignores_changed_worktree_and_local_diff_config(captures):
     finally:
         file.write_bytes(before)
         subprocess.run(["git", "-C", str(repo), "config", "--unset", "diff.noprefix"], check=True)
+
+
+@pytest.mark.parametrize("reason", ["timeout", "truncated", "unknown_disposition"])
+def test_non_quote_failure_never_recovers_same_bound_candidates(captures, tmp_path, reason):
+    root, repo = captures
+    origin = root / "run-1"
+    assert replay(origin, repo)["candidates"][0]["status"] == "pending_semantic_review"
+    copied = shutil.copytree(origin, tmp_path / "copy")
+    manifest = read(copied / "manifest.json")
+    diag_path = copied / "pass-validation.json"
+    write(diag_path, read(diag_path) | {"rejection_code": reason})
+    manifest["original_pass"]["rejection_code"] = reason
+    edit_ref(
+        manifest["original_pass"],
+        diag_path.read_bytes(),
+        sha="diagnostic_sha256",
+        size="diagnostic_bytes",
+    )
+    _rebind_fixture_copy(copied, ("pass-validation.json",), manifest)
+    assert (copied / "reply.utf8").read_bytes() == (origin / "reply.utf8").read_bytes()
+    assert replay(copied, repo) == {
+        "schema_version": "forge-offline-candidate-sidecar-v1",
+        "review_credit": False,
+        "status": "unavailable",
+        "reason": "capture_or_profile_unavailable",
+        "candidates": [],
+    }
+
+
+@pytest.mark.parametrize(("fd", "size"), [(1, 2 * 1024 * 1024 + 1), (2, 16 * 1024 + 1)])
+def test_git_diff_output_overflow_fails_closed_and_reaps(captures, monkeypatch, fd, size):
+    root, repo = captures
+    spawn = subprocess.Popen
+    injected = []
+    errors = []
+    git = evidence_replay._git
+
+    def start(command, **kwargs):
+        if "diff" not in command:
+            return spawn(command, **kwargs)
+        # A fast producer that overflows a pipe and then stays alive; an
+        # ordinary timeout must not be what rejects the capture.
+        command = [
+            sys.executable,
+            "-c",
+            f"import os,time; os.write({fd}, b'x' * {size}); time.sleep(30)",
+        ]
+        process = spawn(command, **kwargs)
+        injected.append(process)
+        return process
+
+    def observe(*args, **kwargs):
+        try:
+            return git(*args, **kwargs)
+        except evidence_replay.Unavailable as exc:
+            errors.append(str(exc))
+            raise
+
+    monkeypatch.setattr(evidence_replay.subprocess, "Popen", start)
+    monkeypatch.setattr(evidence_replay, "_git", observe)
+    report = replay(root / "run-1", repo)
+    assert errors == ["git output exceeds fixture profile"]
+    assert len(injected) == 1 and injected[0].returncode == -signal.SIGKILL
+    assert report["status"] == "unavailable"
+    assert report["candidates"] == [] and report["review_credit"] is False
