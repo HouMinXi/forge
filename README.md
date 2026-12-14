@@ -634,12 +634,12 @@ For running this gate in CI rather than as a local hook, see
    still runs the configured tests from the working tree. Use compatible test
    tools. For example, `pytest` 9.2.0 works with `mutmut` 3.8.1.
 
-   Upgrading the tool does not update installed hooks. Inspect and back up
-   `pre-commit` and `commit-msg` before you reinstall. A reinstall keeps
-   `.code-forge-backup` files but drops the calls to them. If your hooks
-   call those backups, keep the calls and update the checks manually instead.
-   For unmodified hooks without chains, rerun `code-forge install-hooks` and
-   check the result with `code-forge doctor`.
+   Upgrading the tool does not update installed hooks. Rerun
+   `code-forge install-hooks` to update them. Reinstall preserves existing
+   `pre-commit` and `commit-msg` backup calls when it recognizes the Forge
+   chain. If either chain is ambiguous, the installer leaves both hooks
+   untouched; inspect the hook and backup before retrying. Check the result
+   with `code-forge doctor`.
 
 3. If you set `git config core.hooksPath`, the installer refuses to write there.
    With `code-forge` on the command search path, put these checks last in the

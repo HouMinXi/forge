@@ -298,6 +298,59 @@ class TestInstallHookChain:
         # Backup should still contain original content
         assert "echo original" in backup_path.read_text()
 
+    @staticmethod
+    def _repo_with_two_hooks(tmp_path, monkeypatch):
+        monkeypatch.setenv("GIT_CEILING_DIRECTORIES", str(tmp_path.parent), prepend=os.pathsep)
+        monkeypatch.setenv("GIT_CONFIG_GLOBAL", os.devnull)
+        monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
+        subprocess.run(["git", "init", "-q"], cwd=tmp_path, check=True)
+        hooks = tmp_path / ".git" / "hooks"
+        for name in ("pre-commit", "commit-msg"):
+            hook = hooks / name
+            hook.write_text(f"#!/bin/sh\nprintf '%s\\n' {name} >> hook-calls\n")
+            hook.chmod(0o700)
+        stub = tmp_path / "forge-stub"
+        stub.write_text("#!/bin/sh\nexit 0\n")
+        stub.chmod(0o700)
+        monkeypatch.setattr("code_forge.install_hooks.resolve_forge_path", lambda: str(stub))
+        return hooks
+
+    def test_reinstall_runs_both_existing_hook_chains(self, tmp_path, monkeypatch):
+        hooks = self._repo_with_two_hooks(tmp_path, monkeypatch)
+        p = tmp_path / "app.py"
+        p.write_text("value = 1\n")
+        subprocess.run(["git", "add", "--", "app.py"], cwd=tmp_path, check=True)
+        message = tmp_path / "message"
+        message.write_text("Update the app\n")
+        assert run_install_hooks(cwd=tmp_path) == EXIT_PASS
+        backups = {path: path.read_bytes() for path in hooks.glob("*.code-forge-backup")}
+        assert len(backups) == 2
+        assert run_install_hooks(cwd=tmp_path) == EXIT_PASS
+        subprocess.run([hooks / "pre-commit"], cwd=tmp_path, check=True)
+        subprocess.run([hooks / "commit-msg", message], cwd=tmp_path, check=True)
+        assert (tmp_path / "hook-calls").read_text().splitlines() == ["pre-commit", "commit-msg"]
+        assert all(path.read_bytes() == data for path, data in backups.items())
+
+    @pytest.mark.parametrize("ambiguity", ["orphaned-backup", "missing-backup", "custom-with-backup"])
+    def test_reinstall_preflights_both_hooks_before_writing(
+        self, tmp_path, monkeypatch, capsys, ambiguity
+    ):
+        hooks = self._repo_with_two_hooks(tmp_path, monkeypatch)
+        assert run_install_hooks(cwd=tmp_path) == EXIT_PASS
+        commit_msg = hooks / "commit-msg"
+        backup = hooks / "commit-msg.code-forge-backup"
+        if ambiguity == "orphaned-backup":
+            commit_msg.write_text(commit_msg.read_text().replace(f'"{backup}" "$1" || exit 1\n', ""))
+            assert backup.name not in commit_msg.read_text()
+        elif ambiguity == "missing-backup":
+            backup.unlink()
+        else:
+            commit_msg.write_text("#!/bin/sh\nexit 0\n")
+        before = {p.name: (p.read_bytes(), p.stat().st_mode) for p in hooks.iterdir()}
+        assert run_install_hooks(cwd=tmp_path) == EXIT_FAIL
+        assert "commit-msg" in capsys.readouterr().err
+        assert {p.name: (p.read_bytes(), p.stat().st_mode) for p in hooks.iterdir()} == before
+
 
 class TestNonForgeHookWithBackup:
     """Block when backup exists and hook_path is non-forge (ambiguous state)."""

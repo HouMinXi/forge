@@ -774,6 +774,52 @@ def ensure_claude_worktree_hook(cwd: Path) -> None:
         raise
 
 
+class _HookUpgrade(NamedTuple):
+    path: Path
+    chain: Path | None
+    move_existing: bool
+
+
+def _plan_hook_upgrade(hooks_dir: Path, name: str) -> _HookUpgrade:
+    """Preserve an existing generated chain, never guess from a backup alone."""
+    path = hooks_dir / name
+    backup = hooks_dir / f"{name}.code-forge-backup"
+
+    def ambiguous(reason: str) -> ValueError:
+        return ValueError(f"{name}: {reason}; inspect the hook and backup before reinstalling")
+
+    if path.is_symlink() or backup.is_symlink():
+        raise ambiguous("hook or backup is a symbolic link")
+    if not path.exists():
+        if backup.exists():
+            raise ambiguous("backup exists without an installed hook")
+        return _HookUpgrade(path, None, False)
+    if not path.is_file():
+        raise ambiguous("installed hook is not a regular file")
+
+    # Existing custom hooks can be non-UTF-8; reading does not change their bytes.
+    text = path.read_bytes().decode("utf-8", errors="replace")
+    lines = text.splitlines()
+    header = "\n".join(lines[:3])
+    generated = (
+        "code-forge gate-check" in header or "installed by code-forge install-hooks" in header
+        if name == "pre-commit"
+        else "code-forge commit-msg" in header
+    )
+    if not generated:
+        if backup.exists():
+            raise ambiguous("custom hook and backup both exist")
+        return _HookUpgrade(path, backup, True)
+
+    arg = '"$@"' if name == "pre-commit" else '"$1"'
+    expected = f'"{backup}" {arg} || exit 1'
+    if lines.count(expected) == 1 and backup.is_file():
+        return _HookUpgrade(path, backup, False)
+    if backup.exists() or backup.name in text:
+        raise ambiguous("cannot verify the existing backup chain")
+    return _HookUpgrade(path, None, False)
+
+
 def run_install_hooks(
     args=None,
     env: Optional[Mapping[str, str]] = None,
@@ -849,105 +895,35 @@ def run_install_hooks(
             return EXIT_FAIL
         non_ascii_mode = hook_inputs.non_ascii_mode
 
-        # Step e: check for existing pre-commit hook
-        hook_path = hooks_dir / "pre-commit"
-        backup_path = hooks_dir / "pre-commit.code-forge-backup"
-        chain_path = None
-
-        if hook_path.exists():
-            # Read first 3 lines to check if it's a code-forge-generated hook
-            try:
-                with open(hook_path, "r", encoding="utf-8") as f:
-                    first_lines = [f.readline() for _ in range(3)]
-                hook_header = "".join(first_lines)
-                is_forge_hook = (
-                    "code-forge gate-check" in hook_header
-                    or "installed by code-forge install-hooks" in hook_header
-                )
-            except (OSError, UnicodeDecodeError):
-                is_forge_hook = False
-
-            if is_forge_hook:
-                # Idempotent re-install: skip backup, overwrite
-                info("code-forge: re-installing hook (existing is code-forge-generated)")
-            else:
-                # Backup existing non-code-forge hook
-                if backup_path.exists():
-                    print(
-                        "code-forge: error: pre-commit.code-forge-backup already "
-                        "exists at %s and a non-code-forge hook is at %s. "
-                        "Remove the existing backup, then re-run "
-                        "code-forge install-hooks." % (backup_path, hook_path),
-                        file=stderr,
-                    )
-                    print(
-                        "Hint: rm %s" % backup_path,
-                        file=stderr,
-                    )
-                    return EXIT_FAIL
-                else:
-                    # Move existing hook to backup
-                    shutil.move(str(hook_path), str(backup_path))
-                    info("code-forge: existing hook backed up to %s" % backup_path)
-                chain_path = backup_path
-
-        # Step f: generate pre-commit hook content
+        # Plan both upgrades before writing either hook. An ambiguous
+        # commit-msg chain must not leave pre-commit partially upgraded.
+        pre_commit = _plan_hook_upgrade(hooks_dir, "pre-commit")
+        commit_msg = _plan_hook_upgrade(hooks_dir, "commit-msg")
         hook_content = generate_hook_content(
             hook_inputs.forge_invocation,
-            chain_path,
+            pre_commit.chain,
             presubmit_entries=hook_inputs.presubmit_entries,
             non_ascii_mode=non_ascii_mode,
             planning_leak_guard=hook_inputs.planning_leak_guard,
         )
-
-        # Step g: write pre-commit hook file
-        hooks_dir.mkdir(parents=True, exist_ok=True)
-        with open(hook_path, "w", encoding="utf-8") as f:
-            f.write(hook_content)
-
-        # Step h: chmod 0o755
-        os.chmod(hook_path, 0o755)  # noqa: S103 -- Installed Git hooks must be executable by their intended users.
-
-        # Step i: success message for pre-commit
-        info("code-forge: pre-commit hook installed at %s" % hook_path)
-
-        # Step g.5: install commit-msg hook
-        commit_msg_path = hooks_dir / "commit-msg"
-        commit_msg_backup = hooks_dir / "commit-msg.code-forge-backup"
-        commit_msg_chain = None
-
-        if commit_msg_path.exists():
-            try:
-                with open(commit_msg_path, "r", encoding="utf-8") as f:
-                    first_lines = [f.readline() for _ in range(3)]
-                cm_header = "".join(first_lines)
-                is_forge_cm = "code-forge commit-msg" in cm_header
-            except (OSError, UnicodeDecodeError):
-                is_forge_cm = False
-
-            if is_forge_cm:
-                info("code-forge: re-installing commit-msg hook (existing is code-forge-generated)")
-            else:
-                if commit_msg_backup.exists():
-                    print(
-                        "code-forge: error: commit-msg.code-forge-backup already "
-                        "exists at %s and a non-forge commit-msg hook is at %s. "
-                        "Remove one manually, then re-run code-forge install-hooks."
-                        % (commit_msg_backup, commit_msg_path),
-                        file=stderr,
-                    )
-                    return EXIT_FAIL
-                shutil.move(str(commit_msg_path), str(commit_msg_backup))
-                info("code-forge: existing commit-msg hook backed up to %s" % commit_msg_backup)
-                commit_msg_chain = commit_msg_backup
-
         commit_msg_content = generate_commit_msg_hook_content(
-            commit_msg_chain, non_ascii_mode=non_ascii_mode
+            commit_msg.chain, non_ascii_mode=non_ascii_mode
         )
-        with open(commit_msg_path, "w", encoding="utf-8") as f:
-            f.write(commit_msg_content)
-        os.chmod(commit_msg_path, 0o755)  # noqa: S103 -- Installed Git hooks must be executable by their intended users.
-        info("code-forge: commit-msg hook installed at %s" % commit_msg_path)
+
+        hooks_dir.mkdir(parents=True, exist_ok=True)
+        for plan, content in ((pre_commit, hook_content), (commit_msg, commit_msg_content)):
+            if plan.move_existing:
+                assert plan.chain is not None
+                shutil.move(str(plan.path), str(plan.chain))
+                info("code-forge: existing %s hook backed up to %s" % (plan.path.name, plan.chain))
+            elif plan.path.exists():
+                info(
+                    "code-forge: re-installing %s hook (existing is code-forge-generated)"
+                    % plan.path.name
+                )
+            plan.path.write_text(content, encoding="utf-8")
+            plan.path.chmod(0o755)  # noqa: S103 -- Git hooks must be executable by their users.
+            info("code-forge: %s hook installed at %s" % (plan.path.name, plan.path))
         info(
             "code-forge: code commits now require a passing review. "
             "Run 'code-forge review' on staged changes before your "
