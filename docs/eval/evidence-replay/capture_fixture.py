@@ -34,10 +34,57 @@ def ref(entry, prefix):
     return {prefix + "_" + key: value for key, value in entry.items()}
 
 
+def _verified_producer(checkout, *, expected=None):
+    checkout = checkout.resolve()
+    if Path(_git(checkout, "rev-parse", "--show-toplevel").decode().rstrip("\n")) != checkout:
+        raise ValueError("expected the root of the producer checkout")
+    revision = _git(checkout, "rev-parse", "--verify", "HEAD^{commit}").decode().strip()
+    if expected is not None and revision != expected:
+        raise ValueError("producer revision changed during capture")
+    if _git(checkout, "-c", "core.fsmonitor=false", "status", "--porcelain=v1", "--untracked-files=no"):
+        raise ValueError("producer checkout has tracked changes")
+
+    package = checkout / "src/code_forge"
+    script = checkout / "docs/eval/evidence-replay/capture_fixture.py"
+    helper = checkout / "tests/test_writer_schema_raw_retention.py"
+    if Path(__file__).resolve() != script or Path(helpers.__file__).resolve() != helper:
+        raise ValueError("producer script or helper outside checkout")
+    paths = {script, helper}
+    for name, module in tuple(sys.modules.items()):
+        if name == "code_forge" or name.startswith("code_forge."):
+            source = getattr(module, "__file__", None)
+            path = Path(source).resolve() if source else None
+            if path is None or not path.is_relative_to(package) or path.suffix != ".py":
+                raise ValueError("producer import outside checkout")
+            paths.add(path)
+
+    # Check raw file bytes against HEAD too. A clean status alone can hide
+    # local index flags or filters, and an ignored module is not part of HEAD.
+    files = sorted(str(path.relative_to(checkout)) for path in paths)
+    cap = 128 * 1024
+    tree = _git(
+        checkout, "--literal-pathspecs", "ls-tree", "-z", revision, "--", *files, stdout_limit=cap
+    )
+    objects = {}
+    for row in tree.split(b"\0")[:-1]:
+        meta, name = row.split(b"\t", 1)
+        mode, kind, oid = meta.split()
+        if kind != b"blob" or mode not in (b"100644", b"100755"):
+            raise ValueError("producer source is not a regular tracked file")
+        objects[name.decode("utf-8")] = oid
+    if set(objects) != set(files):
+        raise ValueError("producer source is not in the fixed revision")
+    observed = _git(checkout, "hash-object", "--no-filters", "--", *files, stdout_limit=cap).splitlines()
+    if observed != [objects[name] for name in files]:
+        raise ValueError("producer source bytes differ from the fixed revision")
+    return revision
+
+
 def capture_pair(output, *, checkout=None):
     """The fixture adapter knows the only original response fed to this pass."""
     output = output.resolve()
-    producer = _git(checkout or Path.cwd(), "rev-parse", "HEAD").decode().strip()
+    checkout = checkout or Path(__file__).resolve().parents[3]
+    producer = _verified_producer(checkout)
     output.mkdir(mode=0o700)
     repo = output / "source"
     repo.mkdir()
@@ -141,18 +188,22 @@ def capture_pair(output, *, checkout=None):
             raise AssertionError("fixture I/O forbidden")
 
     sys.addaudithook(tripwire)
+    artifacts = []
     try:
         for number in (1, 2):
             root = output / f"run-{number}"
             root.mkdir()
-            _capture(root, raw_patch, diff, producer, number)
+            artifacts.append((root, _capture(root, raw_patch, diff, number)))
     finally:
         active[0] = False
     assert not external
+    _verified_producer(checkout, expected=producer)
+    for root, capture in artifacts:
+        _bundle(root, raw_patch, producer, *capture)
     return repo
 
 
-def _capture(root, raw_patch, diff, producer, number):
+def _capture(root, raw_patch, diff, number):
     seen = {}
 
     class Response(io.BytesIO):
@@ -270,9 +321,8 @@ def _capture(root, raw_patch, diff, producer, number):
     (raw_ref,) = physical.raw_refs
     assert not raw_ref.partial and (run / ("raw-" + raw_ref.artifact_id)).read_bytes() == wire
 
-    # Outside the no-subprocess capture boundary, obtain the Git identities
-    # from the caller's preflight rather than querying Git or another run here.
-    return _bundle(root, raw_patch, producer, record, physical, prompt, raw)
+    # The caller rechecks producer provenance before writing completion metadata.
+    return record, physical, prompt, raw
 
 
 def _bundle(root, raw_patch, producer, record, physical, prompt, raw):

@@ -1,6 +1,10 @@
 # Evidence-preserving replay (offline fixture profile)
 
-From an isolated Forge checkout, with its test environment installed:
+From a clean, isolated Forge checkout, with its test environment installed.
+The fixture verifies the collector, fixture helper and loaded Forge modules
+against that checkout's committed bytes before and after capture, and writes
+completion metadata only after rechecking the same HEAD. This binds ordinary
+local captures; it is not a signature or protection against a compromised interpreter.
 
 ```sh
 export PYTHONPATH="$PWD/src:$PWD" PYTHONDONTWRITEBYTECODE=1

@@ -344,3 +344,69 @@ def test_candidate_quote_final_line_contract(source, quote, end):
         assert "end_line" not in row
     else:
         assert row["status"] == "pending_semantic_review" and row["end_line"] == end
+
+
+def _run_capture(checkout, output, *python_roots):
+    import os
+
+    env = os.environ | {
+        "PYTHONPATH": os.pathsep.join(map(str, python_roots)),
+        "PYTHONDONTWRITEBYTECODE": "1",
+    }
+    script = checkout / "docs/eval/evidence-replay/capture_fixture.py"
+    return subprocess.run(
+        [sys.executable, str(script), str(output)],
+        cwd=checkout,
+        env=env,
+        capture_output=True,
+        check=False,
+        timeout=25,
+    )
+
+
+def test_capture_refuses_forge_imported_from_another_tree(tmp_path):
+    foreign = tmp_path / "other" / "src"
+    shutil.copytree(
+        _REPO / "src/code_forge", foreign / "code_forge", ignore=shutil.ignore_patterns("__pycache__")
+    )
+    output = tmp_path / "capture"
+    result = _run_capture(_REPO, output, foreign, _REPO)
+    assert result.returncode != 0
+    assert b"producer import outside checkout" in result.stderr
+    assert not output.exists()
+
+
+def test_capture_refuses_dirty_producer_checkout(tmp_path):
+    checkout = tmp_path / "dirty"
+    subprocess.run(["git", "clone", "-q", "--shared", str(_REPO), str(checkout)], check=True)
+    script = checkout / "docs/eval/evidence-replay/capture_fixture.py"
+    with script.open("ab") as out:
+        out.write(b"\n# Worktree-only producer change\n")
+    output = tmp_path / "capture"
+    result = _run_capture(checkout, output, checkout / "src", checkout)
+    assert result.returncode != 0
+    assert b"producer checkout has tracked changes" in result.stderr
+    assert not output.exists()
+
+
+@pytest.mark.parametrize(
+    "record", ["manifest.json", "attempt-binding.json"], ids=["manifest", "binding"]
+)
+def test_missing_completion_marker_is_unavailable(captures, tmp_path, record):
+    root, repo = captures
+    copied = shutil.copytree(root / "run-1", tmp_path / "copy")
+    data = read(copied / record)
+    del data["capture"]["complete"]
+    write(copied / record, data)
+    if record == "attempt-binding.json":
+        manifest = read(copied / "manifest.json")
+        edit_ref(
+            manifest["host_binding"],
+            (copied / record).read_bytes(),
+            sha="record_sha256",
+            size="record_bytes",
+        )
+        resave_manifest(copied, manifest)
+    report = replay(copied, repo)
+    assert report["status"] == "unavailable"
+    assert report["candidates"] == [] and report["review_credit"] is False

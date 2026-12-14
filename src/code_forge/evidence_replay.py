@@ -274,13 +274,20 @@ def _validate(dirfd, repo):
     binding = _strict(bind_raw)
     _fields(binding, "schema_version capture subject_sha256 files")
     capture = manifest["capture"]
+    for record in (capture, binding["capture"]):
+        if type(record) is not dict:
+            raise ValueError("invalid capture identity")
+        if "complete" not in record:
+            raise Unavailable("completion marker missing")
+        if type(record["complete"]) is not bool:
+            raise ValueError("invalid completion marker")
     _fields(
         capture,
         "adapter_id adapter_version producer_revision run_id call_id pass_name attempt_index complete",
     )
     if binding["schema_version"] != SCHEMA or any(capture[k] != v for k, v in ADAPTER.items()):
         raise Unavailable("unsupported host adapter")
-    if capture["complete"] is not True:
+    if not capture["complete"] or not binding["capture"]["complete"]:
         raise Unavailable("capture not complete")
     if (
         not all(type(capture[k]) is str and _ID.fullmatch(capture[k]) for k in ("run_id", "call_id"))
