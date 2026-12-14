@@ -563,17 +563,22 @@ def test_hook_drift_stale_pre_commit_fails(tmp_path):
     # The e605b26 regression verbatim: verify's real reason swallowed and
     # replaced by a generic line.
     text = hook.read_text()
-    assert "VERIFY_OUT=$(code-forge verify 2>&1)" in text
+    current = '    VERIFY_OUT=$(/fixture/code-forge verify --head INDEX 2>&1) || {\n        echo "$VERIFY_OUT" >&2\n'
+    assert text.count(current) == 1
     hook.write_text(
         text.replace(
-            '    VERIFY_OUT=$(code-forge verify 2>&1) || {\n        echo "$VERIFY_OUT" >&2\n',
+            current,
             "    code-forge verify --quiet 2>/dev/null || {\n"
             '        echo "code-forge: receipt verification failed." >&2\n',
         )
     )
 
-    results = _by_hook(_check_hook_drift(tmp_path))
+    drift = _check_hook_drift(tmp_path)
+    results = _by_hook(drift)
     assert results["pre-commit"] is False
+    message = next(msg for ok, msg in drift if ok is False)
+    assert "reinstalling keeps backups but drops chained calls" in message
+    assert "restore required chaining afterward" in message
     # Only the changed hook is reported: a check that flags everything has
     # no negatives, so it can never report a false one.
     assert results["commit-msg"] is True
@@ -662,7 +667,10 @@ def test_doctor_reports_hook_drift(tmp_path, capsys):
     _init_repo(tmp_path)
     hooks = _install(tmp_path)
     hook = hooks / "pre-commit"
-    hook.write_text(hook.read_text().replace("exec ", "# drifted\nexec ", 1))
+    text = hook.read_text()
+    gate = "\n/fixture/code-forge gate-check "
+    assert text.count(gate) == 1
+    hook.write_text(text.replace(gate, "\n# drifted" + gate))
     (tmp_path / ".code-forge" / "gate.yaml").write_text(
         textwrap.dedent("""\
         test:
@@ -1061,16 +1069,19 @@ def test_hook_alternate_classification_never_accepts_tampering(tmp_path, monkeyp
     path = _install(tmp_path) / "pre-commit"
     text = path.read_text()
     old = "/fixture/code-forge"
+    gate = "\n" + old + " gate-check "
     if change == "review":
         text = text.replace("_FORGE=" + old, "_FORGE=/arbitrary/command")
     elif change == "gate":
-        text = text.replace("exec " + old, "exec /arbitrary/command")
+        assert text.count(gate) == 1
+        text = text.replace(gate, "\n/arbitrary/command gate-check ")
     elif change == "shell":
         text += "\n/arbitrary/command; echo injected\n"
     elif change in ("arbitrary", "historical"):
         text = text.replace(old, "/unrecognized/" + change)
     elif change == "mixed":
-        text = text.replace("exec " + old, "exec /fixture/python -m code_forge")
+        assert text.count(gate) == 1
+        text = text.replace(gate, "\n/fixture/python -m code_forge gate-check ")
     elif change == "stale":
         text = text.replace("VERIFY_OUT=", "STALE_OUT=")
     elif change == "chain":

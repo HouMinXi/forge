@@ -1192,13 +1192,19 @@ def _build_parser() -> argparse.ArgumentParser:
         description=(
             "Mutation testing gate: runs mutmut on diff-scoped files "
             "and reports surviving mutants. "
-            "Exit codes: 0=PASS, 1=FAIL (survivors found), 2=CLI_ERROR."
+            "Exit codes: 0=PASS, 1=FAIL, 2=CLI_ERROR. INDEX fails when a required measurement is missing or incomplete."
         ),
     )
     mutation_parser.add_argument(
         "--diff",
         default=None,
         help="path to unified diff file (default: uncommitted changes)",
+    )
+    mutation_parser.add_argument(
+        "--head",
+        choices=("INDEX", "WORKING"),
+        default="WORKING",
+        help="measure an isolated staged snapshot (INDEX) or the working tree (WORKING)",
     )
     mutation_parser.add_argument(
         "--timeout",
@@ -1310,6 +1316,12 @@ def _build_parser() -> argparse.ArgumentParser:
         "--quiet",
         action="store_true",
         help="exit code only, no output",
+    )
+    verify_parser.add_argument(
+        "--head",
+        choices=("INDEX", "WORKING"),
+        default="WORKING",
+        help="verify staged changes (INDEX) or the checkout against HEAD (WORKING)",
     )
     verify_parser.add_argument(
         "--required-cycles",
@@ -3498,6 +3510,38 @@ def main() -> int:
 
     elif args.subcommand == "mutation-check":
         try:
+            if args.head == "INDEX":
+                if args.diff is not None or args.paths is not None:
+                    print(
+                        "code-forge: mutation-check: INDEX requires the entire staged diff",
+                        file=sys.stderr,
+                    )
+                    return EXIT_CLI_ERROR
+                from .staged_mutation import StagedMutationError, measure_index
+
+                try:
+                    cwd = Path.cwd()
+                    config_root = _test_config_root(args, os.environ, cwd)
+                except CliError as exc:
+                    print(f"code-forge: mutation-check: {exc}", file=sys.stderr)
+                    return EXIT_CLI_ERROR
+                try:
+                    result = measure_index(
+                        cwd,
+                        config_root=config_root,
+                        timeout=args.timeout,
+                    )
+                except StagedMutationError as exc:
+                    print(f"code-forge: mutation-check: {exc}", file=sys.stderr)
+                    return EXIT_FAIL
+                if result.measured:
+                    print("code-forge: staged mutation completed", file=sys.stderr)
+                else:
+                    print(
+                        f"code-forge: staged mutation not required: {result.skip_reason}",
+                        file=sys.stderr,
+                    )
+                return EXIT_PASS
             return _run_mutation_check(args, cwd=Path.cwd())
         except KeyboardInterrupt:
             print("code-forge: interrupted", file=sys.stderr)
@@ -3524,27 +3568,36 @@ def main() -> int:
 
         cwd = Path.cwd()
         try:
-            diff_result = subprocess.run(
-                machine_diff_command("HEAD"),
-                capture_output=True,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-                cwd=cwd,
-            )
+            if args.head == "INDEX":
+                from .git import cached_diff, git_diff, tree_of, write_tree
+
+                tree = write_tree(cwd)
+                base = tree_of("HEAD", cwd) if tree is not None else None
+                if tree is not None and base is not None:
+                    diff_text = git_diff(base, tree, [], cwd)
+                else:
+                    diff_text = cached_diff("HEAD", [], cwd)
+            else:
+                diff_result = subprocess.run(
+                    machine_diff_command(),
+                    capture_output=True,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    cwd=cwd,
+                )
+                if diff_result.returncode != 0:
+                    raise BaselineResolutionError(diff_result.stderr.strip())
+                diff_text = diff_result.stdout
         except FileNotFoundError:
             print(
                 "code-forge: verify: git not found on PATH",
                 file=sys.stderr,
             )
             return EXIT_CLI_ERROR
-        if diff_result.returncode != 0:
-            print(
-                "verify: FAIL -- git diff failed: %s" % diff_result.stderr.strip(),
-                file=sys.stderr,
-            )
+        except BaselineResolutionError as exc:
+            print("verify: FAIL -- git diff failed: %s" % exc, file=sys.stderr)
             return EXIT_FAIL
-        diff_text = diff_result.stdout
         diff_sha = compute_source_hash(git_diff=diff_text)
         diff_f = parse_diff_files(diff_text)
         req = getattr(args, "required_cycles", None)
@@ -4745,6 +4798,12 @@ def _review_root(resolved, cwd: Path) -> Path:
 
 def _l2_runner_for(resolved, cwd: Path):
     """Mutation runner bound to the root the reviewed paths use."""
+    from .baseline import INDEX
+
+    if resolved.target_kind == INDEX and os.environ.get("FORGE_INDEX_NON_NATIVE_L2") == "1":
+        from .mutation import skip_index_review_mutation
+
+        return skip_index_review_mutation
     return build_l2_runner(cwd=_review_root(resolved, cwd))
 
 

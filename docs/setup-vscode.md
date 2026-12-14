@@ -172,9 +172,8 @@ Install them once per repository:
 code-forge install-hooks
 ```
 
-If `core.hooksPath` is set to a custom directory, install-hooks refuses and
-tells you to wire the gate in manually -- it will not overwrite a custom
-hooks path.
+For upgrades or a custom `core.hooksPath`, see the
+[installation notes](../README.md#enabling-the-commit-gate-r1).
 
 ### Non-code commits skip review automatically
 
@@ -193,19 +192,23 @@ hand-mark these commits -- the file extensions decide.
 
 ### Code commits run the gate
 
-If any staged file is outside the carve-out, the `pre-commit` hook runs,
-in order:
+For an ordinary code commit, first review the staged changes:
 
-1. **Receipt check** -- `code-forge verify --quiet`. A code commit with no
-   completed review is blocked with `receipt verification failed`; run
-   `code-forge review` first to produce the receipts.
-2. **Staged-diff scan** -- rejects non-ASCII characters and AI-vocabulary
-   introduced in the diff.
-3. **Presubmit linters** -- any external linters configured under
-   `presubmit:` in `.code-forge/gate.yaml`, run on the staged diff
-   (fail-closed: a configured-but-missing linter blocks the commit).
-4. **Test gate (R1)** -- the test suite must introduce no new failures
-   versus the baseline.
+```bash
+FORGE_INDEX_NON_NATIVE_L2=1 code-forge review --mode local --baseline HEAD --head INDEX
+code-forge verify --head INDEX
+```
+
+The review does not run `mutmut`. The generated `pre-commit` hook runs these checks:
+
+1. `code-forge verify --head INDEX` checks receipts for the staged changes.
+2. The hook checks staged text and runs configured presubmit linters.
+3. `code-forge mutation-check --head INDEX` measures eligible Python changes
+   in a temporary copy of the index. An incomplete measurement or an unresolved
+   survivor blocks the commit.
+4. The hook requests a review and calls any chained hook.
+5. `code-forge gate-check` runs the configured tests in the working tree.
+   Unstaged edits can affect this step.
 
 ### Declaring a docs/config/chore/wip class for a code-file commit
 
@@ -217,12 +220,10 @@ class explicitly for this one commit:
 FORGE_COMMIT_CLASS=chore git commit -m "lock: keep busy message accurate" # chore
 ```
 
-Accepted values: `docs`, `config`, `chore`, `wip` -- the class names the
-session-side trailing `# class` marker convention uses. A declared commit
-skips the receipt check, LLM review, and test gate, but the staged-diff
-scan and presubmit linters still run, so the declaration cannot smuggle
-in text that would otherwise be rejected. An unrecognized value is
-ignored and the full gate applies.
+Accepted values: `docs`, `config`, `chore`, `wip`. A declaration skips the
+receipt check, review, chained hook and `gate-check`. It does not skip staged
+text checks, presubmit linters or the mutation check for eligible Python files.
+An unrecognized value triggers the ordinary checks.
 
 Pass it on the command of that one commit. Do not `export` it into your
 shell profile: an exported value classifies every later commit from that

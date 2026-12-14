@@ -184,6 +184,14 @@ def test_native_index_is_rejected_before_any_round(
     assert git(project.root, "show", ":calc.py") == staged_before
 
 
+def test_index_non_native_review_is_admitted(project, tmp_path, monkeypatch):
+    project.source.write_text("def value():\n    return 3\n", encoding="utf-8")
+    sm, calls = make_machine(project, tmp_path, runner=lambda *_args, **_kwargs: ([], []))
+    with pytest.raises(ReachedWork, match="review work reached"):
+        sm.run()
+    assert calls == ["L0", "L1"]
+
+
 @pytest.mark.parametrize("target_kind", ["INDEX", "COMMIT"])
 @pytest.mark.parametrize(
     "variant", ["unstaged", "index-moved", "assume-unchanged", "skip-worktree", "include-override"]
@@ -371,6 +379,59 @@ def test_cli_index_refuses_before_enrichment_and_mcp_preserves_error(
     assert projected.structuredContent["exit_code"] == 2
     assert output.err in projected.structuredContent["output"]
     assert not (project.root / ".code-forge/receipts").exists()
+
+
+def test_opted_in_index_cli_reaches_review_with_mutmut_on_path(project, monkeypatch):
+    args = configure_cli(project, monkeypatch, mode="ci")
+    calls = []
+    prohibit_native(monkeypatch, calls)
+    monkeypatch.setenv("FORGE_INDEX_NON_NATIVE_L2", "1")
+    monkeypatch.setattr(sys, "argv", args)
+
+    class ReachedEnrichment(BaseException):
+        pass
+
+    def enrichment(*_a, **_kw):
+        raise ReachedEnrichment
+
+    monkeypatch.setattr(cli, "_assemble_post_image", enrichment)
+    with pytest.raises(ReachedEnrichment):
+        cli.main()
+    assert not calls
+
+
+def test_opted_in_index_local_reports_that_mutation_is_not_measured(project, tmp_path, monkeypatch):
+    monkeypatch.setenv("FORGE_INDEX_NON_NATIVE_L2", "1")
+    review = reviewed(project)
+    sm, calls = make_machine(project, tmp_path, review=review)
+    sm.l2_runner = cli._l2_runner_for(review, project.root)
+    emitted = []
+    monkeypatch.setattr(machine.progress, "emit", emitted.append)
+    prohibit_native(monkeypatch, calls)
+    assert sm._run_l2_phase() == []
+    assert emitted == ["mutation: static INDEX review does not measure mutations"]
+    assert sm._mutation_measurement_eligible is False
+    assert not calls
+
+
+def test_opted_in_index_ci_does_not_consume_or_launch_native_mutation(project, tmp_path, monkeypatch):
+    monkeypatch.setenv("FORGE_INDEX_NON_NATIVE_L2", "1")
+    review = reviewed(project)
+    runner = cli._l2_runner_for(review, project.root)
+    sm, calls = make_machine(project, tmp_path, mode=Mode.CI, review=review)
+    sm.l2_runner = runner
+    prohibit_native(monkeypatch, calls)
+    # The ordinary review phases are tested separately. Keep the actual CI
+    # dispatcher and the low-level mutation phase so neither may read or run L2.
+    monkeypatch.setattr(sm, "_execute_round", lambda **_kw: sm._run_l2_phase())
+    monkeypatch.setattr(sm, "_receipt_gate_round_errors", lambda: [])
+    monkeypatch.setattr(sm, "_receipt_gate_terminal_errors", lambda: [])
+    monkeypatch.setattr(sm, "_count_coverage_gaps", lambda: 0)
+    mutation_result = sm.cwd / ".code-forge/mutation-result.json"
+    mutation_result.write_bytes(b"unrelated result from another review\n")
+    assert sm.run() is Verdict.PASS
+    assert mutation_result.read_bytes() == b"unrelated result from another review\n"
+    assert not calls
 
 
 @pytest.mark.parametrize("target_kind", ["INDEX", "COMMIT"])

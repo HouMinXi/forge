@@ -924,6 +924,11 @@ def trusted_mutation_globs(
     )
 
 
+def skip_index_review_mutation(*_args, **_kwargs) -> tuple[list[StateFinding], list[str]]:
+    """Marker runner for INDEX reviews that leave measurement to mutation-check."""
+    return [], []
+
+
 def mutation_review_admission_error(
     *,
     target_kind: str | None,
@@ -938,6 +943,8 @@ def mutation_review_admission_error(
 ) -> str | None:
     """Reject unsupported staged/committed native work before it starts."""
     if target_kind not in {"INDEX", "COMMIT"} or not git_diff:
+        return None
+    if target_kind == "INDEX" and runner is skip_index_review_mutation:
         return None
     native = is_native_mutation_runner(runner, source_root=source_root)
     detached = ci_detached and shutil.which("mutmut") is not None
@@ -1208,6 +1215,7 @@ def run_mutation(
     _evidence: dict | None = None,
     _native_exec_declaration: str | None = _UNSET,
     _native_exec_launcher: str = "legacy-direct",
+    _subprocess_env: dict[str, str] | None = None,
 ) -> tuple[list[StateFinding], list[str]]:
     """Measure the selected source with owned processes and an exclusive fresh mirror.
 
@@ -1222,7 +1230,8 @@ def run_mutation(
     )
 
     if _native_exec_declaration is _UNSET:
-        captured = capture_native_exec_declaration(environ=os.environ)
+        source_env = os.environ if _subprocess_env is None else _subprocess_env
+        captured = capture_native_exec_declaration(environ=source_env)
     else:
         captured = _native_exec_declaration
     validated = validate_native_exec_declaration(captured)
@@ -1290,6 +1299,7 @@ def run_mutation(
                 _workspace=workspace,
                 _native_exec_declaration=native_exec[0],
                 _native_exec_launcher=_native_exec_launcher,
+                _subprocess_env=_subprocess_env,
             )
         except MutationProcessError as exc:
             workspace.cleanup_complete &= exc.cleanup_complete
@@ -1605,6 +1615,7 @@ def _run_mutation(
     _workspace: MutationWorkspace,
     _native_exec_declaration: str | None = None,
     _native_exec_launcher: str = "legacy-direct",
+    _subprocess_env: dict[str, str] | None = None,
 ) -> tuple[list[StateFinding], list[str]]:
     """Run mutation testing on diff-scoped files.
 
@@ -1807,7 +1818,7 @@ def _run_mutation(
     # retry once. This handles ephemeral runners (e.g. uv injects
     # pytest into the run but not into the venv) without regressing
     # the normal case where the venv has the runner and project deps.
-    run_env = os.environ.copy()
+    run_env = os.environ.copy() if _subprocess_env is None else _subprocess_env.copy()
     pythonpath = os.path.join(repo_root, "src")
     run_env["PYTHONPATH"] = pythonpath
     retry_cause: list[str] = []

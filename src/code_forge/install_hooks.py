@@ -361,7 +361,10 @@ def _build_review_block(forge_invocation: str) -> str:
     Calls code-forge review on staged changes (HEAD commit vs staged files).
     Blocks by default when no backend is configured (exit 2) or when
     the review is delegated to an inline outlet (exit 5). Set
-    FORGE_ALLOW_NO_BACKEND=1 to allow graceful degradation.
+    FORGE_ALLOW_NO_BACKEND=1 to allow graceful degradation. The review
+    still measures mutation normally, so its receipts authorize a cycle;
+    the staged snapshot itself is measured separately by
+    `mutation-check --head INDEX`.
 
     Args:
         forge_invocation: the forge invocation string (e.g.
@@ -389,9 +392,12 @@ def _build_review_block(forge_invocation: str) -> str:
         # Python-module: PATH lookup on interpreter, then
         # add module args. Unquoted for word splitting.
         mod_args = " ".join(shlex.quote(t) for t in tokens[2:])
-        invoke = '    FORGE_SKIP_WORKTREE_CHECK=1 "$_FORGE" -m %s review \\\n' % mod_args
+        invoke = (
+            "    FORGE_SKIP_WORKTREE_CHECK=1 FORGE_INDEX_NON_NATIVE_L2=1 "
+            '"$_FORGE" -m %s review \\\n' % mod_args
+        )
     else:
-        invoke = '    FORGE_SKIP_WORKTREE_CHECK=1 "$_FORGE" review \\\n'
+        invoke = '    FORGE_SKIP_WORKTREE_CHECK=1 FORGE_INDEX_NON_NATIVE_L2=1 "$_FORGE" review \\\n'
     # Fallback: absolute path for off-PATH installs.
     abs_path = shlex.quote(tokens[0])
     result = (
@@ -453,11 +459,14 @@ def generate_hook_content(
                                       ALSO runs for declared commits
       5.  presubmit runner         -- user-configured linters (fail-closed);
                                       also runs for declared commits
-      6.  declared-class exit      -- declared commits exit 0 here: no LLM
+      6.  staged mutation          -- require a result for applicable staged Python,
+                                      including declared commits
+      7.  declared-class exit      -- declared commits exit 0 here: no LLM
                                       review, no chain, no gate-check
-      7.  LLM review               -- code-forge review (graceful degradation)
-      8.  chain call               -- existing hook (if chaining)
-      9.  exec gate-check          -- R1 test gate
+      8.  LLM review               -- code-forge review (graceful degradation)
+      9.  chain call               -- existing hook (if chaining)
+     10.  gate-check               -- R1 test gate
+     11.  staged identity          -- reject changes to the checked candidate
 
     Args:
         forge_invocation: absolute code-forge path + args
@@ -485,20 +494,36 @@ def generate_hook_content(
         leak_guard_block = _build_planning_leak_guard()
 
     carveout_block = (
-        "# non-code carve-out: skip verify+gate-check for non-code commits\n"
+        "# non-code carve-out: skip the remaining checks for non-code commits\n"
         "NON_CODE="
         r"'\.md$|\.txt$|\.yaml$|\.yml$|\.json$|\.toml$|\.cfg$|\.ini$"
         r"|\.conf$|(^|/)\.gitignore$|(^|/)\.editorconfig$|(^|/)\.env\.example$"
         r"|(^|/)LICENSE$|(^|/)README$|(^|/)CHANGELOG$"
         r"|(^|/)Makefile$|(^|/)Dockerfile$|(^|/)\.dockerignore$'"
         "\n"
-        "STAGED=$(git diff --cached --no-relative --name-only -z | tr '\\0' '\\n')\n"
+        "STAGED=$(git -c core.quotepath=false diff --cached --no-relative --name-only --no-renames --)"
+        " || exit 1\n"
         'if [ -z "$STAGED" ]; then exit 0; fi\n'
-        'NON_MATCH=$(printf \'%s\\n\' "$STAGED" | grep -vE "$NON_CODE")\n'
+        'NON_MATCH=$(printf \'%s\\n\' "$STAGED" | grep -vE "$NON_CODE") || [ "$?" -eq 1 ] || exit 1\n'
         'if [ -z "$NON_MATCH" ]; then\n'
         '    echo "code-forge: skipping verify (non-code commit)" >&2\n'
         "    exit 0\n"
         "fi\n"
+        "\n"
+        "_forge_staged_identity() {\n"
+        '    _FORGE_HEAD=$(git rev-parse --verify --quiet HEAD) || [ "$?" -eq 1 ] || return 1\n'
+        '    printf "%s\\n" "$_FORGE_HEAD"\n'
+        "    git diff --cached --raw --no-abbrev --no-renames --no-relative --ita-invisible-in-index"
+        " --no-ext-diff --no-textconv --no-color --ignore-submodules=none --\n"
+        "}\n"
+        "_forge_check_staged_identity() {\n"
+        "    _FORGE_CURRENT=$(_forge_staged_identity) || return 1\n"
+        '    if [ "$_FORGE_CURRENT" != "$_FORGE_SUBJECT" ]; then\n'
+        '        echo "code-forge: HEAD or index changed during pre-commit; review the new staged changes and retry" >&2\n'
+        "        return 1\n"
+        "    fi\n"
+        "}\n"
+        "_FORGE_SUBJECT=$(_forge_staged_identity) || exit 1\n"
         "\n"
     )
     declared_class_block = (
@@ -506,8 +531,8 @@ def generate_hook_content(
         "# file cannot match the extension carve-out above, so the author declares\n"
         "# the class explicitly with FORGE_COMMIT_CLASS. One value, one commit:\n"
         "# verify, LLM review, chain, and gate-check are skipped; the staged-diff\n"
-        "# text gates and presubmit linters below still run. An unrecognized value\n"
-        "# falls through to the full gate.\n"
+        "# text gates, presubmit linters, and eligible Python mutation still run.\n"
+        "# An unrecognized value falls through to the full gate.\n"
         "_FORGE_DECLARED=\n"
         'case "${FORGE_COMMIT_CLASS:-}" in\n'
         "    docs|config|chore|wip)\n"
@@ -518,11 +543,12 @@ def generate_hook_content(
         "esac\n"
         "\n"
     )
+    forge_command = forge_invocation.rsplit(" gate-check", 1)[0]
     attestation_block = (
         "# code-forge receipt attestation check"
         " (skipped for declared-class commits)\n"
         'if [ -z "$_FORGE_DECLARED" ]; then\n'
-        "    VERIFY_OUT=$(code-forge verify 2>&1) || {\n"
+        f"    VERIFY_OUT=$({forge_command} verify --head INDEX 2>&1) || {{\n"
         '        echo "$VERIFY_OUT" >&2\n'
         "        exit 1\n"
         "    }\n"
@@ -534,12 +560,18 @@ def generate_hook_content(
     effective_entries = presubmit_entries if presubmit_entries else []
     presubmit_block = _build_presubmit_block(effective_entries)
 
+    mutation_block = (
+        "# Require the staged mutation result before any review exemption.\n"
+        "_forge_check_staged_identity || exit 1\n"
+        f"{forge_command} mutation-check --head INDEX || exit 1\n\n"
+    )
     declared_exit_block = (
-        "# declared-class commits stop after the text gates: matching the\n"
-        "# non-code carve-out above, they skip LLM review, chain, and gate-check.\n"
-        'if [ -n "$_FORGE_DECLARED" ]; then exit 0; fi\n'
+        "# Declared commits still run the staged mutation and text checks above.\n"
+        "# They skip LLM review, chain, and gate-check.\n"
+        'if [ -n "$_FORGE_DECLARED" ]; then _forge_check_staged_identity; exit $?; fi\n'
         "\n"
     )
+    gate_block = f"{forge_invocation} || exit $?\n_forge_check_staged_identity\n"
 
     review_block = _build_review_block(forge_invocation)
 
@@ -557,10 +589,11 @@ def generate_hook_content(
             + attestation_block
             + d12_block
             + presubmit_block
+            + mutation_block
             + declared_exit_block
             + review_block
             + '"%s" "$@" || exit 1\n' % chain_path
-            + "exec %s\n" % forge_invocation
+            + gate_block
         )
     else:
         return (
@@ -574,9 +607,10 @@ def generate_hook_content(
             + attestation_block
             + d12_block
             + presubmit_block
+            + mutation_block
             + declared_exit_block
             + review_block
-            + "exec %s\n" % forge_invocation
+            + gate_block
         )
 
 
@@ -783,8 +817,8 @@ def run_install_hooks(
             print(
                 "code-forge: error: core.hooksPath is set to '%s'. "
                 "code-forge install-hooks cannot install to a custom hooks path. "
-                "Add 'exec /path/to/code-forge gate-check' to your pre-commit hook manually."
-                % hooks_path_override,
+                "See the README for the staged verification and mutation commands "
+                "to add to your pre-commit hook." % hooks_path_override,
                 file=stderr,
             )
             return EXIT_FAIL

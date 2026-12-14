@@ -80,8 +80,14 @@ A change that touches `.code-forge/gate.yaml` or `.code-forge` (including a
 first-ever gate or a symlink/submodule swap) gets a `GATE_YAML_EDIT_NOT_APPLIED`
 advisory: "test.* and mutation globs from this change's gate.yaml were not
 applied; other keys: see #141". It is not emitted when the config root is outside the tree.
-`code-forge commit` and `mutation-check` run on your own checkout and still
-read the working file.
+`mutation-check --head WORKING` still reads the working file.
+`mutation-check --head INDEX` uses the `HEAD` copy of the test policy,
+or the policy in `FORGE_TEST_CONFIG_ROOT` if configured. It does not accept
+an untracked `gate.yaml` from the checkout. It runs the mutation check against
+the staged files, including staged tests, in a temporary directory. Submodule
+paths are empty directories in this snapshot; their checkout contents are not
+copied or fetched. Tests that need those contents must still pass the baseline
+check before a commit can proceed.
 
 ## Environment Variables
 

@@ -460,7 +460,9 @@ def _check_hook_drift(
             results.append(
                 (
                     False,
-                    "%s: differs from generated -- run code-forge install-hooks" % name,
+                    "%s: differs from generated -- run code-forge install-hooks; "
+                    "reinstalling keeps backups but drops chained calls; "
+                    "restore required chaining afterward" % name,
                 )
             )
     return results

@@ -145,12 +145,11 @@ environment; without one, `forge_review` fails closed (same as the CLI).
 code-forge install-hooks    # writes .git/hooks/pre-commit and commit-msg
 ```
 
-Two hooks are installed: **pre-commit** (runs verify + gate-check on code
-commits) and **commit-msg** (checks commit messages for non-ASCII and
-AI-vocabulary). Code commits run the gate; commits that stage only non-code
-files (`.md`, `.yaml`, `.toml`, `LICENSE`, `README`) skip it automatically --
-no `--no-verify` needed. If `git config core.hooksPath` is set, `install-hooks` refuses to
-overwrite it and prints a two-line manual fallback to add to your existing hook.
+For ordinary code commits, `pre-commit` verifies staged review receipts and
+runs `mutmut` for eligible Python changes in a copy of the index. The final
+`gate-check` runs tests in the working tree. The `commit-msg` hook checks
+the commit message. For upgrades or a custom `core.hooksPath`, see the
+[installation notes](../README.md#enabling-the-commit-gate-r1).
 
 ## Troubleshooting
 

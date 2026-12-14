@@ -841,7 +841,7 @@ class TestPresubmitRunner:
         assert carveout_line < presubmit_line
 
     def test_presubmit_block_before_gate_check(self):
-        """Presubmit block appears before exec gate-check."""
+        """Presubmit block appears before gate-check."""
         content = generate_hook_content(
             "/usr/bin/code-forge gate-check",
             None,
@@ -853,7 +853,7 @@ class TestPresubmitRunner:
         for i, line in enumerate(lines):
             if "code-forge: presubmit" in line and presubmit_line == -1:
                 presubmit_line = i
-            if "exec " in line and "gate-check" in line and gate_line == -1:
+            if line.startswith("/usr/bin/code-forge gate-check ") and gate_line == -1:
                 gate_line = i
         assert presubmit_line != -1, "presubmit block not found"
         assert gate_line != -1, "gate-check not found"
@@ -1003,11 +1003,11 @@ class TestBuiltinD12Check:
         assert carveout_line < d12_line
 
     def test_d12_block_before_gate_check(self):
-        """block placed before exec gate-check."""
+        """block placed before gate-check."""
         content = generate_hook_content("code-forge gate-check", None)
         lines = content.split("\n")
         d12_line = next(i for i, line in enumerate(lines) if "_NON_ASCII=" in line)
-        gate_line = next(i for i, line in enumerate(lines) if "exec code-forge gate-check" in line)
+        gate_line = next(i for i, line in enumerate(lines) if line.startswith("code-forge gate-check "))
         assert d12_line < gate_line
 
     def _run_perl_pattern(self, mode, data):
@@ -1212,7 +1212,7 @@ class TestPlanningLeakGuard:
         mutation scans that share the same exposure.
         """
         content = generate_hook_content("code-forge gate-check", None)
-        assert "git diff --cached --no-relative --name-only" in content
+        assert "diff --cached --no-relative --name-only" in content
 
     def test_planning_leak_guard_disabled_by_default(self):
         """Default generate_hook_content does NOT include the planning-leak guard."""
@@ -1280,7 +1280,7 @@ class TestHookExecutionOrder:
     """Tests for the overall hook execution order."""
 
     def test_hook_execution_order(self):
-        """Full hook ordering: leak -> carveout -> attestation -> -> review -> exec."""
+        """Full hook ordering: leak, carve-out, attestation, mutation, review, then gate-check."""
         content = generate_hook_content("code-forge gate-check", None, planning_leak_guard=True)
         # Use specific anchors to avoid false matches
         idx_gitdir = content.index("git rev-parse --git-dir")
@@ -1289,10 +1289,23 @@ class TestHookExecutionOrder:
         idx_attest = content.index("attestation")
         idx_nonascii = content.index("non-ASCII")
         idx_review = content.index("command -v code-forge")
-        idx_exec = content.index("exec code-forge gate-check")
+        assert '"$_FORGE" review' in content[idx_review:]
+        # The INDEX review must not claim native measurement: the staged
+        # snapshot is measured once by `mutation-check --head INDEX` above, and
+        # a native INDEX review is refused outright ("INDEX source is
+        # unsupported for native mutation review"). The hook therefore routes
+        # the review through the non-native L2 path.
+        assert "FORGE_INDEX_NON_NATIVE_L2=1" in content[idx_review:]
+        idx_gate = content.index("\ncode-forge gate-check ")
 
         assert idx_gitdir < idx_leak < idx_carveout < idx_attest
-        assert idx_attest < idx_nonascii < idx_review < idx_exec
+        assert (
+            idx_attest
+            < idx_nonascii
+            < content.index("mutation-check --head INDEX")
+            < idx_review
+            < idx_gate
+        )
 
     def test_review_block_in_chained_hook(self):
         """In a chained hook, review appears before the chain call and gate-check."""
@@ -1304,9 +1317,9 @@ class TestHookExecutionOrder:
         idx_review = content.index("command -v code-forge")
         # Find the chain CALL line (quoted path with $@), not the comment header
         idx_chain = content.index('"/backup/pre-commit" "$@"')
-        idx_exec = content.index("exec code-forge gate-check")
+        idx_gate = content.index("\ncode-forge gate-check ")
 
-        assert idx_review < idx_chain < idx_exec
+        assert idx_review < idx_chain < idx_gate
 
 
 class TestAttestationOutputCapture:
@@ -1407,9 +1420,9 @@ class TestAttestationOutputCapture:
         bin_dir = self._write_stub_forge(tmp_path, exit_code=1)
         # Inject the old broken mechanism into the generated content
         content = generate_hook_content(str(bin_dir / "code-forge gate-check"), None)
-        content = content.replace(
-            "VERIFY_OUT=$(code-forge verify 2>&1)", "code-forge verify --quiet 2>/dev/null"
-        )
+        current = f"VERIFY_OUT=$({bin_dir / 'code-forge'} verify --head INDEX 2>&1)"
+        assert content.count(current) == 1
+        content = content.replace(current, "code-forge verify --quiet 2>/dev/null")
         content = content.replace(
             '    echo "$VERIFY_OUT" >&2\n    exit 1\n',
             '    echo "code-forge: receipt verification failed.'
