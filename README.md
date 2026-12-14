@@ -1,12 +1,12 @@
 # code-forge
 
-English | [简体中文](README.zh-CN.md)
+English · [简体中文](README.zh-CN.md)
 
 [![PyPI version](https://img.shields.io/pypi/v/code-review-forge.svg?cacheSeconds=300)](https://pypi.org/project/code-review-forge/)
 [![Python](https://img.shields.io/pypi/pyversions/code-review-forge.svg?cacheSeconds=300)](https://pypi.org/project/code-review-forge/)
 [![License](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](https://github.com/HouMinXi/forge/blob/main/LICENSE)
 
-A 5-step code review pipeline for AI coding assistants. Treats review as a
+A 5-step code review pipeline for AI (Artificial Intelligence) coding assistants. Treats review as a
 state machine: three independent passes per cycle, three consecutive clean
 cycles required, any finding resets the counter. The minimum path to a
 commit is 9 static review passes plus a runtime smoke test.
@@ -14,18 +14,18 @@ commit is 9 static review passes plus a runtime smoke test.
 ## Why
 
 AI coding assistants ship code that compiles, runs, and looks right.
-Single-pass review (Copilot, Cursor, CodeRabbit, etc.) catches the obvious
+Single-pass review, such as Copilot, Cursor, or CodeRabbit, catches the obvious
 defects but misses two failure modes:
 
-- **Author and reviewer collapse.** When the same model writes and reviews
+- **Code authorship and review in one context.** When the same model writes and reviews
   the change, it inherits its own blind spots. code-forge runs three
   independent review perspectives (qodo, expert, adversarial) and treats
   their findings as untrusted claims that must be reproduced before any fix.
 - **Self-claimed completion.** Hooks that gate on "I finished" markers are
   bypassable by any agent that can write a string. code-forge gates on
-  actual state: a real `pre-commit` hook running the test suite, a mutation
-  runner proving the tests catch regressions, and a coverage heuristic
-  detecting drift across components.
+  actual state. A real `pre-commit` hook runs the test suite.
+  A mutation runner proves that the tests catch regressions.
+  A coverage heuristic detects drift across components.
 
 ## Quick start
 
@@ -34,7 +34,7 @@ pip install code-review-forge
 code-forge install-skill
 ```
 
-For MCP server support (IDE integration):
+For MCP (Model Context Protocol) server support in an IDE (Integrated Development Environment):
 
 ```bash
 pip install code-review-forge[mcp]
@@ -158,8 +158,7 @@ code-forge install-hooks
 **What this means for your workflow:**
 
 - **Code commits** (`.py`, `.go`, `.rs`, etc.) require a passing review first.
-  The hook runs `code-forge verify` which checks that a full review has been
-  recorded for the staged diff. Without a prior review, the commit is blocked.
+  The hook runs `code-forge verify` to check for a full review of the staged diff. Without a prior review, the commit is blocked.
 - **Doc/config commits** (`.md`, `.yaml`, `.toml`, `LICENSE`, etc.) skip the
   gate automatically -- no review or `--no-verify` needed.
 
@@ -191,22 +190,55 @@ code-forge verify    # check review receipt status
 
 For offline experiments, [compact candidate replay](docs/eval/compact-candidate-replay.md) accepts short replies without granting review or coverage credit.
 
+## Optional change analysis
+
+For a single repository, set `REPOSITORY` to the name your report reader expects.
+Set `BASE` and `HEAD_SHA` to two Git commit IDs. Use a backend authorized to read
+source excerpts, including related code outside the selected diff. This option
+requires `jsonschema>=4.18`, included in the `dev` extra.
+
+```bash
+code-forge review --mode ci --outlet subprocess --report-version v1 \
+  --change-analysis "$REPOSITORY" --baseline "$BASE" --head "$HEAD_SHA"
+```
+
+Forge requests a draft before review and links the explanation to the native
+findings afterward. Read `runs[0].properties.change_analysis` in the v1 report.
+The analysis is static. For `partial`, check `coverage.gaps` before drawing
+conclusions. If analysis fails or exceeds the report size limit, Forge keeps
+the native report and writes `change-analysis unavailable` to standard error.
+A missing analysis does not mean there were no findings.
+
+The analysis links native L1 findings only. Other native results remain in the
+same report and are not included in the analysis coverage status. The shared
+schema permits additional fields. Forge adds two producer-specific fields;
+they do not change the shared 1.0 contract:
+
+- `issues[].attribution_basis` is required for attribution other than `unknown`.
+  It contains `reason_zh` and nonempty `before_evidence_ids` and
+  `after_evidence_ids` arrays. These IDs must reference source evidence from
+  the baseline and target commits, respectively. If present with `unknown`,
+  the same checks apply.
+- `analysis_calls` lists successful backend returns with `phase`
+  (`before-review` or `final`) and `duration_s` from the backend invocation.
+  These durations are separate from defect-review passes; they are not the
+  total review time or evidence that analysis validation succeeded.
+
+[Report schema](docs/forge-change-analysis.schema.json) · [Partial example](docs/examples/change-analysis-partial.json)
+
 ## Backend configuration
 
-Backends can also be set once for all projects in
-`~/.config/code-forge/config.yaml` (override the location with
-`FORGE_CONFIG_DIR`); a backend with the same name in a project's
-`gate.yaml` wins. `code-forge doctor` prints the resolved user-level
+Configure backends for all projects in `~/.config/code-forge/config.yaml`.
+Use `FORGE_CONFIG_DIR` to override this location.
+A backend with the same name in a project's `gate.yaml` wins. `code-forge doctor` prints the resolved user-level
 config path every run.
 
-By default, code-forge uses the `claude` CLI in your PATH with the session
+By default, code-forge uses the `claude` CLI in your `PATH` with the session
 model (no model pin). Three environment variables control the backend:
 
-| Variable | Purpose | Default |
-|---|---|---|
-| `FORGE_BACKEND` | Select a named backend from `gate.yaml` | session-default |
-| `FORGE_OUTLET` | Force outlet: `subprocess` \| `inline` \| `subagent` | auto-detected |
-| `FORGE_LLM_MODEL` | Override model for CLI backends | `claude-sonnet-4-6` |
+- `FORGE_BACKEND`: select a named backend from `gate.yaml`. Default: session-default.
+- `FORGE_OUTLET`: force `subprocess`, `inline`, or `subagent`. Default: auto-detected.
+- `FORGE_LLM_MODEL`: override the model for CLI backends. Default: `claude-sonnet-4-6`.
 
 **Quick examples:**
 
@@ -252,16 +284,17 @@ Retry on 429/5xx:
 
 Editor setup guides:
 - Claude Code: [docs/setup-claude-code.md](docs/setup-claude-code.md)
-- VS Code: [docs/setup-vscode.md](docs/setup-vscode.md)
+- Visual Studio Code: [docs/setup-vscode.md](docs/setup-vscode.md)
 - Cursor: [docs/setup-cursor.md](docs/setup-cursor.md)
 - PyCharm: [docs/setup-pycharm.md](docs/setup-pycharm.md)
 
 ## MCP server (IDE integration)
 
-`code-forge-mcp` is a local stdio MCP server that exposes forge as tools
-callable from any MCP-capable editor (Claude Code, VS Code Copilot, Cursor,
-PyCharm AI Assistant). Reviews route to the configured CN backend -- the
-calling model never reviews its own code.
+`code-forge-mcp` is a local stdio MCP server that exposes forge tools to MCP-capable editors.
+These include Claude Code, Visual Studio Code Copilot, Cursor, and PyCharm AI Assistant.
+Reviews route to the configured China-based backend. The calling model never reviews its own code.
+
+### Server tools
 
 | Tool | Purpose |
 |------|---------|
@@ -285,7 +318,7 @@ claude mcp add forge -- code-forge-mcp
 
 Launch `claude` from the repo root so the server finds `.code-forge/gate.yaml`.
 
-**VS Code** (1.102+, `.vscode/mcp.json`):
+**Visual Studio Code** (1.102+, `.vscode/mcp.json`):
 
 ```json
 {
@@ -299,12 +332,12 @@ Launch `claude` from the repo root so the server finds `.code-forge/gate.yaml`.
 }
 ```
 
-**Gotcha:** GUI editors do not inherit your shell environment. Either wrap
-`code-forge-mcp` in a script that exports the API key, or set `env` in the
-server config. See [docs/setup-mcp.md](docs/setup-mcp.md) for a `pass`-based
+Editors with a GUI (Graphical User Interface) do not inherit your shell environment.
+Wrap `code-forge-mcp` in a script that exports the API key.
+Alternatively, set `env` in the server config. See [docs/setup-mcp.md](docs/setup-mcp.md) for a `pass`-based
 wrapper example and the per-editor MCP configs.
 
-**Verify:** call `forge_resolve_outlet` -- it should name a backend, not
+**Verify:** call `forge_resolve_outlet`. The response names a backend, not
 "key not set". Then call `forge_review` on a real diff.
 
 ### Troubleshooting: stale server processes
@@ -355,28 +388,27 @@ Code Change
 
 ## What ships
 
-| Skill              | Step      | Purpose                                                  |
-|--------------------|-----------|----------------------------------------------------------|
-| code-forge         | Orchestrator | Runs the full 5-step pipeline                         |
-| qodo-review        | Pass 1    | Change-aware pre-review with feature-grouped walkthrough |
-| code-review-expert | Pass 2    | SOLID, architecture, security analysis                   |
-| adversarial-qe     | Pass 3    | Red-team QE with 12 attack dimensions                    |
-| kernel-fp-verify   | Step 3.5  | 10-step false-positive verification protocol             |
-| smoke-test         | Step 4    | Runtime verification with bash assertion primitives      |
+- `code-forge`: orchestrates the full 5-step pipeline.
+- `qodo-review`: Pass 1, change-aware pre-review with a feature-grouped walkthrough.
+- `code-review-expert`: Pass 2, architecture, security, and object-oriented design analysis.
+  The design principles are single responsibility, open-closed, Liskov substitution, interface segregation, and dependency inversion.
+- `adversarial-qe`: Pass 3, red-team quality engineering with 12 attack dimensions.
+- `kernel-fp-verify`: Step 3.5, a 10-step false-positive verification protocol.
+- `smoke-test`: Step 4, runtime verification with bash assertion primitives.
 
-## What code-forge does that others don't
+## What code-forge adds
 
 - **Multi-pass convergence.** Three consecutive clean cycles from three
   independent perspectives. Any finding resets the counter to zero.
   Copilot, CodeRabbit, Cursor, and Devin are single-pass.
-- **Anti-hallucination gates.** code-forge treats LLM review output as
+- **Anti-hallucination gates.** code-forge treats LLM (Large Language Model) review output as
   untrusted claims. Parser-deterministic findings auto-confirm; LLM
   findings require falsification before disposition; Step 4 runs the
   actual code. Prompt-only mitigations cap at 15% hallucination
   reduction; tool grounding reaches 65-80% (CodeAnt and Suprmind data,
   2026).
 - **Real commit gate (R1).** A real `.git/hooks/pre-commit` that runs the
-  test suite and blocks on NEW failures vs a baseline. Gates on diff
+  test suite and blocks on new failures against a baseline. Gates on diff
   content and test results, not a self-claimed marker. Closes the
   terminal-and-IDE bypass that PreToolUse hooks cannot reach.
 - **Mutation-gated review (R2).** Diff-scoped mutation runs after static
@@ -386,31 +418,29 @@ Code Change
   finds the defect.
 - **Cross-component coverage heuristic (R3).** Detects diffs that span
   multiple source areas with a changed function signature. An opt-in
-  components mapping raises an uncertain finding when a hub and a
-  dependent both change in the same diff and no integration test under
-  the dependent's paths matches the configured test patterns.
+  components mapping raises an uncertain finding when both conditions hold.
+  The hub and a dependent both change in the same diff. No integration test
+  under the dependent's paths matches the configured test patterns.
 - **Execution before the verdict.** The reviewed diff is run, not just
-  read. A declared environment is verified against its lockfile by
-  sha256; the run happens in a disposable directory so the reviewed tree
-  stays read-only; a timeout kills the whole descendant process group.
-  The evidence is asymmetric on purpose -- a test failing before the fix
-  is a verdict input, a test passing after it is recorded but cannot
-  confirm a finding. When the environment cannot be grounded, the report
+  read. Forge checks a declared environment against its lockfile by sha256.
+  The run uses a disposable directory, so the reviewed tree stays read-only.
+  A timeout kills the whole descendant process group.
+  A test failing before the fix is a verdict input. Forge records a test
+  passing after the fix, but that result cannot confirm a finding. When the environment cannot be grounded, the report
   says so instead of reasoning against a version the build never used.
 - **Large diffs do not silently review as clean.** Past a token budget a
-  diff is split along def-use lines and each group reviewed separately,
-  with the shared prompt prefix placed ahead of the per-pass role
-  sentence so the backend can cache it. Measured on a 14-file diff that
-  previously lost all three passes to truncation and returned zero
-  findings: 15/15 passes completed, 16-22 findings per cycle, billed
-  input per pass down from 65,748 to 21,987 tokens. Under-budget diffs
+  diff splits along def-use lines for separate review of each group.
+  The shared prompt prefix precedes the per-pass role sentence so the
+  backend can cache it. On one 14-file diff, all three passes previously truncated and returned
+  zero findings. After splitting, 15/15 passes completed, with 16-22
+  findings per cycle. Billed input per pass fell from 65,748 to 21,987 tokens. Under-budget diffs
   keep the byte-identical single-pass path. A reply truncated inside its
   own reasoning is salvaged only where the verdict is already complete,
   never into a clean round.
 
 ## Measured quality
 
-Measured on 150 entries built from SWE-bench Verified (75 real defect diffs
+Measured on 150 entries built from `SWE-bench Verified` (75 real defect diffs
 and 75 clean controls from 11 repositories), one run per entry, backend
 `mimo-v2.5-pro`. At the default three clean rounds, entry-level: recall
 0.800, precision 0.588, F1 0.678. Finding-level at the same depth:
@@ -418,17 +448,16 @@ precision 40.1%, recall 49.3%, F1 0.442. Going from one clean round to
 three raised recall (52 to 60 of 75 defects caught) and left precision
 where it was. Turning the falsification gate off makes every one of the
 150 entries exit HOLD, including all 75 clean controls. A later depth-1 arm on the same
-corpus used `agnes-cn`, another used local `qwen-27b-dflash`
-(Qwen3.8-27B UD-IQ4_XS with a DFlash2 draft; thinking off, then a later
-arm with thinking on), and a later set of four
-arms ran the international Agnes effort ladder (`agnes-intl` none /
-xhigh / max) plus `onmi-gemini3.6`; those tables are in
-[docs/EVALUATION.md](docs/EVALUATION.md).
+corpus used `agnes-cn`. Another used local `qwen-27b-dflash`
+(`Qwen3.8-27B UD-IQ4_XS` with a DFlash2 draft), first with thinking off
+and later with thinking on. Four later arms used the international Agnes
+effort ladder (`agnes-intl` none / xhigh / max) plus `onmi-gemini3.6`.
+Their tables are in [evaluation results](docs/EVALUATION.md).
 
 These numbers are point estimates with no error bar, and they are not
 comparable to published figures from other tools because the ground truth
 differs. The full tables, the corpus construction, and the caveats are in
-[docs/EVALUATION.md](docs/EVALUATION.md).
+[evaluation results](docs/EVALUATION.md).
 
 ## Honest limitations
 
@@ -436,26 +465,29 @@ differs. The full tables, the corpus construction, and the caveats are in
   repository is registered with code-review-graph and has its own
   graph, code-forge reports that sibling's direct callers of a changed
   symbol. The finding is advisory and never blocks. It follows the call
-  one hop and stops, so a caller of that caller is invisible. When the primary
-  cross-repo runner resolves no named changed symbols, it emits an immediate
-  stdout advisory attributed to the primary repository: direct-caller impact
-  was not evaluated. This message is not a finding and does not change the
-  gate. The cross-repo host can also retain an execution-bound diagnostic
+  one hop and stops, so a caller of that caller is invisible. When the primary cross-repo runner resolves no named changed symbols,
+  it emits an immediate stdout advisory for the primary repository.
+  The advisory states that it did not evaluate direct-caller impact. This message is not a finding and does not change the
+  gate.
+
+  The cross-repo host can also retain an execution-bound diagnostic
   under the primary repository's `.code-forge/advisory-diagnostics`, with a
   strict reader supplying the existing CLI/MCP presentation. This bounded
   Linux-only storage path captures inputs at their actual consumption stages,
   not as an atomic configuration or graph snapshot. Unsupported storage or
   consumed relative graph-root bindings leave analysis and the immediate
   warning intact, with a separate persistence-unavailable warning. See the
-  [v1 contract and support limits](docs/cross-repo-diagnostics-v1.md). An empty
+  [v1 contract and support limits](docs/cross-repo-diagnostics-v1.md).
+
+  An empty
   findings list does not establish global absence of impact. After named targets
   resolve, a separate [immediate query summary](docs/cross-repo-query-summary.md)
   reports completed, attempted and unavailable registered sibling entries, or
-  an empty/unavailable registry scope. Entries may repeat repositories. Cache
+  an empty/unavailable registry scope. Entries can repeat repositories. Cache
   reuse emits no new summary; these counts are not persisted v1 diagnostics.
   Unregistered repositories are not queried, so their impact is unknown.
-  Missing or unreadable registered graphs and an empty sibling registry are
-  reported separately in infrastructure diagnostics; an empty findings list
+  Infrastructure diagnostics separately report missing or unreadable
+  registered graphs and an empty sibling registry. An empty findings list
   alone does not establish that analysis ran successfully. These static graph
   results do not prove execution impact. Cross-repo commit dependencies such
   as Chromium's `Cq-Depend` are outside what it models.
@@ -470,38 +502,37 @@ differs. The full tables, the corpus construction, and the caveats are in
   exist outside the review pipeline: `scripts/noqa_suppressions.py` reports
   which explicit `# noqa` suppressions were added, removed or re-pointed
   between two commits ([details](docs/maintainability-noqa-tracking.md)). It
-  counts comments, not diagnostics Ruff actually suppressed, and no CI job
+  counts comments, not diagnostics Ruff actually suppressed, and no CI (Continuous Integration) job
   reads it.
 - **No performance regression suite.** No benchmark harness equivalent to
-  Rust's `perf.rust-lang.org`. One narrow check does exist outside the review
-  pipeline: `scripts/perf_regression.py` times `parse_diff_files` on a fixed
-  diff, runs it seven times, and reports when the median is more than 50% above
-  the stored baseline. On the same controlled runner, record a baseline with
+  Rust's `perf.rust-lang.org`. One narrow check exists outside the review
+  pipeline. `scripts/perf_regression.py` times `parse_diff_files` on a fixed
+  diff seven times. It reports when the median exceeds the stored baseline
+  by more than 50%. On the same controlled runner, record a baseline with
   `python scripts/perf_regression.py --runner my-runner --record > baseline.json`
   and compare with
   `python scripts/perf_regression.py --runner my-runner --baseline baseline.json`.
+
   Use the same runner label only when the host/build and measurement conditions
   are comparable. The script also checks the recorded interpreter implementation,
-  interpreter version, OS family, and machine architecture. A different or
+  interpreter version, operating system family, and machine architecture. A different or
   missing signature, old v1 baseline, different workload, or invalid median is
   incomparable (exit 2). The signature cannot verify equivalent hardware, load,
   or interpreter builds. A slower test does not
   count, and the script does not say why a change got slower. The median of
-  seven runs is less moved by one slow sample than a single timing would be, but
-  one sample can still move it, depending on where it lands among the others.
+  seven runs is less sensitive to one slow sample than a single timing.
+  One sample can still move the median, depending on its position.
   Each timed call must return the fixture's exact paths and added line numbers.
   That does not show how the function computed the answer. code-forge
   still cannot tell you a change made a hot path slower.
 - **R3 is artifact-presence, not coverage proof.** The cross-component
   check confirms an integration test file exists under the expected path;
   it does not verify that the test exercises the specific code that
-  changed. A present-but-stale test passes the gate. A standalone reader,
-  `python -m code_forge.e2e_evidence`, can judge a record written by a test run
-  that loaded the plugin with pytest's `-p code_forge.e2e_record`, and say
-  whether a test in a file reached its call phase in a named run of a named
-  commit. It is not wired into the review
-  pipeline, it gates nothing, and the paragraph above still holds: nothing in
-  code-forge checks that an e2e artifact covers the changed path.
+  changed. A present-but-stale test passes the gate. The standalone reader `python -m code_forge.e2e_evidence` judges records
+  from test runs that load pytest's `-p code_forge.e2e_record` plugin.
+  It reports whether a test in a file reached its call phase in a named
+  run of a named commit. The reader is separate from the review pipeline and gates nothing.
+  code-forge does not check that an e2e artifact covers the changed path.
 
 Static review (3-cycle convergence) is one layer. code-forge learned
 from its own Phase 2 experience where 9 static passes and 639 mock tests
@@ -518,7 +549,7 @@ passes count.
 
 Working on code-forge itself needs the dev extras -- the test runner,
 linter, and mutation runner all live there. Semgrep is a separate extra
-because PATH, the forge venv, and the declared pin must stay on one series:
+because `PATH`, the forge venv, and the declared pin must stay on one series:
 
 ```bash
 pip install -e '.[dev,mcp,semgrep]'
@@ -531,10 +562,9 @@ stopped shipping Intel Mac binaries. On Apple Silicon, use native arm64 Python.
 The platform-specific extra selects the appropriate range automatically.
 
 `doctor` prints a `python-deps` line for each declared dependency, so a
-missing or wrong-version package shows up at install time. Without it the
-symptom surfaces much later and points the wrong way: mutmut 2.x under a
-`>=3.4` requirement aborts every mutation run with a module-path error
-that reads like a bug in the review.
+missing or wrong-version package shows up at install time. Without this check, the symptom appears much later. For example, mutmut
+2.x under a `>=3.4` requirement aborts every mutation run with a module-path
+error. That error looks like a bug in the review.
 
 The dev extra pins `pytest==9.2.0`. The target test contract is CPython 3.14,
 including the interpreter inside mutation sandboxes. CPython 3.12 remains
@@ -564,9 +594,9 @@ repo's `skills/<name>`. Hook installation is manual -- see
 ## Enabling the commit gate (R1)
 
 `install-skill` and `./install.sh` install the review **skills** only -- they
-do not set up enforcement. The R1 pre-commit gate -- the un-fakeable layer that
-runs the test suite on every commit and blocks on new failures, regardless of
-what the in-editor review claims -- is a separate, manual step:
+do not set up enforcement. The R1 pre-commit gate requires a separate manual step. It runs the test
+suite on every commit and blocks on new failures, regardless of the
+in-editor review claims:
 
 For running this gate in CI rather than as a local hook, see
 [docs/setup-ci.md](docs/setup-ci.md).
@@ -583,7 +613,7 @@ For running this gate in CI rather than as a local hook, see
    `timeout_seconds` also bounds the mutation baseline run. In CI mode a
    baseline that exceeds it means no mutation evidence, so the review FAILs
    with `CI: mutation not measured: baseline tests timed out after Ns`
-   (LOCAL mode records a dismissed skip instead).
+   (`LOCAL` mode records a dismissed skip instead).
 
    `command[0]` must be a known runner (`python3`, `python`, `pytest`, `cargo`,
    `go`, `make`, `npm`, `npx`, `node`); no shell metacharacters are allowed.
@@ -608,23 +638,28 @@ For running this gate in CI rather than as a local hook, see
 
 The skills give you the review passes; this gate is what makes a green verdict
 mean the tests actually pass. Without it, an in-editor review that never ran can
-still reach a commit. Commits that stage only non-code files (docs, config,
-metadata such as `.md`, `.yaml`, `.toml`, `LICENSE`, `README`) are detected by
-the hook and skip the gate automatically -- no receipts and no `--no-verify`
-needed. Any staged file outside that set, including unknown extensions, re-arms
+still reach a commit. The hook automatically skips the gate for commits that stage only
+non-code files. These include docs, config, and metadata such as `.md`,
+`.yaml`, `.toml`, `LICENSE`, and `README`. These commits need neither
+receipts nor `--no-verify`. Any staged file outside that set, including unknown extensions, re-arms
 the gate for the whole commit.
 
 Known-failure waivers require complete structured pytest outcomes from one
 direct `python -m pytest` or `python3 -m pytest` invocation (also supported
 with `-B` before `-m`). The gate inserts a unique first `-p` bootstrap and
 preserves the original arguments, selection, `PYTEST_ADDOPTS` and
-`PYTEST_PLUGINS`. Runtime qualification currently covers exact pytest 8.4.2
-on CPython 3.9, 9.1.0 / 9.2.0 on CPython 3.14 and 9.1.1 / 9.2.0 on CPython 3.12, with optimization disabled and
-the default bytecode cache location (or `-B`). The former qualifies only
+`PYTEST_PLUGINS`. Runtime qualification currently covers these exact versions, with
+optimization disabled and the default bytecode cache location (or `-B`):
+
+- pytest 8.4.2 on CPython 3.9.
+- pytest 9.1.0 / 9.2.0 on CPython 3.14.
+- pytest 9.1.1 / 9.2.0 on CPython 3.12.
+
+The first combination qualifies only
 the standalone reporter, while Forge itself still requires Python 3.12
-or later. Node identities that cannot be encoded as UTF-8, including POSIX
-filenames containing undecodable bytes, run normally but cannot receive a
-known-failure waiver. Other runtime shapes execute normally
+or later. Node identities that cannot be encoded as UTF-8 run normally but
+cannot receive a known-failure waiver. This limit includes filenames with
+undecodable bytes on POSIX (Portable Operating System Interface) systems. Other runtime shapes execute normally
 but cannot waive exit 1. Plugins imported earlier through environment or
 configuration `-p` options, replaced cleanup methods, multiple sessions,
 xdist, forked execution and reruns also make a waiver unavailable.
@@ -634,20 +669,22 @@ plugin wrappers, historical configure replay and caught `pytest.exit`
 calls. An aborted test loop cannot receive a waiver, even after all phase
 reports. Reaching `--maxfail` or `-x` therefore blocks a waiver; a completed
 known-failure run below that limit can still waive. Passing exit-0 runs retain
-success. Replaced dispatch
+success.
+
+Replaced dispatch
 boundaries refuse evidence. A nonempty merged `PYTHONPYCACHEPREFIX` declines
 capture before allocating a bootstrap; the original command and environment
 still run, with exit-0 success preserved and no exit-1 waiver. An empty prefix
 retains normal capture. The gate never deletes caller-owned external caches.
 
-Reporter source may be system-owned or hard-linked; its regular-file,
+Reporter source can be system-owned or hard-linked; its regular-file,
 byte-limit, identity and digest checks still apply. Invocation bindings,
 bootstrap files and receipts must remain user-owned with a single link.
 Cleanup recognizes only this unique bootstrap's ordinary or optimized
 `.pyc` and pytest rewrite `.pyc`/`.pyo` filenames, independently of waiver
-qualification. Cache tags and pytest versions use bounded ASCII forms
-of at most 64 characters, optimization names at most 16 alphanumeric
-characters, and at most 16 cache entries are removed. Unknown or unrelated
+qualification. Cache tags and pytest versions use bounded American Standard Code for Information
+Interchange forms of at most 64 characters. Optimization names allow at most
+16 alphanumeric characters. Cleanup removes at most 16 cache entries. Unknown or unrelated
 files are preserved and reported.
 Capture descriptor-close errors revoke waiver authority and are reported
 without overriding the pytest command's successful exit status.
@@ -660,9 +697,9 @@ operating system's argument limit, the gate runs the original command once
 without waiver authority. Other process launch errors retain their normal
 failure behavior.
 
-A waiver requires at least one failed call, all selected tests to close,
-zero collection/setup/teardown/internal errors, and each exact failed node
-to have baseline status `failed`. Terminal stdout/stderr never authorize
+A waiver requires at least one failed call and all selected tests to close.
+It requires zero collection/setup/teardown/internal errors. Each exact
+failed node must have baseline status `failed`. Terminal stdout/stderr never authorize
 it. Missing or invalid evidence blocks exit 1, even with
 `FORGE_ALLOW_NO_BASELINE=1`; that opt-in applies only to valid evidence when
 no baseline exists. Early stopping with `-x` or `--maxfail` can leave selected
@@ -678,14 +715,12 @@ compatibility debt and are unchanged by structured exit-1 evidence.
 
 ## Hooks (reference implementations)
 
-| Hook                          | Trigger               | Purpose                       |
-|-------------------------------|-----------------------|-------------------------------|
-| `check_worktree.sh`           | PreToolUse Edit/Write | Block edits in main worktree  |
-| `check_non_ascii.sh`          | PreToolUse Write/Edit | Non-ASCII character detection |
-| `check_read_before_edit.sh`   | PreToolUse Edit       | 1:1 read-before-edit ratio    |
-| `check_review_tracker.sh`     | PostToolUse Bash      | Review cycle state machine    |
-| `check_git_commit_review.sh`  | PreToolUse Bash       | Block unreviewed commits      |
-| `check_git_push_review.sh`    | PreToolUse Bash       | Block unreviewed pushes       |
+- `check_worktree.sh`: PreToolUse Edit/Write; blocks edits in the main worktree.
+- `check_non_ascii.sh`: PreToolUse Write/Edit; detects characters outside the American Standard Code for Information Interchange.
+- `check_read_before_edit.sh`: PreToolUse Edit; enforces a 1:1 read-before-edit ratio.
+- `check_review_tracker.sh`: PostToolUse Bash; tracks the review cycle state machine.
+- `check_git_commit_review.sh`: PreToolUse Bash; blocks unreviewed commits.
+- `check_git_push_review.sh`: PreToolUse Bash; blocks unreviewed pushes.
 
 Some hooks contain environment-specific logic (Kerberos auth, pattern
 matching) you will need to adapt. See `hooks/README.md`.
@@ -710,9 +745,9 @@ A backward-compatible symlink at `test-library/` points to
 
 ## Documentation
 
-- [docs/ROADMAP.md](docs/ROADMAP.md) -- shipped milestones, the current one, and what is next
-- [docs/EVALUATION.md](docs/EVALUATION.md) -- measured review quality on a SWE-bench Verified corpus
-- [docs/REFERENCES.md](docs/REFERENCES.md) -- the papers the design leans on and what each is used for
+- [Roadmap](docs/ROADMAP.md) -- shipped milestones, the current one, and what is next
+- [evaluation results](docs/EVALUATION.md) -- measured review quality on a `SWE-bench Verified` corpus
+- [Design references](docs/REFERENCES.md) -- the papers the design leans on and what each is used for
 - [docs/manual.md](docs/manual.md) -- end-to-end walkthrough (English and Chinese)
 - [docs/configuration.md](docs/configuration.md) -- field-by-field configuration reference
 - `evidence/cross-model-complementarity.md` -- why 3 different review passes
@@ -727,7 +762,7 @@ A backward-compatible symlink at `test-library/` points to
 Issues and discussion: <https://github.com/HouMinXi/forge/issues>.
 
 Lint is diff-scoped because the baseline is not ruff-clean; see
-[CONTRIBUTING.md](CONTRIBUTING.md).
+[the contribution guide](CONTRIBUTING.md).
 
 ## License
 

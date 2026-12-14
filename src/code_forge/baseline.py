@@ -87,14 +87,18 @@ def resolve_baseline(
     head_spec: Optional["GitRefBaseline"],
     paths: list[Path],
     cwd: Path,
+    *,
+    original_objects: bool = False,
 ) -> ResolvedReview:
     """Resolve (baseline, head, paths) to concrete review subject.
+
+    original_objects pairs a committed review with immutable source evidence.
 
     Raises:
         BaselineResolutionError: invalid combination.
     """
     if isinstance(baseline_spec, GitRefBaseline):
-        return _resolve_git(baseline_spec, head_spec, paths, cwd)
+        return _resolve_git(baseline_spec, head_spec, paths, cwd, original_objects=original_objects)
     if isinstance(baseline_spec, SnapshotBaseline):
         if head_spec is not None:
             raise BaselineResolutionError(
@@ -111,9 +115,13 @@ def resolve_baseline(
     raise BaselineResolutionError("unknown baseline spec type: %s" % type(baseline_spec))
 
 
-def _list_tree_paths(root: Path, args: list[str]) -> set[str]:
+def _list_tree_paths(root: Path, args: list[str], *, original_objects: bool = False) -> set[str]:
     try:
-        result = subprocess.run(["git", "-C", str(root), *args], capture_output=True, timeout=120)
+        result = subprocess.run(
+            ["git", *(["--no-replace-objects"] if original_objects else []), "-C", str(root), *args],
+            capture_output=True,
+            timeout=120,
+        )
     except (OSError, subprocess.SubprocessError) as exc:
         raise BaselineResolutionError(
             "could not list %s (cwd=%s): %s" % (" ".join(args), root, exc)
@@ -131,7 +139,12 @@ def _list_tree_paths(root: Path, args: list[str]) -> set[str]:
 
 
 def _refuse_phantom_paths(
-    diff: str, root: Path, trees: tuple[str, ...], *, include_live: bool = True
+    diff: str,
+    root: Path,
+    trees: tuple[str, ...],
+    *,
+    include_live: bool = True,
+    original_objects: bool = False,
 ) -> None:
     """Every path the diff names must exist in one of the trees or the worktree.
 
@@ -154,7 +167,11 @@ def _refuse_phantom_paths(
     anchor = toplevel(root)
     known: set[str] = set()
     for tree in trees:
-        known |= _list_tree_paths(anchor, ["ls-tree", "-r", "--name-only", "--full-name", "-z", tree])
+        known |= _list_tree_paths(
+            anchor,
+            ["ls-tree", "-r", "--name-only", "--full-name", "-z", tree],
+            original_objects=original_objects,
+        )
     if include_live:
         known |= _list_tree_paths(anchor, ["ls-files", "--full-name", "-z"])
         known |= _list_tree_paths(
@@ -210,6 +227,8 @@ def _resolve_git(
     head_spec: Optional[GitRefBaseline],
     paths: list[Path],
     cwd: Path,
+    *,
+    original_objects: bool = False,
 ) -> ResolvedReview:
     """B3 resolution -- git mode.
 
@@ -226,9 +245,11 @@ def _resolve_git(
         raise BaselineResolutionError(
             "baseline cannot be a pseudo-ref (%s); pseudo-refs are head-only" % baseline_spec.ref
         )
-    base_sha = resolve_git_ref(baseline_spec.ref, cwd)  # raises if ref unknown
-
     head = head_spec if head_spec is not None else GitRefBaseline(WORKING)
+    if original_objects and is_pseudo_ref(head.ref):
+        raise BaselineResolutionError("original-object review requires two immutable Git commits")
+    object_options = {"original_objects": True} if original_objects else {}
+    base_sha = resolve_git_ref(baseline_spec.ref, cwd, **object_options)
     subject_tree = None
     if head.ref == WORKING:
         diff = working_tree_diff(base_sha, paths, cwd)
@@ -245,19 +266,19 @@ def _resolve_git(
         )
         head_sha = resolve_git_ref("HEAD", cwd)
     else:
-        head_sha = resolve_git_ref(head.ref, cwd)
-        diff = git_diff(base_sha, head_sha, paths, cwd)
+        head_sha = resolve_git_ref(head.ref, cwd, **object_options)
+        diff = git_diff(base_sha, head_sha, paths, cwd, **object_options)
     anchor = toplevel(cwd)
     if subject_tree is not None:
         _refuse_phantom_paths(diff, cwd, (base_sha, subject_tree), include_live=False)
     else:
-        _refuse_phantom_paths(diff, cwd, (base_sha, head_sha))
+        _refuse_phantom_paths(diff, cwd, (base_sha, head_sha), **object_options)
     repo_root = str(anchor)
     source_files = _review_paths_from_root(paths, anchor, cwd)
 
     target_kind = head.ref if head.ref in (WORKING, INDEX) else "COMMIT"
     if target_kind == "COMMIT":
-        subject_tree = tree_of(head_sha, cwd)
+        subject_tree = tree_of(head_sha, cwd, **object_options)
     return ResolvedReview(
         source_files=source_files,
         baseline_content=None,

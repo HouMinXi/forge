@@ -209,6 +209,28 @@ def _load_report_state(state_path: Path, host_attribution: Any) -> tuple[Any, bo
     return load_state_snapshot(state_path, expected_sha256=expected)
 
 
+def _start_change_analysis(args, resolved, backend, context_text, graph_error):
+    from .change_analysis import AnalysisError, analyse_changes
+
+    try:
+        return analyse_changes(
+            Path(resolved.repo_root),
+            resolved.base_sha,
+            resolved.head_sha,
+            repository=args.change_analysis,
+            backend=backend,
+            paths=[str(p) for p in resolved.source_files] if args.paths else None,
+            context_text=context_text,
+            graph_error=graph_error,
+        )
+    except AnalysisError as exc:
+        print(
+            "code-forge: change-analysis unavailable: %s; inspect analysis inputs and retry" % exc,
+            file=sys.stderr,
+        )
+        return None
+
+
 def _emit_host_attributed_view(host_attribution, state_path: Path, *, as_json: bool = False) -> None:
     """Print an optional live view without modifying the review report."""
     counts = None
@@ -375,6 +397,7 @@ def _emit_ci_output(
     with_summary: bool = False,
     summary_state_sha256: str | None = None,
     summary_receipt_snapshot=None,
+    change_analysis_session=None,
 ) -> tuple[dict[str, int] | None, dict | None] | None:
     """Emit SARIF to stdout and summary to stderr in CI mode.
 
@@ -402,6 +425,7 @@ def _emit_ci_output(
         raise ValueError("unsupported report version")
     from .receipt_provenance import receipt_finding_provenance
     from .report_presentation import (
+        add_change_analysis,
         add_host_attribution_counts,
         prepare_legacy_report,
         prepare_report_views,
@@ -420,7 +444,11 @@ def _emit_ci_output(
     except (OSError, ValueError, RuntimeError):
         pass
     authority = host_attribution if report_version == "v1" else None
-    if authority is None and with_summary and summary_state_sha256 is not None:
+    if (
+        authority is None
+        and (with_summary or change_analysis_session is not None)
+        and summary_state_sha256 is not None
+    ):
         authority = {"state_sha256": summary_state_sha256}
     final_state, snapshot_matches = _load_report_state(state_path, authority)
     attribution_matches = snapshot_matches and authority is host_attribution
@@ -431,6 +459,19 @@ def _emit_ci_output(
         return None
     tool_versions = {name: capture_tool_version(tc.command, tc.args) for name, tc in registry.items()}
     advisories = _load_advisories(state_path.parent / "advisory-findings.json")
+    analysis = None
+    if change_analysis_session is not None:
+        from .change_analysis import AnalysisError
+
+        try:
+            if not recorded_completion_matches or summary_state_sha256 is None:
+                raise AnalysisError("review state does not match this invocation")
+            analysis = change_analysis_session.finalize(final_state)
+        except AnalysisError as exc:
+            print(
+                "code-forge: change-analysis unavailable: %s; inspect analysis inputs and retry" % exc,
+                file=sys.stderr,
+            )
     log_dict = build_sarif_log(
         final_state,
         tool_versions,
@@ -440,7 +481,14 @@ def _emit_ci_output(
         advisories=advisories or None,
         manifest=manifest,
         assertion_outcome=assertion_outcome,
+        **({"change_analysis": analysis} if analysis is not None else {}),
     )
+    if analysis is not None:
+        # Size the native report first. An empty property bag would change its bytes.
+        run = log_dict["runs"][0]
+        analysis = run["properties"].pop("change_analysis")
+        if not run["properties"]:
+            del run["properties"]
     legacy_summary = format_summary(
         final_state,
         advisory_count=len(advisories),
@@ -474,6 +522,15 @@ def _emit_ci_output(
                 stdout = add_host_attribution_counts(stdout, counts)
                 if stdout != prepared.stdout:
                     published_counts = counts
+        if analysis is not None:
+            extended = add_change_analysis(stdout, analysis)
+            if extended == stdout:
+                print(
+                    "code-forge: change-analysis unavailable: cannot extend the v1 report; "
+                    "check the native report and retry with fewer paths",
+                    file=sys.stderr,
+                )
+            stdout = extended
         print(stdout, file=sys.stdout)
         # Order: legacy summary (+ optional budget qualifier in prepared.stderr)
         # then §5 classification line. print() adds the trailing newline.
@@ -907,6 +964,11 @@ def _build_parser() -> argparse.ArgumentParser:
         help="report presentation version (omit for the ordinary CI text summary; "
         "v1: legacy; v2: ordinary single-repository CI subprocess only; "
         "local-v1 / local-summary-v1 / ci-v1 / ci-summary-v1: ordinary LOCAL / CI subprocess JSON file)",
+    )
+    review_parser.add_argument(
+        "--change-analysis",
+        metavar="REPOSITORY",
+        help="attach version-bound behavior analysis to explicit --report-version v1 CI output",
     )
     review_parser.add_argument(
         "--json-report-file",
@@ -4717,6 +4779,26 @@ def _run(args, env, cwd: Path, *, audit_diagnostics=None) -> Verdict:
     # Only the CLI parser's omitted selector opts into the CI text summary.
     # An explicit v1 keeps the legacy presentation (including MCP's v1 pin).
     requested_report = getattr(args, "report_version", "v1")
+    analysis_requested = getattr(args, "change_analysis", None) is not None
+    if analysis_requested:
+        from .change_analysis import AnalysisError, schema_validator
+
+        if (
+            requested_report != "v1"
+            or resolve_mode(args.mode, env, sys.stdout.isatty()) != Mode.CI
+            or getattr(args, "whole_file", None)
+            or getattr(args, "canary", False)
+            or getattr(args, "outlet", None) not in (None, "subprocess", "cli")
+            or getattr(args, "scope_ticket_dir", None) is not None
+            or getattr(args, "diagnostic_ticket_dir", None) is not None
+        ):
+            raise CliError(
+                "--change-analysis requires explicit --report-version v1 and ordinary CI subprocess review"
+            )
+        try:
+            schema_validator()
+        except AnalysisError as exc:
+            raise CliError(str(exc)) from exc
     report_version = "v1" if requested_report is None else requested_report
     if report_version not in ("v1", "v2", "local-v1", "local-summary-v1", "ci-v1", "ci-summary-v1"):
         raise CliError("unsupported report version")
@@ -4882,7 +4964,13 @@ def _run(args, env, cwd: Path, *, audit_diagnostics=None) -> Verdict:
             raise CliError(
                 "L1 supplement requires ordinary POSIX LOCAL review with an explicit OpenAI backend and --outlet subprocess"
             )
-    if report_version in ("v2", "local-v1", "local-summary-v1", "ci-v1", "ci-summary-v1"):
+    if analysis_requested or report_version in (
+        "v2",
+        "local-v1",
+        "local-summary-v1",
+        "ci-v1",
+        "ci-summary-v1",
+    ):
         # Cross-repository dispatch reads siblings independently of backend trust.
         _, report_siblings = _load_gate_siblings(gate_yaml_path)
         if (
@@ -4894,7 +4982,8 @@ def _run(args, env, cwd: Path, *, audit_diagnostics=None) -> Verdict:
             )
         ):
             raise CliError(
-                f"--report-version {report_version} does not support cross-repository, canary or kernel review"
+                ("--change-analysis" if analysis_requested else f"--report-version {report_version}")
+                + " does not support cross-repository, canary or kernel review"
             )
     if scope_ticket_directory is not None and not gate_data.get("siblings"):
         raise CliError("--scope-ticket-dir requires cross-repository review")
@@ -4988,6 +5077,8 @@ def _run(args, env, cwd: Path, *, audit_diagnostics=None) -> Verdict:
         has_explicit_backend=has_explicit_backend,
         reachability_fn=_reachability,
     )
+    if analysis_requested and outlet != "subprocess":
+        raise CliError("--change-analysis requires subprocess review")
     if (
         report_version in ("v2", "local-v1", "local-summary-v1", "ci-v1", "ci-summary-v1")
         and outlet != "subprocess"
@@ -5137,7 +5228,13 @@ def _run(args, env, cwd: Path, *, audit_diagnostics=None) -> Verdict:
     baseline_spec, head_spec = _build_baseline_specs(args, cwd, warn=warn)
     initial_paths = _paths(args, cwd, resolved=None)
     try:
-        resolved = resolve_baseline(baseline_spec, head_spec, initial_paths, cwd)
+        resolved = resolve_baseline(
+            baseline_spec,
+            head_spec,
+            initial_paths,
+            cwd,
+            **({"original_objects": True} if analysis_requested else {}),
+        )
     except BaselineResolutionError as exc:
         raise CliError(
             "baseline resolution failed: %s" % exc,
@@ -5154,6 +5251,11 @@ def _run(args, env, cwd: Path, *, audit_diagnostics=None) -> Verdict:
         effective_paths = _paths(args, cwd, resolved=resolved)
         if effective_paths:
             resolved = replace(resolved, source_files=effective_paths)
+
+    if analysis_requested and (
+        resolved.target_kind != "COMMIT" or not resolved.base_sha or not resolved.head_sha
+    ):
+        raise CliError("--change-analysis requires two immutable Git commits")
 
     # The reviewed paths are spelled from the checkout root, so the mutation
     # runner must be bound there too: bound to a subdirectory it would mutate
@@ -5334,10 +5436,13 @@ def _run(args, env, cwd: Path, *, audit_diagnostics=None) -> Verdict:
     if _kernel_source is not None:
         _sources.append(_kernel_source)
     _kernel_failed = False
+    _graph_problem = None
     _non_kernel_text = ""
 
     def _context_error(name, msg):
-        nonlocal _kernel_failed
+        nonlocal _kernel_failed, _graph_problem
+        if name == _graph_source.name:
+            _graph_problem = "graph_triage failed"
         if name == "kernel_context":
             _kernel_failed = True
             warn("kernel-context: reason=unavailable")
@@ -5376,6 +5481,7 @@ def _run(args, env, cwd: Path, *, audit_diagnostics=None) -> Verdict:
                 warn(message)
         _context_sources_text = "\n\n".join(s for s in (_non_kernel_text, _kernel_text) if s)
         if _graph_source.name in _ctx.skipped_sources or _graph_source.name in _ctx.refused_sources:
+            _graph_problem = "graph_triage stale or refused"
             _pre_graph_findings = []
         else:
             _pre_graph_findings = (
@@ -5383,6 +5489,7 @@ def _run(args, env, cwd: Path, *, audit_diagnostics=None) -> Verdict:
             )
         _context_rows = list(_ctx.rows)
     except Exception as exc:  # noqa: BLE001 - advisory path, named
+        _graph_problem = "context acquisition failed"
         warn("context sources unavailable: " + type(exc).__name__)
         _graph_impact_context = ""
         _context_sources_text = ""
@@ -5395,6 +5502,13 @@ def _run(args, env, cwd: Path, *, audit_diagnostics=None) -> Verdict:
             )
         _pre_graph_findings = []
         _context_rows = []
+
+    analysis_session = None
+    if analysis_requested:
+        analysis_session = _start_change_analysis(
+            args, resolved, backend, _context_sources_text, _graph_problem
+        )
+    _change_analysis_text = analysis_session.review_text() if analysis_session is not None else ""
 
     falsifier = build_falsifier(
         engine_choice,
@@ -5447,6 +5561,8 @@ def _run(args, env, cwd: Path, *, audit_diagnostics=None) -> Verdict:
     )
     if supplement_enabled and (engine_choice == "stub" or _l1_est_tokens > _group_budget):
         raise CliError("L1 supplement requires the real ungrouped L1 review path")
+    if _change_analysis_text:
+        _l1_est_tokens += (len(_change_analysis_text) + 31) // 4
     if _l1_est_tokens <= _group_budget:
         l1_provider = build_l1_provider(
             engine_choice,
@@ -5465,6 +5581,7 @@ def _run(args, env, cwd: Path, *, audit_diagnostics=None) -> Verdict:
             retry_timeout=bool(retry_cfg.get("retry_timeout", False)),
             pass_stagger_s=float(retry_cfg.get("l1_pass_stagger_s", 0.0) or 0.0),
             review_lenses=review_lenses,
+            change_analysis_text=_change_analysis_text,
         )
     else:
         from .graph_triage import _run_sem
@@ -5527,6 +5644,7 @@ def _run(args, env, cwd: Path, *, audit_diagnostics=None) -> Verdict:
                 retry_timeout=bool(retry_cfg.get("retry_timeout", False)),
                 pass_stagger_s=float(retry_cfg.get("l1_pass_stagger_s", 0.0) or 0.0),
                 review_lenses=review_lenses,
+                change_analysis_text=_change_analysis_text,
             )
         else:
             import dataclasses as _dc
@@ -5582,6 +5700,7 @@ def _run(args, env, cwd: Path, *, audit_diagnostics=None) -> Verdict:
                 retry_timeout=bool(retry_cfg.get("retry_timeout", False)),
                 pass_stagger_s=float(retry_cfg.get("l1_pass_stagger_s", 0.0) or 0.0),
                 review_lenses=review_lenses,
+                change_analysis_text=_change_analysis_text,
             )
 
     if supplement_id is not None:
@@ -5766,7 +5885,9 @@ def _run(args, env, cwd: Path, *, audit_diagnostics=None) -> Verdict:
                 )
                 else None
             )
-            if mode is Mode.CI and (default_summary or report_version == "ci-summary-v1"):
+            if mode == Mode.CI and (
+                default_summary or report_version == "ci-summary-v1" or analysis_session is not None
+            ):
                 ci_summary_state = []
             if mode == Mode.LOCAL:
                 clear_local_assertion_report(state_path)
@@ -5856,10 +5977,20 @@ def _run(args, env, cwd: Path, *, audit_diagnostics=None) -> Verdict:
                         else {}
                     ),
                     **({"host_attribution": host_attribution} if host_attribution is not None else {}),
-                    **({"summary_state_sha256": ci_summary_state[-1]} if ci_summary_state else {}),
+                    **(
+                        {"summary_state_sha256": ci_summary_state[-1]}
+                        if ci_summary_state
+                        and (verdict != Verdict.PENDING or analysis_session is not None)
+                        else {}
+                    ),
                     **(
                         {"summary_receipt_snapshot": ci_summary_receipts[-1]}
                         if ci_summary_receipts
+                        else {}
+                    ),
+                    **(
+                        {"change_analysis_session": analysis_session}
+                        if analysis_session is not None
                         else {}
                     ),
                 )
@@ -6073,18 +6204,19 @@ def _run_hold_loop(
             if wall_t0 is not None:
                 cost_line += " (wall: %.1fs)" % (time.monotonic() - wall_t0)
             print(cost_line, file=sys.stderr)
+        # CI may end PENDING. Bind its findings to the same write as a terminal verdict.
+        if ci_summary_state is not None and (
+            digest := getattr(sm, "host_attribution_state_sha256", None)
+        ):
+            ci_summary_state.append(digest)
+            if verdict != Verdict.PENDING and ci_summary_receipts is not None:
+                ci_summary_receipts.append(getattr(sm, "report_l1_receipts", None))
         if verdict != Verdict.PENDING:
             if supplement_basis is not None and verdict in L1_CHECKLIST_VERDICTS:
                 snapshot = sm.report_l1_receipts
                 digest = sm.host_attribution_state_sha256
                 if final_state is not None and final_state.verdict is verdict and snapshot and digest:
                     supplement_basis.append((digest, snapshot, final_state))
-            if ci_summary_state is not None and (
-                digest := getattr(sm, "host_attribution_state_sha256", None)
-            ):
-                ci_summary_state.append(digest)
-                if ci_summary_receipts is not None:
-                    ci_summary_receipts.append(getattr(sm, "report_l1_receipts", None))
             if local_summary is not None:
                 summary = _local_terminal_summary(
                     state_path,

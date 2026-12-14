@@ -1,0 +1,78 @@
+{
+  "_note": "Synthetic contract fixture, not a review run. The _native_results field illustrates the companion SARIF results.",
+  "_native_results": [],
+  "schema_version": "1.0",
+  "analysis_id": "fixture-partial",
+  "status": "partial",
+  "repository": {
+    "name": "sample",
+    "baseline": "6f16f6b6fa3b02a6331025fa4e0089f3471c0b54",
+    "head": "656f6b2e06ab5fb783130a07b14d412af5f44dbe"
+  },
+  "summary": {
+    "changes_zh": "serve \u7684\u8fd4\u56de\u503c\u4ece\u52a0\u4e00\u6539\u6210\u52a0\u4e8c\u3002",
+    "impact_zh": "\u76f8\u540c\u6574\u6570\u8f93\u5165\u7684\u8fd4\u56de\u503c\u6bd4\u539f\u6765\u5927\u4e00\u3002"
+  },
+  "changes": [
+    {
+      "id": "C1",
+      "title_zh": "\u8c03\u6574\u6574\u6570\u589e\u91cf",
+      "before_zh": "serve(n) \u8fd4\u56de n + 1\u3002",
+      "after_zh": "serve(n) \u8fd4\u56de n + 2\u3002",
+      "impact_zh": "\u8f93\u5165 2 \u65f6\uff0c\u7ed3\u679c\u7531 3 \u53d8\u4e3a 4\u3002",
+      "evidence_ids": [
+        "E1",
+        "E2"
+      ],
+      "intent": {
+        "kind": "unknown",
+        "text_zh": "\u6ca1\u6709\u8bf4\u660e\u589e\u91cf\u8981\u6c42\u3002",
+        "evidence_ids": [],
+        "counterevidence_ids": []
+      }
+    }
+  ],
+  "related_repositories": [],
+  "evidence": [
+    {
+      "id": "E1",
+      "kind": "source",
+      "repository": "sample",
+      "revision": "6f16f6b6fa3b02a6331025fa4e0089f3471c0b54",
+      "path": "svc.py",
+      "start_line": 1,
+      "end_line": 2,
+      "excerpt": "def serve(n):\n    return n + 1"
+    },
+    {
+      "id": "E2",
+      "kind": "source",
+      "repository": "sample",
+      "revision": "656f6b2e06ab5fb783130a07b14d412af5f44dbe",
+      "path": "svc.py",
+      "start_line": 1,
+      "end_line": 2,
+      "excerpt": "def serve(n):\n    return n + 2"
+    }
+  ],
+  "issues": [],
+  "questions": [],
+  "coverage": {
+    "scope_paths": [
+      "svc.py"
+    ],
+    "analysed_paths": [
+      "svc.py"
+    ],
+    "excluded_paths": [],
+    "gaps": [
+      {
+        "id": "G1",
+        "reason_zh": "\u672a\u80fd\u786e\u8ba4\u5916\u90e8\u8c03\u7528\u65b9\u8981\u6c42\u7684\u589e\u91cf\u3002",
+        "paths": [
+          "svc.py"
+        ]
+      }
+    ]
+  }
+}

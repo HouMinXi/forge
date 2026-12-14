@@ -344,6 +344,7 @@ class TestContractsYamlGuard:
         args.diagnostic_ticket_dir = None
         args.prepare_l1_supplement = False
         args.supplement_l1 = None
+        args.change_analysis = None
         args.backend = None
         args.contract = None
         args.registry = ".code-forge/tools.yaml"

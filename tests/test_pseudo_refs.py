@@ -220,7 +220,12 @@ class TestWorkingTreeDiff:
     def test_binary_skip_warns_at_stacklevel_two(self, mock_warn, git_repo):
         (git_repo / "image.bin").write_bytes(b"\x00data")
         working_tree_diff("HEAD", [Path(".")], git_repo)
-        assert mock_warn.call_args.kwargs["stacklevel"] == 2
+        # `warnings` is the stdlib module, so this mock also records warnings
+        # raised by pytest and by unrelated tests in the same process. Pin the
+        # call this test is about instead of trusting the last one recorded.
+        ours = [c for c in mock_warn.call_args_list if "binary untracked" in str(c.args[0])]
+        assert len(ours) == 1
+        assert ours[0].kwargs["stacklevel"] == 2
 
     def test_binary_skip_lists_three_then_ellipsis(self, git_repo):
         for name in ("a.bin", "b.bin", "c.bin", "d.bin"):

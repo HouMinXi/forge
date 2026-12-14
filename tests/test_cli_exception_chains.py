@@ -9,6 +9,7 @@ import pytest
 import yaml
 
 from code_forge import cli
+from code_forge.cli import _run_hold_loop as run_hold_loop
 from code_forge.backend import BackendConfig
 from code_forge.baseline import BaselineResolutionError, ResolvedReview
 from code_forge.errors import CliError, CoverageConfigError
@@ -1049,6 +1050,142 @@ def test_cli_review_completion_separates_truncation_from_code(pipeline, monkeypa
             assert "truncatedL1Passes" not in summary
             assert "truncationRecovery" not in summary
         assert "fixture-private-details" not in report.read_text()
+
+
+@pytest.mark.parametrize("stale", [False, True], ids=["current", "stale"])
+def test_default_ci_review_keeps_current_receipt_checklist(pipeline, monkeypatch, capsys, stale):
+    from code_forge.review_recovery import RecordedL1Receipts
+    from code_forge.state import Mode, save_state
+    from tests.test_host_attributed_view import _interrupt, _state
+
+    root, args = pipeline
+    args.mode = "ci"
+    args.report_version = None
+
+    class SettledMachine:
+        host_attribution = None
+
+        def __init__(self, *, mode, capture_report_state, **kwargs):
+            assert mode is Mode.CI and capture_report_state
+
+        def run(self):
+            state = _state([_interrupt("qodo", kind="truncated")])
+            state.source_hash = "a" * 64
+            self.report_l1_receipts = RecordedL1Receipts(
+                state.round + 1,
+                state.source_hash,
+                (("error", False), ("completed", True), ("completed", True)),
+            )
+            path = root / ".code-forge" / "state.json"
+            self.host_attribution_state_sha256 = save_state(state, path, capture_sha256=True)
+            if stale:
+                state.round += 1
+                save_state(state, path)
+            return Verdict.FAIL
+
+    monkeypatch.setattr(cli, "_run_hold_loop", run_hold_loop)
+    monkeypatch.setattr(cli, "StateMachine", SettledMachine)
+    assert args.change_analysis is None
+    assert cli._run(args, {"FORGE_PROJECT_DIR": str(root)}, root) is Verdict.FAIL
+    (summary,) = (
+        line
+        for line in capsys.readouterr().err.splitlines()
+        if line.startswith("code-forge: CI review summary ")
+    )
+    if stale:
+        assert "selective-rerun=" not in summary
+    else:
+        assert "retained-receipts=expert,adversarial missing-results=qodo:error" in summary
+        assert "selective-rerun=not-authorized" in summary
+
+
+@pytest.mark.parametrize("replaced", ["commit", "blob"])
+def test_ci_change_analysis_review_and_evidence_ignore_git_replacements(
+    pipeline, tmp_path, monkeypatch, capsys, replaced
+):
+    import json
+
+    from code_forge import change_analysis
+    from code_forge.git import git_diff
+    from code_forge.state import Mode, State, save_state
+    from tests.test_change_analysis_export import git, repository, semantic_response
+
+    root, args = pipeline
+    monkeypatch.delenv("GIT_NO_REPLACE_OBJECTS", raising=False)
+    monkeypatch.delenv("GIT_REPLACE_REF_BASE", raising=False)
+    repo, base, head = repository(tmp_path)
+    pristine = git_diff(base, head, [], repo)
+    literal_tree = git(repo, "rev-parse", head + "^{tree}")
+    (repo / "svc.py").write_text("def serve(n):\n    return n + 9000\n")
+    git(repo, "add", "svc.py")
+    if replaced == "commit":
+        fake = git(
+            repo,
+            "-c",
+            "commit.gpgsign=false",
+            "commit-tree",
+            git(repo, "write-tree"),
+            "-p",
+            base,
+            "-m",
+            "replacement",
+        )
+        git(repo, "replace", head, fake)
+    else:
+        git(repo, "replace", git(repo, "rev-parse", head + ":svc.py"), git(repo, "rev-parse", ":svc.py"))
+    assert "+    return n + 9000" in git_diff(base, head, [], repo)
+    git(repo, "--no-replace-objects", "reset", "--hard", head)
+
+    args.mode = "ci"
+    args.paths = ["svc.py"]
+    args.registry = str(root / "custom.yaml")
+    args.baseline, args.head = base, head
+    args.change_analysis = "fixture/repo"
+    monkeypatch.chdir(repo)
+    calls = []
+
+    def invoke(prompt, **kwargs):
+        data = json.loads(prompt.split("\nINPUT_JSON\n", 1)[1])
+        calls.append(data)
+        return SimpleNamespace(
+            content=semantic_response(data["packet"], data.get("native_findings", [])),
+            duration_s=0.01,
+            is_truncated=False,
+        )
+
+    class PendingMachine:
+        host_attribution = None
+
+        def __init__(self, *, resolved_review, mode, capture_report_state, **kwargs):
+            assert mode is Mode.CI and capture_report_state
+            assert resolved_review.head_sha == head
+            assert resolved_review.subject_tree == literal_tree
+            assert resolved_review.git_diff == pristine
+
+        def run(self):
+            self.host_attribution_state_sha256 = save_state(
+                State(mode=Mode.CI, verdict=Verdict.PENDING),
+                repo / ".code-forge" / "state.json",
+                capture_sha256=True,
+            )
+            return Verdict.PENDING
+
+    monkeypatch.setattr(change_analysis, "llm_invoke", invoke, raising=False)
+    monkeypatch.setattr(cli, "_run_hold_loop", run_hold_loop)
+    monkeypatch.setattr(cli, "StateMachine", PendingMachine)
+    assert cli._run(args, {"FORGE_PROJECT_DIR": str(repo)}, repo) is Verdict.PENDING
+    output = capsys.readouterr()
+    report = json.loads(output.out)["runs"][0]["properties"]["change_analysis"]
+    assert len(calls) == 2
+    assert report["repository"]["head"] == head
+    source = [
+        row["excerpt"]
+        for row in report["evidence"]
+        if row["kind"] == "source" and row["revision"] == head
+    ]
+    assert source
+    assert any("return n + 2" in excerpt for excerpt in source)
+    assert all("9000" not in excerpt for excerpt in source)
 
 
 @pytest.mark.asyncio
