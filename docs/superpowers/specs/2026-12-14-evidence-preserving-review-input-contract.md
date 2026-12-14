@@ -27,6 +27,11 @@
     "attempt_index": 1,
     "complete": true
   },
+  "host_binding": {
+    "record_path": "attempt-binding.json",
+    "record_sha256": "<sha256>",
+    "record_bytes": 1
+  },
   "subject": {
     "repository_id": "fixture/evidence-replay",
     "object_format": "sha1",
@@ -72,14 +77,21 @@
     "integrity": "incomplete",
     "rejection_code": "pass_excerpt_evidence_failed",
     "diagnostic_path": "pass-validation.json",
-    "diagnostic_sha256": "<sha256>"
+    "diagnostic_sha256": "<sha256>",
+    "diagnostic_bytes": 1
   }
 }
 ```
 
-所有 bytes 均为实际文件字节数；示例中的 1 只是结构示意。请求记录内部必须重复绑定 run_id、call_id、pass_name、attempt_index、subject 身份、patch 和 prompt 摘要；清单与记录不一致时拒绝。响应不需要也不信任模型自报的 call_id，由宿主采集关系建立归属。
+所有 bytes 均为实际文件字节数；示例中的 1 只是结构示意。请求记录内部必须重复绑定 run_id、call_id、pass_name、attempt_index、subject 身份、patch 和 prompt 摘要；清单与记录不一致时拒绝。模型自报的 call_id 不参与归属判断。
 
 `reply.utf8` 精确定义为宿主完整接收的单个逻辑模型回复内容的 UTF-8 字节，必须在严格 JSON 解析、修复和引文校验之前保存。它不是 HTTP/SSE 传输原始体。流式拼装、continuation、自动纠错或多次请求合并的回复，若采集适配器不能给出明确来源链，首期标 unavailable，不能声称单次原始回复。物理尝试各自隔离；不得把不同尝试的候选或引文拼成一个回复。
+
+### 宿主采集时的关联记录
+
+`attempt-binding.json` 是登记过的宿主适配器在采集时写出的关联记录，不是回放器根据外层清单、文件名、时间戳或内容相似度补算的索引。实际发送边界锁定 `run_id/call_id/pass_name/attempt_index`、冻结 subject 身份、精确 patch、凭据剥离请求及 prompt；接收边界将解析前的回复内容绑定到**同一次物理尝试**。验证边界只允许把由该回复产生的原 pass 诊断关联回来。某个 pass 有多个尝试时，不得用另一次回复或按 pass 汇总的诊断填空。
+
+关联记录必须版本化，记录适配器 ID、版本和生产者版本，载明上述身份，以及 patch、请求记录、prompt、回复内容、诊断五个工件的 SHA-256 和字节数。宿主应在五项都完成且归属可证明后才发布完整记录；旁车不得覆盖原件。回放先核对关联记录自己的摘要、长度和版本，再将其身份及各工件的摘要、长度分别与外层清单和实读字节比较。关联记录缺失或未完成标 `unavailable`，已存在但身份或字节冲突标 `rejected`。不加签名；该约束只检测绑定不一致，不声称能发现攻击者同时重写关联记录、内容和清单。
 
 答案不放进请求清单或 prompt。另存 fixture 的 `expected.json`，列出原始候选序号、期望准入结果及原因码，仅由测试评分器读取。具体代码包路径和外壳结构在实现前对齐现有严格解析器；此模板不另造模型回复格式。
 
@@ -106,9 +118,9 @@
 
 1. 好候选、坏候选和坏背景引文共存：好候选恰好一次待复核，坏候选独立拒绝，pass 仍不完整。
 2. 引文在 blob 正确但锚点是 patch 上下文行：拒绝；只给有效新增行锚点时通过证据准入。
-3. 交换 call、attempt、pass、patch、prompt 或回复文件：不准入；同时验证重算清单摘要不能代替宿主关联校验。
-4. 文件、诊断或采集完成标记缺失：unavailable；文件存在但摘要、长度、tree/blob 身份冲突：rejected。缺失不等于零候选。
-5. 非法 JSON、任意层重复键、非有限数字及结构／深度超限：响应外壳拒绝；坐标为布尔、浮点、零、负数、倒序或越界：单条拒绝。
+3. 交换 call、attempt、pass、patch、prompt、回复或诊断：不准入。单独覆盖两条对照：只换同补丁的另一物理尝试回复，或只换另一物理尝试的 pass 诊断；各自重算外层清单的摘要及长度，保留原 `attempt-binding.json`，两个对照均须拒绝。
+4. 文件、诊断、宿主关联记录或采集完成标记缺失：unavailable；文件存在但摘要、长度、tree/blob 身份冲突：rejected。缺失不等于零候选。
+5. 非法 JSON、任意层重复键、非有限数字（至少分别覆盖 `NaN` 与 `1e999`）及结构／深度超限：响应外壳拒绝；坐标为布尔、浮点、零、负数、倒序或越界：单条拒绝。现有 `loads_reply_json()` 的重复键与深度检查不能替代对非有限数字的外壳校验。
 6. CRLF、LF、末行无换行、制表符、缩进和 BOM：实现须写明逐字匹配规则并给正反 fixture；不做 `.strip()` 或隐式换行归一化。只允许 JSON 解码产生语义字符串，不额外修补文本。
 7. 工件路径逃逸、绝对路径、符号链接、非常规文件、读取期间被替换：拒绝安全违规；数量、文件大小、总字节和运行时间有界。不跟随模型提供的路径读取仓库外文件。
 8. 删除／重命名、symlink、gitlink、二进制、非 UTF-8、INDEX／WORKING：明确 unsupported 原因；不从当前工作树补证。Git 对象缺失不得联网拉取。
