@@ -364,8 +364,9 @@ leads, not proof of a call. Do not claim exhaustive coverage. Record unresolved
 relevant relationships as gaps with id,reason_zh,paths (paths from scope only).
 analysed_paths is a subset of scope. Every remaining path needs a gap. Graph failure
 never means no impact. Missing/wrong commit messages do not override source behavior.
-issues[] must account for EACH native finding exactly once, may merge only matching
-severity/disposition and the same proven mechanism. No native findings means issues=[].
+issues[] must contain one separate issue for EACH native finding. Every source_ids
+array must contain exactly one native finding ID. Never merge findings, even if
+severity/disposition agree. No native findings means issues=[].
 No new findings, no promoted judgments, no fabricated severity. Missing severity=null.
 issues fields: id,source_ids,change_ids,title_zh,trigger_zh,consequence_zh,reasoning_zh,
 severity,disposition,evidence_mode(static/insufficient ONLY),attribution
@@ -541,16 +542,19 @@ class AnalysisSession:
                 refs(change["intent"][key])
         accounted = []
         for issue in report["issues"]:
-            refs(issue["source_ids"], originals)
+            source_ids = issue["source_ids"]
+            if len(source_ids) != 1:
+                raise AnalysisError("each analysis issue requires exactly one native finding")
+            refs(source_ids, originals)
+            original = originals[source_ids[0]]
             refs(issue["change_ids"], changes)
-            accounted.extend(issue["source_ids"])
+            accounted.append(source_ids[0])
             for key in ("evidence_ids", "counterevidence_ids"):
                 refs(issue[key])
             refs(issue["verification"]["basis_evidence_ids"])
-            if any(
-                (issue["severity"], issue["disposition"])
-                != (originals[i]["severity"], originals[i]["disposition"])
-                for i in issue["source_ids"]
+            if (issue["severity"], issue["disposition"]) != (
+                original["severity"],
+                original["disposition"],
             ):
                 raise AnalysisError("analysis changed native severity or disposition")
             if issue["evidence_mode"] == "runtime":

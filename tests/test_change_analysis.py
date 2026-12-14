@@ -183,21 +183,49 @@ def test_non_unknown_attribution_requires_both_versions(tmp_path, monkeypatch, a
         }
 
 
-@pytest.mark.parametrize("conflict", [False, True])
-def test_grouping_preserves_every_source_and_cannot_hide_conflicts(tmp_path, monkeypatch, conflict):
-    def group(value):
-        other = value["issues"].pop()
-        value["issues"][0]["source_ids"].extend(other["source_ids"])
+@pytest.mark.parametrize("merge", [False, True], ids=["separate", "merged"])
+def test_same_judgment_findings_require_separate_analysis_issues(tmp_path, monkeypatch, capsys, merge):
+    zero = finding("zero-input", severity="P2")
+    zero.description = "A zero input returns a nonzero count"
+    negative = finding("negative-input", severity="P2")
+    negative.description = "A negative input bypasses input validation"
 
-    session = start(tmp_path, monkeypatch, group)
-    state = State(
-        mode=Mode.CI, findings=[finding(), finding("other", severity="P1" if conflict else None)]
-    )
-    if conflict:
-        with pytest.raises(ca.AnalysisError, match="severity or disposition"):
-            session.finalize(state)
+    def respond(value):
+        for issue, subject, trigger in zip(
+            value["issues"],
+            (zero, negative),
+            ("Call serve(0)", "Call serve(-1)"),
+            strict=True,
+        ):
+            issue["trigger_zh"] = trigger
+            issue["consequence_zh"] = subject.description
+            issue["verification"]["scenario_zh"] = trigger
+        if merge:
+            value["issues"][0]["source_ids"].extend(value["issues"].pop()["source_ids"])
+
+    session = start(tmp_path, monkeypatch, respond)
+    path = tmp_path / "state.json"
+    state = State(mode=Mode.CI, verdict=Verdict.PENDING, findings=[zero, negative])
+    digest = save_state(state, path, capture_sha256=True)
+    cli._emit_ci_output(path, {})
+    ordinary = capsys.readouterr()
+    cli._emit_ci_output(path, {}, change_analysis_session=session, summary_state_sha256=digest)
+    emitted = capsys.readouterr()
+    run = json.loads(emitted.out)["runs"][0]
+    analysis = run.get("properties", {}).get("change_analysis")
+    assert {row["ruleId"] for row in run["results"]} == {"zero-input", "negative-input"}
+    assert run["results"] == json.loads(ordinary.out)["runs"][0]["results"]
+    if merge:
+        assert analysis is None
+        assert "change-analysis unavailable" in emitted.err
+        assert "exactly one native finding" in emitted.err
+        assert emitted.out == ordinary.out
     else:
-        assert session.finalize(state)["issues"][0]["source_ids"] == ["current", "other"]
+        assert [(row["source_ids"], row["trigger_zh"]) for row in analysis["issues"]] == [
+            (["zero-input"], "Call serve(0)"),
+            (["negative-input"], "Call serve(-1)"),
+        ]
+        assert "change-analysis unavailable" not in emitted.err
 
 
 @pytest.mark.parametrize("fingerprints", [[""], [" "], ["same", "same"]])
