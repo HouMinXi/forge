@@ -9245,6 +9245,8 @@
     "tests/test_doctor.py::test_hook_drift_rejects_broken_backup_chain[nonexecutable-backup-pre-commit]",
     "tests/test_doctor.py::test_hook_drift_rejects_broken_backup_chain[unreferenced-backup-commit-msg]",
     "tests/test_doctor.py::test_hook_drift_rejects_broken_backup_chain[unreferenced-backup-pre-commit]",
+    "tests/test_doctor.py::test_hook_drift_rejects_nonexecutable_forge_hook[commit-msg]",
+    "tests/test_doctor.py::test_hook_drift_rejects_nonexecutable_forge_hook[pre-commit]",
     "tests/test_doctor.py::test_hook_drift_stale_commit_msg_fails",
     "tests/test_doctor.py::test_hook_drift_stale_pre_commit_fails",
     "tests/test_doctor.py::test_hook_drift_ungeneratable_gate_fails",

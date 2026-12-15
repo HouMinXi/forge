@@ -399,6 +399,14 @@ def _check_hook_drift(
             results.append((False, "%s: %s" % (name, _flat(exc))))
             continue
 
+        # A canonical wrapper can still be disabled by its filesystem mode.
+        # Keep this out of installer preflight so reinstall can restore it.
+        if not os.access(path, os.X_OK):
+            results.append(
+                (False, f"{name}: installed Forge hook is not executable; run code-forge install-hooks")
+            )
+            continue
+
         # Deferred until a forge hook is actually present: a repo whose
         # gate.yaml cannot produce a hook has nothing to compare against.
         if inputs is None:

@@ -689,6 +689,33 @@ def test_hook_drift_rejects_broken_backup_chain(tmp_path, capsys, name, broken):
 
 
 @pytest.mark.usefixtures("fixed_hook_invocation")
+@pytest.mark.parametrize("name", ["pre-commit", "commit-msg"])
+def test_hook_drift_rejects_nonexecutable_forge_hook(tmp_path, name):
+    from code_forge.doctor import _check_hook_drift
+
+    _init_repo(tmp_path)
+    hooks = _install(tmp_path)
+    assert _by_hook(_check_hook_drift(tmp_path)) == {"pre-commit": True, "commit-msg": True}
+    (hooks / name).chmod(0o644)
+
+    def snapshot():
+        return {path.name: (path.read_bytes(), path.stat().st_mode) for path in hooks.iterdir()}
+
+    before = snapshot()
+    results = _check_hook_drift(tmp_path)
+    assert _by_hook(results) == {"pre-commit": name != "pre-commit", "commit-msg": name != "commit-msg"}
+    assert (
+        False,
+        f"{name}: installed Forge hook is not executable; run code-forge install-hooks",
+    ) in results
+    assert snapshot() == before
+
+    _install(tmp_path)
+    assert os.access(hooks / name, os.X_OK)
+    assert all(ok is True for ok, _ in _check_hook_drift(tmp_path))
+
+
+@pytest.mark.usefixtures("fixed_hook_invocation")
 def test_hook_drift_non_git_is_silent(tmp_path):
     from code_forge.doctor import _check_hook_drift
 
