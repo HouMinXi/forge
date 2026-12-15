@@ -2191,6 +2191,16 @@ class StateMachine:
             reset_observed=fixpoint in (_FixpointResult.RESET, _FixpointResult.CYCLE_RESTART),
             clean_rounds_after=self._state.consecutive_clean_rounds,
         )
+        if self._phase_status["l1"] == "returned":
+            slice_failures = sorted(
+                {
+                    identity
+                    for finding in self._falsify_protocol_findings
+                    if (identity := self._slice_history_identity(finding)) is not None
+                }
+            )
+            if slice_failures:
+                row["slice_candidate_protocol_failures"] = slice_failures
         if fixpoint is not None:
             row["fixpoint"] = fixpoint.name
         else:
@@ -2329,6 +2339,27 @@ class StateMachine:
         # credit-neutral. A pending falsifier protocol observation is not.
         preserve = counterfactual == _FixpointResult.CLEAN or self._l2_only_incomplete(counterfactual)
         if preserve:
+            # The existing persisted preserve proof is still keyed by
+            # fingerprint. If it cannot represent a slice-specific decision,
+            # retain the ordinary reset rather than writing an invalid proof.
+            from .state_preserved import _recurring_confirmed
+
+            excluded = {id(f) for f in schema_coverage + companions}
+            sliced_confirmed = [
+                f
+                for f in self._product_findings()
+                if id(f) not in excluded
+                and f.disposition is Disposition.CONFIRMED
+                and self._slice_history_identity(f) is not None
+            ]
+            if sliced_confirmed:
+                history = self._product_history(prior=True)
+                previous = history[-1].get("dispositions", {}) if history else {}
+                if any(
+                    not _recurring_confirmed(f.fingerprint, history, previous) for f in sliced_confirmed
+                ):
+                    return False
+
             self._c3_strip_fps = {
                 finding.fingerprint
                 for finding in companions
@@ -2336,7 +2367,6 @@ class StateMachine:
                 and [f for f in self._state.findings if f.fingerprint == finding.fingerprint]
                 == [finding]
             }
-            excluded = {id(f) for f in schema_coverage + companions}
             self._preserve_basis = {
                 "version": 1,
                 "causes": sorted({f.fingerprint for f in schema_coverage}),
@@ -5222,7 +5252,28 @@ class StateMachine:
         # never resets credit by itself; it only stops this round earning.
         product_findings = [f for f in self._product_findings() if not is_mutation_infra_diagnostic(f)]
         incomplete_l2 = self._l2_infra_observed()
-        current_disps = self._dominant_dispositions_by_fp(product_findings)
+        current_disps = self._dominant_dispositions_by_fp(
+            [f for f in product_findings if self._slice_history_identity(f) is None]
+        )
+        current_slices = self._slice_history_dispositions(product_findings)
+        if current_slices:
+            slice_history = [self._slice_snapshot(past) for past in history]
+            prior_slices = slice_history[-1] if slice_history else {}
+            seen_slices = {identity for snapshot in slice_history for identity in snapshot}
+            for identity, disp in current_slices.items():
+                if disp != Disposition.CONFIRMED.value:
+                    continue
+                # Missing legacy metadata is not proof this exact claim was seen.
+                if identity not in seen_slices or prior_slices.get(identity) == Disposition.FIXED.value:
+                    return _FixpointResult.RESET
+                if not any(
+                    past.get(identity) == Disposition.CONFIRMED.value for past in slice_history
+                ) and any(
+                    identity in past.get("slice_candidate_protocol_failures", ())
+                    for past in history
+                    if isinstance(past.get("slice_candidate_protocol_failures"), list)
+                ):
+                    return _FixpointResult.RESET
 
         # Previous round's dispositions, for clause (b) only (a FIXED
         # that comes back CONFIRMED is a reversion against the round that
@@ -6398,6 +6449,42 @@ class StateMachine:
             )
 
     @staticmethod
+    def _slice_history_identity(finding: StateFinding) -> str | None:
+        """Tie across rounds only on the exact L1 claim, not its slice ordinal."""
+        if finding.source != "L1" or "-slice-" not in finding.id:
+            return None
+        claim = (
+            finding.fingerprint,
+            finding.file,
+            finding.line_range,
+            finding.description,
+            finding.excerpt,
+            finding.severity,
+        )
+        return hashlib.sha256(json.dumps(claim, separators=(",", ":")).encode()).hexdigest()
+
+    @classmethod
+    def _slice_history_dispositions(cls, findings: list[StateFinding]) -> dict[str, str]:
+        out: dict[str, Disposition] = {}
+        for finding in findings:
+            identity = cls._slice_history_identity(finding)
+            if identity is None:
+                continue
+            prior = out.get(identity)
+            if prior is None or cls._disposition_rank(finding.disposition) > cls._disposition_rank(
+                prior
+            ):
+                out[identity] = finding.disposition
+        return {key: value.value for key, value in out.items()}
+
+    @staticmethod
+    def _slice_snapshot(row: dict) -> dict:
+        data = row.get("slice_candidate_dispositions")
+        if not isinstance(data, dict):
+            return {}
+        return {key: disp for key, disp in data.items() if isinstance(disp, str)}
+
+    @staticmethod
     def _disposition_rank(disp: Disposition) -> tuple[int, str]:
         if disp is Disposition.CONFIRMED:
             rank = 5
@@ -6494,8 +6581,12 @@ class StateMachine:
                     else self._product_history()
                 )
                 if history:
-                    last_disps = history[-1].get("dispositions", {})
-                    if last_disps.get(fp) == "UNCERTAIN":
+                    identity = self._slice_history_identity(f)
+                    if identity is None:
+                        prior = history[-1].get("dispositions", {}).get(fp)
+                    else:
+                        prior = self._slice_snapshot(history[-1]).get(identity)
+                    if prior == "UNCERTAIN":
                         prior_was_uncertain = True
                 if prior_was_uncertain:
                     f.disposition = Disposition.UNCERTAIN
@@ -6542,23 +6633,27 @@ class StateMachine:
         override is respected -- the earlier DISMISSED does not leak
         through a deliberate re-confirmation.
         """
-        # Build a map: fingerprint -> most recent disposition across all
-        # round_history entries.  Iterate forward so later entries
-        # overwrite earlier ones; the final value is the most recent.
-        latest_disps: dict[str, str] = {
-            fp: disp
-            for snapshot in (
-                self._product_history(prior=True)
-                if self._host_attempt_round is not None or self._host_receipt_active()
-                else self._product_history()
-            )
-            for fp, disp in snapshot.get("dispositions", {}).items()
+        history = (
+            self._product_history(prior=True)
+            if self._host_attempt_round is not None or self._host_receipt_active()
+            else self._product_history()
+        )
+        latest_disps = {
+            fp: disp for snapshot in history for fp, disp in snapshot.get("dispositions", {}).items()
+        }
+        latest_slices = {
+            identity: disp
+            for snapshot in history
+            for identity, disp in self._slice_snapshot(snapshot).items()
         }
         # HOLD decisions are persisted after the last review snapshot.
-        # The current findings carry those newer human dispositions.
         latest_disps.update((f.fingerprint, f.disposition.value) for f in self._state.findings)
+        latest_slices.update(self._slice_history_dispositions(self._state.findings))
         for f in findings:
-            prior = latest_disps.get(f.fingerprint)
+            identity = self._slice_history_identity(f)
+            prior = (
+                latest_slices.get(identity) if identity is not None else latest_disps.get(f.fingerprint)
+            )
             if prior in self._STICKY_TERMINAL_DISPOSITIONS:
                 f.disposition = Disposition(prior)
         return findings
@@ -6597,6 +6692,9 @@ class StateMachine:
                 f.fingerprint for f in self._state.findings if f.disposition == Disposition.FIXED
             ],
         }
+        slices = self._slice_history_dispositions(self._product_findings())
+        if slices:
+            snapshot["slice_candidate_dispositions"] = slices
         if self._host_attempt_round is not None:
             # A trusted collision must still seed history; source comes from
             # the host's StateFinding, never from reviewer JSON.

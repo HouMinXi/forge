@@ -26,9 +26,11 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
+import pytest
+
 from code_forge.disposition import Disposition
 from code_forge.llm_invoke import Usage
-from code_forge.state import StateFinding
+from code_forge.state import StateFinding, load_state
 from tests.test_runtime_machine import _make_sm
 
 FIX = Path(__file__).parent / "fixtures" / "fixpoint"
@@ -79,6 +81,50 @@ def _sm_with_sequence(tmp_path, seq, threshold=3, cap=12):
     sm.clean_round_threshold = threshold
     sm.max_total_rounds = cap
     return sm
+
+
+@pytest.mark.parametrize("order", ["normal", "swapped"])
+@pytest.mark.parametrize(
+    "case", ["reversion", "recurring-sibling", "new-sibling", "prior-style-sibling"]
+)
+def test_cross_slice_history_is_per_claim(tmp_path, case, order):
+    d = Disposition
+    if case == "reversion":
+        rounds = [[("A", d.FIXED), ("B", d.CONFIRMED)], [("A", d.CONFIRMED), ("B", d.CONFIRMED)]]
+        expected = "RESET"
+    elif case == "recurring-sibling":
+        rounds = [[("B", d.CONFIRMED)], [("A", d.FIXED)], [("A", d.FIXED), ("B", d.CONFIRMED)]]
+        expected = "CLEAN"
+    elif case == "new-sibling":
+        rounds = [[("A", d.CONFIRMED)], [("A", d.CONFIRMED), ("B", d.CONFIRMED)]]
+        expected = "RESET"
+    else:
+        rounds = [[("A", d.STYLE)], [("A", d.STYLE), ("B", d.CONFIRMED)]]
+        expected = "RESET"
+
+    seq = []
+    for round_index, claims in enumerate(rounds):
+        observed = []
+        if (order == "swapped") != bool(round_index % 2):
+            claims = list(reversed(claims))
+        for offset, (claim, verdict) in enumerate(claims, 1):
+            finding = _F("shared-anchor", verdict)
+            finding.id = f"qodo-1-slice-group{offset + 10 * round_index}"
+            finding.description = f"P3: independent claim {claim}"
+            observed.append(finding)
+        seq.append(observed)
+    sm = _sm_with_sequence(tmp_path, seq, cap=len(rounds))
+    sm.run()
+    recovered = load_state(tmp_path / ".code-forge" / "state.json")
+    assert recovered is not None
+    assert recovered.round_history[-1]["fixpoint"] == expected
+    # Both claims stay distinct on disk, without changing the legacy
+    # fingerprint summary used by other readers.
+    assert len(recovered.round_history[-1]["slice_candidate_dispositions"]) == 2
+    assert recovered.round_history[-1]["dispositions"] == {"shared-anchor": "CONFIRMED"}
+    assert {f.description: f.disposition for f in recovered.findings} == {
+        f"P3: independent claim {claim}": verdict for claim, verdict in rounds[-1]
+    }
 
 
 def _replay_live_sets(state_path: Path) -> list[list[str]]:
