@@ -131,8 +131,9 @@ FORGE_ALLOW_MAIN=1 code-forge review
 
 ### 4. 安装提交门禁（可选，但推荐）
 
-提交门禁在每次代码提交时跑 `code-forge verify`（回执防篡改检查）和
-`code-forge gate-check`（测试套件）。它要求 gate.yaml 里有 `test` 一节：
+提交钩子核对暂存改动的评审回执。对需要变异测试的 Python 文件，钩子还会
+在暂存区的独立副本里运行 `mutmut`。常规测试仍在工作目录里运行。
+先在 `.code-forge/gate.yaml` 中配置 `test`：
 
 ```yaml
 test:
@@ -140,43 +141,37 @@ test:
   timeout_seconds: 900
 ```
 
-然后安装：
+首次安装请在仓库根目录运行以下命令。升级或使用自定义钩子时，先看下文的[「启用提交门禁」](#启用提交门禁r1)。
 
 ```bash
 code-forge install-hooks
 ```
 
-**这对你的工作流意味着什么：**
+普通代码提交需要有效的评审回执。如果 `mutmut` 无法完成测量，或有未处置的
+存活变异，钩子会拒绝提交。仅暂存文档等豁免文件时，钩子跳过这些检查。
 
-- **代码提交**（`.py`、`.go`、`.rs` 等）必须先有一次通过的评审。钩子跑
-  `code-forge verify`，检查暂存的 diff 是否已经记录了一次完整评审。没有
-  评审在先，提交会被拦住。
-- **文档/配置提交**（`.md`、`.yaml`、`.toml`、`LICENSE` 等）自动跳过门禁，
-  不需要评审，也不需要 `--no-verify`。
-
-**新仓库的引导：** 如果你在第一次评审之前就装了钩子，代码提交会被拦。要么
-先跑一次成功的 `code-forge review`，要么临时设 `FORGE_ALLOW_NO_BACKEND=1`
-绕过回执门禁，等后端调通再说。
+新仓库先单独提交测试配置，再提交需要变异测试的 Python 代码。
+也可以用 `FORGE_TEST_CONFIG_ROOT` 指定仓库外的可信配置目录。
+暂存区里对测试配置的修改不能改变本次变异测试的规则。
 
 ### 5. 在门禁生效的情况下提交
 
 ```bash
-# 1. Stage your changes
 git add -A
-# 2. Run a review (must pass before committing code)
-code-forge review
-# 3. Commit -- the pre-commit hook verifies the review receipt
+FORGE_INDEX_NON_NATIVE_L2=1 code-forge review --mode local --baseline HEAD --head INDEX
+code-forge verify --head INDEX
+# 两条命令都成功后再提交
 git commit -m "your message"
 ```
 
-评审发现了问题就修，然后重新跑 `code-forge review` 直到通过。提交门禁检查
-的是暂存的 diff 有没有一份干净的评审回执。
+脚本中也要指定 `--mode local`。默认的非交互模式只评审一轮，回执可能不足。
+评审命令不运行变异测试，提交钩子会单独执行。修改代码后，重新暂存、评审并核对回执。
 
 ### 6. 诊断
 
 ```bash
 code-forge doctor    # check backend reachability, config health
-code-forge verify    # check review receipt status
+code-forge verify --head INDEX    # 检查暂存区回执
 ```
 
 ## 可选的变更分析
@@ -494,40 +489,47 @@ cd forge
 
 ## 启用提交门禁（R1）
 
-`install-skill` 和 `./install.sh` 只安装评审 **skill**，不设置强制执行。
-R1 提交前门禁，也就是每次提交都跑测试套件、有新失败就拦、不管编辑器里的
-评审怎么说的那一层，是单独的手动步骤：
+`install-skill` 和 `./install.sh` 只安装评审技能。要在提交时执行检查，请单独安装钩子。
 
 要在 CI 里跑这道门而不是作为本地钩子，见 [docs/setup-ci.md](docs/setup-ci.md)。
 
 1. 在 `.code-forge/gate.yaml` 里加一节 `test:`。没有的话 `gate-check` 会以
    `gate.yaml must have a 'test' section` 退出：
 
-```yaml
+   ```yaml
    test:
-     command: [pytest, -q]
+     command: [python3, -m, pytest, -q]
      timeout_seconds: 900
    ```
 
    `command[0]` 必须是已知的运行器（`python3`、`python`、`pytest`、`cargo`、
    `go`、`make`、`npm`、`npx`、`node`）；不允许 shell 元字符。
 
-2. 安装钩子：
+2. 首次安装时，在仓库根目录运行：
 
-```bash
+   ```bash
    code-forge install-hooks
    ```
 
-   这会写入 `.git/hooks/pre-commit`，先跑 `code-forge verify`（回执防篡改
-   检查），再跑 `code-forge gate-check`（测试门禁）。
+   升级工具不会自动更新已有钩子。重新运行 `code-forge install-hooks` 更新。
+   重装会保留能识别的 `pre-commit` 和 `commit-msg` 备份调用。
+   首次安装时，已有自定义钩子必须可执行，才会移为备份并接入调用链。
+   如果任一条链无法确认，或原钩子／备份不可执行，安装器不会改动任何钩子或备份；检查后再试。
+   更新后可用 `code-forge doctor` 检查。
 
-3. 如果设置了 `git config core.hooksPath`，`install-hooks` 会拒绝写入自定义
-   钩子路径，并打印手动方案。把下面两行手动加进你现有的 pre-commit 钩子：
+3. 如果设置了 `git config core.hooksPath`，安装器会拒绝写入。
+   在现有 `pre-commit` 的代码检查分支末尾，按顺序加入以下命令。
+   如果已有旧版检查，请替换旧命令。确保 `code-forge` 在命令搜索路径中。
 
-```sh
-   code-forge verify --quiet 2>/dev/null || exit 1
+   ```sh
+   code-forge verify --head INDEX || exit 1
+   code-forge mutation-check --head INDEX || exit 1
    exec code-forge gate-check
    ```
+
+   这段示例只运行上述三项检查。`exec` 之后的命令不会执行。
+   检查期间不要更改 `HEAD` 或暂存区。自动安装的钩子还会检查提交内容是否变化。
+   前两项检查针对暂存区。最后一项运行工作目录的测试，未暂存改动可能影响结果。
 
 skill 提供评审 pass；这道门根据测试结果决定是否允许提交。没有它，一次从没
 跑过的编辑器内评审也能到达提交。只暂存了非代码文件（文档、配置、元数据，

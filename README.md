@@ -139,9 +139,9 @@ FORGE_ALLOW_MAIN=1 code-forge review
 
 ### 4. Install the commit gate (optional but recommended)
 
-The commit gate runs `code-forge verify` (receipt tamper check) and
-`code-forge gate-check` (test suite) on every code commit. It requires a
-`test` section in gate.yaml:
+The commit hook verifies review receipts for the staged changes, runs mutation
+checks for eligible staged Python files, and runs the configured test suite.
+Set the `test` section in `.code-forge/gate.yaml`:
 
 ```yaml
 test:
@@ -149,7 +149,8 @@ test:
   timeout_seconds: 900
 ```
 
-Then install:
+For a first install, run this at the repository root. For upgrades or custom
+hooks, read the [installation notes](#enabling-the-commit-gate-r1) first:
 
 ```bash
 code-forge install-hooks
@@ -158,34 +159,36 @@ code-forge install-hooks
 **What this means for your workflow:**
 
 - **Code commits** (`.py`, `.go`, `.rs`, etc.) require a passing review first.
-  The hook runs `code-forge verify` to check for a full review of the staged diff. Without a prior review, the commit is blocked.
+  The hook runs `code-forge verify --head INDEX` to check the review receipts
+  for the staged diff. The hook blocks the commit if the receipts are missing.
 - **Doc/config commits** (`.md`, `.yaml`, `.toml`, `LICENSE`, etc.) skip the
   gate automatically -- no review or `--no-verify` needed.
 
-**Bootstrapping a new repo:** if you install hooks before running your first
-review, code commits will be blocked. Either run a successful `code-forge review`
-first, or set `FORGE_ALLOW_NO_BACKEND=1` temporarily to bypass the receipt gate
-while you get your backend working.
+**New repositories:** Commit the test policy before you stage Python changes
+that require mutation testing. Alternatively, set `FORGE_TEST_CONFIG_ROOT`
+to a trusted configuration directory outside the repository.
 
 ### 5. Commit with the gate active
 
 ```bash
 # 1. Stage your changes
 git add -A
-# 2. Run a review (must pass before committing code)
-code-forge review
-# 3. Commit -- the pre-commit hook verifies the review receipt
+# 2. Review exactly what you staged.
+FORGE_INDEX_NON_NATIVE_L2=1 code-forge review --mode local --baseline HEAD --head INDEX
+code-forge verify --head INDEX
+# 3. Commit only if both commands succeed.
 git commit -m "your message"
 ```
 
-If the review found issues, fix them and re-run `code-forge review` until it
-passes. The commit gate checks that the staged diff has a clean review receipt.
+Use `--mode local` even in a script. A single `ci` run can pass without enough
+receipts for the commit. The hook runs mutation tests separately. After a fix,
+stage the changes and repeat the review and verification.
 
 ### 6. Diagnostics
 
 ```bash
 code-forge doctor    # check backend reachability, config health
-code-forge verify    # check review receipt status
+code-forge verify --head INDEX    # check review receipts for the staged changes
 ```
 
 For offline experiments, [compact candidate replay](docs/eval/compact-candidate-replay.md) accepts short replies without granting review or coverage credit.
@@ -593,10 +596,10 @@ repo's `skills/<name>`. Hook installation is manual -- see
 
 ## Enabling the commit gate (R1)
 
-`install-skill` and `./install.sh` install the review **skills** only -- they
-do not set up enforcement. The R1 pre-commit gate requires a separate manual step. It runs the test
-suite on every commit and blocks on new failures, regardless of the
-in-editor review claims:
+`install-skill` and `./install.sh` install the review skills only. Install
+the Git hooks separately to enforce checks at commit time. The R1 pre-commit
+gate runs the test suite on every commit and blocks on new failures,
+regardless of the in-editor review claims.
 
 For running this gate in CI rather than as a local hook, see
 [docs/setup-ci.md](docs/setup-ci.md).
@@ -624,25 +627,43 @@ For running this gate in CI rather than as a local hook, see
    code-forge install-hooks
    ```
 
-   This writes `.git/hooks/pre-commit` that runs `code-forge verify` (a receipt
-   tamper check) and then `code-forge gate-check` (the test gate).
+   The hook verifies receipts against the staged changes. For staged Python
+   changes covered by the mutation policy, it runs `mutmut` on a temporary copy
+   of the Git index. It stops the commit if a mutant survives without an accepted
+   disposition or if the measurement cannot finish. The later `gate-check`
+   still runs the configured tests from the working tree. Use compatible test
+   tools. For example, `pytest` 9.2.0 works with `mutmut` 3.8.1.
 
-3. If `git config core.hooksPath` is set, `install-hooks` refuses to write to a
-   custom hooks path and prints a manual fallback. Add these two lines to your
-   existing pre-commit hook by hand:
+   Upgrading the tool does not update installed hooks. Rerun
+   `code-forge install-hooks` to update them. Reinstall preserves existing
+   `pre-commit` and `commit-msg` backup calls when it recognizes the Forge
+   chain. On first install, an existing custom hook must be executable before
+   it can be moved and chained. If either chain is ambiguous or an existing
+   custom hook or its backup is not executable, the installer leaves both hooks
+   and backups untouched. Inspect them before retrying. Check the result with
+   `code-forge doctor`.
+
+3. If you set `git config core.hooksPath`, the installer refuses to write there.
+   With `code-forge` on the command search path, put these checks last in the
+   code branch of your pre-commit hook. Replace any older checks:
 
    ```sh
-   code-forge verify --quiet 2>/dev/null || exit 1
+   code-forge verify --head INDEX || exit 1
+   code-forge mutation-check --head INDEX || exit 1
    exec code-forge gate-check
    ```
 
+   This example runs only these three commands. Nothing runs after `exec`.
+   Keep `HEAD` and the index unchanged throughout. The generated hook also
+   checks for changes to the commit candidate during the run.
+
 The skills give you the review passes; this gate is what makes a green verdict
 mean the tests actually pass. Without it, an in-editor review that never ran can
-still reach a commit. The hook automatically skips the gate for commits that stage only
-non-code files. These include docs, config, and metadata such as `.md`,
-`.yaml`, `.toml`, `LICENSE`, and `README`. These commits need neither
-receipts nor `--no-verify`. Any staged file outside that set, including unknown extensions, re-arms
-the gate for the whole commit.
+still reach a commit. The generated hook skips these checks for commits that
+contain only exempt files, such as `.md`, `.yaml`, `.toml`, `LICENSE`, and
+`README`. These commits need neither receipts nor `--no-verify`. Any staged file
+outside that set, including unknown extensions, re-arms the gate for the whole
+commit.
 
 Known-failure waivers require complete structured pytest outcomes from one
 direct `python -m pytest` or `python3 -m pytest` invocation (also supported

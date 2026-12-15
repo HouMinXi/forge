@@ -347,23 +347,21 @@ def _check_hook_drift(
         _collect_hook_config,
         _interpreter_invocation,
         _invocation_detail,
+        _plan_hook_upgrade,
         _resolve_forge_invocation,
         generate_commit_msg_hook_content,
         generate_hook_content,
         resolve_hooks_dir,
     )
 
-    def expected_for(invocation, config, backup):
-        return [
-            generate_hook_content(
-                invocation,
-                chain,
-                presubmit_entries=config.presubmit_entries,
-                non_ascii_mode=config.non_ascii_mode,
-                planning_leak_guard=config.planning_leak_guard,
-            )
-            for chain in (None, backup)
-        ]
+    def expected_for(invocation, config, chain):
+        return generate_hook_content(
+            invocation,
+            chain,
+            presubmit_entries=config.presubmit_entries,
+            non_ascii_mode=config.non_ascii_mode,
+            planning_leak_guard=config.planning_leak_guard,
+        )
 
     try:
         hooks_dir = resolve_hooks_dir(workspace)
@@ -390,6 +388,25 @@ def _check_hook_drift(
             results.append((None, "%s: not code-forge generated" % name))
             continue
 
+        # Reuse installer's read-only preflight; matching the generated
+        # text alone does not establish that its backup chain is intact.
+        try:
+            chain = _plan_hook_upgrade(hooks_dir, name).chain
+        except ValueError as exc:
+            results.append((False, _flat(exc)))
+            continue
+        except OSError as exc:
+            results.append((False, "%s: %s" % (name, _flat(exc))))
+            continue
+
+        # A canonical wrapper can still be disabled by its filesystem mode.
+        # Keep this out of installer preflight so reinstall can restore it.
+        if not os.access(path, os.X_OK):
+            results.append(
+                (False, f"{name}: installed Forge hook is not executable; run code-forge install-hooks")
+            )
+            continue
+
         # Deferred until a forge hook is actually present: a repo whose
         # gate.yaml cannot produce a hook has nothing to compare against.
         if inputs is None:
@@ -400,9 +417,6 @@ def _check_hook_drift(
                 # is current. Fail rather than imply it was checked.
                 return results + [(False, "cannot regenerate: %s" % _flat(exc))]
 
-        backup = hooks_dir / ("%s.code-forge-backup" % name)
-        # Chaining alone is not drift: a re-install over a forge hook drops
-        # the chain, so both forms are accepted as current.
         if name == "pre-commit":
             try:
                 resolution = _resolve_forge_invocation()
@@ -423,11 +437,11 @@ def _check_hook_drift(
                 )
                 continue
 
-            expected = expected_for(resolution.invocation, inputs, backup)
+            expected = expected_for(resolution.invocation, inputs, chain)
             # A different currently supported invocation is not proven
             # equivalent. Use it only to classify a non-PASS precisely.
             # Never parse or execute commands supplied by installed text.
-            if installed not in expected and resolution.status == "primary_ok":
+            if installed != expected and resolution.status == "primary_ok":
                 try:
                     alternate = _interpreter_invocation()
                 except Exception as exc:  # noqa: BLE001  identity uncertainty must fail closed
@@ -438,7 +452,7 @@ def _check_hook_drift(
                         )
                     )
                     continue
-                if alternate is not None and installed in expected_for(alternate, inputs, backup):
+                if alternate is not None and installed == expected_for(alternate, inputs, chain):
                     results.append(
                         (
                             False,
@@ -449,12 +463,9 @@ def _check_hook_drift(
                     continue
 
         else:
-            expected = [
-                generate_commit_msg_hook_content(chain, non_ascii_mode=inputs.non_ascii_mode)
-                for chain in (None, backup)
-            ]
+            expected = generate_commit_msg_hook_content(chain, non_ascii_mode=inputs.non_ascii_mode)
 
-        if installed in expected:
+        if installed == expected:
             results.append((True, "%s: current" % name))
         else:
             results.append(

@@ -209,6 +209,7 @@ class TestInstallHookChain:
         hooks_dir.mkdir(parents=True, exist_ok=True)
         hook_path = hooks_dir / "pre-commit"
         hook_path.write_text("#!/bin/sh\necho existing\n")
+        hook_path.chmod(0o755)
 
         # Install forge hook
         run_install_hooks(args=None, env={}, cwd=tmp_path)
@@ -243,6 +244,7 @@ class TestInstallHookChain:
         hooks_dir.mkdir(parents=True, exist_ok=True)
         hook_path = hooks_dir / "pre-commit"
         hook_path.write_text("#!/bin/sh\necho existing\n")
+        hook_path.chmod(0o755)
 
         # Install forge hook
         run_install_hooks(args=None, env={}, cwd=tmp_path)
@@ -287,16 +289,82 @@ class TestInstallHookChain:
         # First install with existing hook
         hook_path = hooks_dir / "pre-commit"
         hook_path.write_text("#!/bin/sh\necho original\n")
-        run_install_hooks(args=None, env={}, cwd=tmp_path)
+        hook_path.chmod(0o755)
+        assert run_install_hooks(args=None, env={}, cwd=tmp_path) == EXIT_PASS
 
         backup_path = hooks_dir / "pre-commit.code-forge-backup"
         assert "echo original" in backup_path.read_text()
 
         # Second install (over forge hook)
-        run_install_hooks(args=None, env={}, cwd=tmp_path)
+        assert run_install_hooks(args=None, env={}, cwd=tmp_path) == EXIT_PASS
 
         # Backup should still contain original content
         assert "echo original" in backup_path.read_text()
+
+    @staticmethod
+    def _repo_with_two_hooks(tmp_path, monkeypatch):
+        monkeypatch.setenv("GIT_CEILING_DIRECTORIES", str(tmp_path.parent), prepend=os.pathsep)
+        monkeypatch.setenv("GIT_CONFIG_GLOBAL", os.devnull)
+        monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
+        subprocess.run(["git", "init", "-q"], cwd=tmp_path, check=True)
+        hooks = tmp_path / ".git" / "hooks"
+        for name in ("pre-commit", "commit-msg"):
+            hook = hooks / name
+            hook.write_text(f"#!/bin/sh\nprintf '%s\\n' {name} >> hook-calls\n")
+            hook.chmod(0o700)
+        stub = tmp_path / "forge-stub"
+        stub.write_text("#!/bin/sh\nexit 0\n")
+        stub.chmod(0o700)
+        monkeypatch.setattr("code_forge.install_hooks.resolve_forge_path", lambda: str(stub))
+        return hooks
+
+    def test_reinstall_runs_both_existing_hook_chains(self, tmp_path, monkeypatch):
+        hooks = self._repo_with_two_hooks(tmp_path, monkeypatch)
+        p = tmp_path / "app.py"
+        p.write_text("value = 1\n")
+        subprocess.run(["git", "add", "--", "app.py"], cwd=tmp_path, check=True)
+        message = tmp_path / "message"
+        message.write_text("Update the app\n")
+        assert run_install_hooks(cwd=tmp_path) == EXIT_PASS
+        backups = {path: path.read_bytes() for path in hooks.glob("*.code-forge-backup")}
+        assert len(backups) == 2
+        assert run_install_hooks(cwd=tmp_path) == EXIT_PASS
+        subprocess.run([hooks / "pre-commit"], cwd=tmp_path, check=True)
+        subprocess.run([hooks / "commit-msg", message], cwd=tmp_path, check=True)
+        assert (tmp_path / "hook-calls").read_text().splitlines() == ["pre-commit", "commit-msg"]
+        assert all(path.read_bytes() == data for path, data in backups.items())
+
+    @pytest.mark.parametrize("name", ["pre-commit", "commit-msg"])
+    def test_first_install_refuses_nonexecutable_custom_hook(self, tmp_path, monkeypatch, capsys, name):
+        hooks = self._repo_with_two_hooks(tmp_path, monkeypatch)
+        (hooks / name).chmod(0o644)
+        assert not list(hooks.glob("*.code-forge-backup"))
+        before = {p.name: (p.read_bytes(), p.stat().st_mode) for p in hooks.iterdir()}
+
+        assert run_install_hooks(cwd=tmp_path) == EXIT_FAIL
+
+        assert f"{name}: existing custom hook is not executable" in capsys.readouterr().err
+        assert {p.name: (p.read_bytes(), p.stat().st_mode) for p in hooks.iterdir()} == before
+
+    @pytest.mark.parametrize("ambiguity", ["orphaned-backup", "missing-backup", "custom-with-backup"])
+    def test_reinstall_preflights_both_hooks_before_writing(
+        self, tmp_path, monkeypatch, capsys, ambiguity
+    ):
+        hooks = self._repo_with_two_hooks(tmp_path, monkeypatch)
+        assert run_install_hooks(cwd=tmp_path) == EXIT_PASS
+        commit_msg = hooks / "commit-msg"
+        backup = hooks / "commit-msg.code-forge-backup"
+        if ambiguity == "orphaned-backup":
+            commit_msg.write_text(commit_msg.read_text().replace(f'"{backup}" "$1" || exit 1\n', ""))
+            assert backup.name not in commit_msg.read_text()
+        elif ambiguity == "missing-backup":
+            backup.unlink()
+        else:
+            commit_msg.write_text("#!/bin/sh\nexit 0\n")
+        before = {p.name: (p.read_bytes(), p.stat().st_mode) for p in hooks.iterdir()}
+        assert run_install_hooks(cwd=tmp_path) == EXIT_FAIL
+        assert "commit-msg" in capsys.readouterr().err
+        assert {p.name: (p.read_bytes(), p.stat().st_mode) for p in hooks.iterdir()} == before
 
 
 class TestNonForgeHookWithBackup:
@@ -841,7 +909,7 @@ class TestPresubmitRunner:
         assert carveout_line < presubmit_line
 
     def test_presubmit_block_before_gate_check(self):
-        """Presubmit block appears before exec gate-check."""
+        """Presubmit block appears before gate-check."""
         content = generate_hook_content(
             "/usr/bin/code-forge gate-check",
             None,
@@ -853,7 +921,7 @@ class TestPresubmitRunner:
         for i, line in enumerate(lines):
             if "code-forge: presubmit" in line and presubmit_line == -1:
                 presubmit_line = i
-            if "exec " in line and "gate-check" in line and gate_line == -1:
+            if line.startswith("/usr/bin/code-forge gate-check ") and gate_line == -1:
                 gate_line = i
         assert presubmit_line != -1, "presubmit block not found"
         assert gate_line != -1, "gate-check not found"
@@ -1003,11 +1071,11 @@ class TestBuiltinD12Check:
         assert carveout_line < d12_line
 
     def test_d12_block_before_gate_check(self):
-        """block placed before exec gate-check."""
+        """block placed before gate-check."""
         content = generate_hook_content("code-forge gate-check", None)
         lines = content.split("\n")
         d12_line = next(i for i, line in enumerate(lines) if "_NON_ASCII=" in line)
-        gate_line = next(i for i, line in enumerate(lines) if "exec code-forge gate-check" in line)
+        gate_line = next(i for i, line in enumerate(lines) if line.startswith("code-forge gate-check "))
         assert d12_line < gate_line
 
     def _run_perl_pattern(self, mode, data):
@@ -1212,7 +1280,7 @@ class TestPlanningLeakGuard:
         mutation scans that share the same exposure.
         """
         content = generate_hook_content("code-forge gate-check", None)
-        assert "git diff --cached --no-relative --name-only" in content
+        assert "diff --cached --no-relative --name-only" in content
 
     def test_planning_leak_guard_disabled_by_default(self):
         """Default generate_hook_content does NOT include the planning-leak guard."""
@@ -1280,7 +1348,7 @@ class TestHookExecutionOrder:
     """Tests for the overall hook execution order."""
 
     def test_hook_execution_order(self):
-        """Full hook ordering: leak -> carveout -> attestation -> -> review -> exec."""
+        """Full hook ordering: leak, carve-out, attestation, mutation, review, then gate-check."""
         content = generate_hook_content("code-forge gate-check", None, planning_leak_guard=True)
         # Use specific anchors to avoid false matches
         idx_gitdir = content.index("git rev-parse --git-dir")
@@ -1289,10 +1357,23 @@ class TestHookExecutionOrder:
         idx_attest = content.index("attestation")
         idx_nonascii = content.index("non-ASCII")
         idx_review = content.index("command -v code-forge")
-        idx_exec = content.index("exec code-forge gate-check")
+        assert '"$_FORGE" review' in content[idx_review:]
+        # The INDEX review must not claim native measurement: the staged
+        # snapshot is measured once by `mutation-check --head INDEX` above, and
+        # a native INDEX review is refused outright ("INDEX source is
+        # unsupported for native mutation review"). The hook therefore routes
+        # the review through the non-native L2 path.
+        assert "FORGE_INDEX_NON_NATIVE_L2=1" in content[idx_review:]
+        idx_gate = content.index("\ncode-forge gate-check ")
 
         assert idx_gitdir < idx_leak < idx_carveout < idx_attest
-        assert idx_attest < idx_nonascii < idx_review < idx_exec
+        assert (
+            idx_attest
+            < idx_nonascii
+            < content.index("mutation-check --head INDEX")
+            < idx_review
+            < idx_gate
+        )
 
     def test_review_block_in_chained_hook(self):
         """In a chained hook, review appears before the chain call and gate-check."""
@@ -1304,9 +1385,9 @@ class TestHookExecutionOrder:
         idx_review = content.index("command -v code-forge")
         # Find the chain CALL line (quoted path with $@), not the comment header
         idx_chain = content.index('"/backup/pre-commit" "$@"')
-        idx_exec = content.index("exec code-forge gate-check")
+        idx_gate = content.index("\ncode-forge gate-check ")
 
-        assert idx_review < idx_chain < idx_exec
+        assert idx_review < idx_chain < idx_gate
 
 
 class TestAttestationOutputCapture:
@@ -1407,9 +1488,9 @@ class TestAttestationOutputCapture:
         bin_dir = self._write_stub_forge(tmp_path, exit_code=1)
         # Inject the old broken mechanism into the generated content
         content = generate_hook_content(str(bin_dir / "code-forge gate-check"), None)
-        content = content.replace(
-            "VERIFY_OUT=$(code-forge verify 2>&1)", "code-forge verify --quiet 2>/dev/null"
-        )
+        current = f"VERIFY_OUT=$({bin_dir / 'code-forge'} verify --head INDEX 2>&1)"
+        assert content.count(current) == 1
+        content = content.replace(current, "code-forge verify --quiet 2>/dev/null")
         content = content.replace(
             '    echo "$VERIFY_OUT" >&2\n    exit 1\n',
             '    echo "code-forge: receipt verification failed.'

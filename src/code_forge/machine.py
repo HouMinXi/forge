@@ -898,6 +898,17 @@ def _ci_skip_reason(kind: str, findings: list) -> str:
     return "CI: mutation not measured: " + kind
 
 
+def _is_static_index_review(runner) -> bool:
+    """True when this review measures no mutation of its own.
+
+    The commit hook's mutation-check owns that evidence for an INDEX
+    review, so the CI dispatcher must not launch a detached producer.
+    """
+    from .mutation import skip_index_review_mutation
+
+    return runner is skip_index_review_mutation
+
+
 def _gate_ci_reason(exc: BaseException) -> str:
     """CI wording for a missing/untrusted test gate (#160, #178)."""
     reason = getattr(exc, "ci_reason", None)
@@ -1371,9 +1382,14 @@ class StateMachine:
             self._write_ci_ledger_rows()
             return Verdict.FAIL
 
-        # Check for prior mutation result
+        # Check for prior mutation result. A static INDEX review neither
+        # consumes nor produces this evidence, so a file left by another
+        # review stays untouched instead of being parsed and rejected here.
         result_path = self.cwd / ".code-forge" / "mutation-result.json"
-        if result_path.exists():
+        from .mutation import skip_index_review_mutation
+
+        consumes_mutation_result = self.l2_runner is not skip_index_review_mutation
+        if consumes_mutation_result and result_path.exists():
             bound_result = False
             try:
 
@@ -1714,6 +1730,11 @@ class StateMachine:
             self._state.infra_errors.append(
                 "CI: detached mutation not launched: mutation not applicable to this diff"
             )
+        elif py_files and shutil.which("mutmut") is not None and _is_static_index_review(self.l2_runner):
+            # A static INDEX review owns no mutation evidence: the commit
+            # hook's mutation-check produces it. Launching a detached run
+            # here would measure a scope this review never reports on.
+            self._state.infra_errors.append("CI: detached mutation not launched: static INDEX review")
         elif py_files and shutil.which("mutmut") is not None:
             mutation_timeout = None
             from .gate_check import (
@@ -3703,6 +3724,14 @@ class StateMachine:
         self._mutation_not_applicable = False
         self._mutation_workspace_blocker = None
         self._mutation_timeout_objects = set()
+        from .mutation import skip_index_review_mutation
+
+        if self.l2_runner is skip_index_review_mutation:
+            # An INDEX review measures nothing itself: the commit hook's
+            # mutation-check owns that evidence. Say so instead of silently
+            # reporting a clean L2 over an unmeasured scope.
+            progress.emit("mutation: static INDEX review does not measure mutations")
+            return []
         source_before = False
         if self.mode in (Mode.LOCAL, Mode.CI):
             self._capture_mutation_review_source()

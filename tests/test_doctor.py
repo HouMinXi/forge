@@ -563,17 +563,22 @@ def test_hook_drift_stale_pre_commit_fails(tmp_path):
     # The e605b26 regression verbatim: verify's real reason swallowed and
     # replaced by a generic line.
     text = hook.read_text()
-    assert "VERIFY_OUT=$(code-forge verify 2>&1)" in text
+    current = '    VERIFY_OUT=$(/fixture/code-forge verify --head INDEX 2>&1) || {\n        echo "$VERIFY_OUT" >&2\n'
+    assert text.count(current) == 1
     hook.write_text(
         text.replace(
-            '    VERIFY_OUT=$(code-forge verify 2>&1) || {\n        echo "$VERIFY_OUT" >&2\n',
+            current,
             "    code-forge verify --quiet 2>/dev/null || {\n"
             '        echo "code-forge: receipt verification failed." >&2\n',
         )
     )
 
-    results = _by_hook(_check_hook_drift(tmp_path))
+    drift = _check_hook_drift(tmp_path)
+    results = _by_hook(drift)
     assert results["pre-commit"] is False
+    message = next(msg for ok, msg in drift if ok is False)
+    assert "differs from generated -- run code-forge install-hooks" in message
+    assert "drops chained calls" not in message
     # Only the changed hook is reported: a check that flags everything has
     # no negatives, so it can never report a false one.
     assert results["commit-msg"] is True
@@ -624,12 +629,90 @@ def test_hook_drift_chained_hook_is_current(tmp_path):
     _init_repo(tmp_path)
     hooks_dir = tmp_path / ".git" / "hooks"
     hooks_dir.mkdir(parents=True, exist_ok=True)
-    (hooks_dir / "pre-commit").write_text("#!/bin/sh\necho existing\n")
-    (hooks_dir / "commit-msg").write_text("#!/bin/sh\necho existing\n")
+    for name in ("pre-commit", "commit-msg"):
+        hook = hooks_dir / name
+        hook.write_text("#!/bin/sh\necho existing\n")
+        hook.chmod(0o755)
     _install(tmp_path)
     assert (hooks_dir / "pre-commit.code-forge-backup").exists()
     results = _check_hook_drift(tmp_path)
     assert [ok for ok, _ in results] == [True, True]
+
+
+@pytest.mark.usefixtures("fixed_hook_invocation")
+@pytest.mark.parametrize("name", ["pre-commit", "commit-msg"])
+@pytest.mark.parametrize("broken", ["missing-backup", "nonexecutable-backup", "unreferenced-backup"])
+def test_hook_drift_rejects_broken_backup_chain(tmp_path, capsys, name, broken):
+    from code_forge.doctor import _check_hook_drift
+    from code_forge.install_hooks import run_install_hooks
+
+    _init_repo(tmp_path)
+    hooks_dir = tmp_path / ".git" / "hooks"
+    hooks_dir.mkdir(exist_ok=True)
+    hook = hooks_dir / name
+    backup = hooks_dir / f"{name}.code-forge-backup"
+    custom = b"#!/bin/sh\nexit 0\n"
+    if broken != "unreferenced-backup":
+        hook.write_bytes(custom)
+        hook.chmod(0o755)
+    _install(tmp_path)
+    assert [ok for ok, _ in _check_hook_drift(tmp_path)] == [True, True]
+
+    if broken == "missing-backup":
+        backup.unlink()
+    elif broken == "nonexecutable-backup":
+        backup.chmod(0o644)
+    else:
+        backup.write_bytes(custom)
+        backup.chmod(0o755)
+
+    def snapshot():
+        return {path.name: (path.read_bytes(), path.stat().st_mode) for path in hooks_dir.iterdir()}
+
+    before = snapshot()
+    drift = _check_hook_drift(tmp_path)
+    assert _by_hook(drift) == {
+        "pre-commit": name != "pre-commit",
+        "commit-msg": name != "commit-msg",
+    }
+    message = next(msg for ok, msg in drift if ok is False)
+    assert snapshot() == before
+    if broken == "nonexecutable-backup":
+        diagnostic = f"{backup.name} is not executable"
+        assert diagnostic in message
+        assert run_install_hooks(cwd=tmp_path) != 0
+        assert diagnostic in capsys.readouterr().err
+        assert snapshot() == before
+    else:
+        assert "cannot verify the existing backup chain" in message
+    assert "inspect the hook and backup before reinstalling" in message
+
+
+@pytest.mark.usefixtures("fixed_hook_invocation")
+@pytest.mark.parametrize("name", ["pre-commit", "commit-msg"])
+def test_hook_drift_rejects_nonexecutable_forge_hook(tmp_path, name):
+    from code_forge.doctor import _check_hook_drift
+
+    _init_repo(tmp_path)
+    hooks = _install(tmp_path)
+    assert _by_hook(_check_hook_drift(tmp_path)) == {"pre-commit": True, "commit-msg": True}
+    (hooks / name).chmod(0o644)
+
+    def snapshot():
+        return {path.name: (path.read_bytes(), path.stat().st_mode) for path in hooks.iterdir()}
+
+    before = snapshot()
+    results = _check_hook_drift(tmp_path)
+    assert _by_hook(results) == {"pre-commit": name != "pre-commit", "commit-msg": name != "commit-msg"}
+    assert (
+        False,
+        f"{name}: installed Forge hook is not executable; run code-forge install-hooks",
+    ) in results
+    assert snapshot() == before
+
+    _install(tmp_path)
+    assert os.access(hooks / name, os.X_OK)
+    assert all(ok is True for ok, _ in _check_hook_drift(tmp_path))
 
 
 @pytest.mark.usefixtures("fixed_hook_invocation")
@@ -662,7 +745,10 @@ def test_doctor_reports_hook_drift(tmp_path, capsys):
     _init_repo(tmp_path)
     hooks = _install(tmp_path)
     hook = hooks / "pre-commit"
-    hook.write_text(hook.read_text().replace("exec ", "# drifted\nexec ", 1))
+    text = hook.read_text()
+    gate = "\n/fixture/code-forge gate-check "
+    assert text.count(gate) == 1
+    hook.write_text(text.replace(gate, "\n# drifted" + gate))
     (tmp_path / ".code-forge" / "gate.yaml").write_text(
         textwrap.dedent("""\
         test:
@@ -989,7 +1075,9 @@ def test_hook_invocation_probe_directions(
     _init_repo(tmp_path)
     if chained:
         for name in ("pre-commit", "commit-msg"):
-            (tmp_path / ".git" / "hooks" / name).write_text("#!/bin/sh\necho existing\n")
+            hook = tmp_path / ".git" / "hooks" / name
+            hook.write_text("#!/bin/sh\necho existing\n")
+            hook.chmod(0o755)
     _install(tmp_path)
     results = _check_hook_drift(tmp_path)
     assert [ok for ok, _ in results] == [expected_kind == "current", True]
@@ -1061,16 +1149,19 @@ def test_hook_alternate_classification_never_accepts_tampering(tmp_path, monkeyp
     path = _install(tmp_path) / "pre-commit"
     text = path.read_text()
     old = "/fixture/code-forge"
+    gate = "\n" + old + " gate-check "
     if change == "review":
         text = text.replace("_FORGE=" + old, "_FORGE=/arbitrary/command")
     elif change == "gate":
-        text = text.replace("exec " + old, "exec /arbitrary/command")
+        assert text.count(gate) == 1
+        text = text.replace(gate, "\n/arbitrary/command gate-check ")
     elif change == "shell":
         text += "\n/arbitrary/command; echo injected\n"
     elif change in ("arbitrary", "historical"):
         text = text.replace(old, "/unrecognized/" + change)
     elif change == "mixed":
-        text = text.replace("exec " + old, "exec /fixture/python -m code_forge")
+        assert text.count(gate) == 1
+        text = text.replace(gate, "\n/fixture/python -m code_forge gate-check ")
     elif change == "stale":
         text = text.replace("VERIFY_OUT=", "STALE_OUT=")
     elif change == "chain":

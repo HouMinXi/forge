@@ -1754,7 +1754,7 @@ def _cli_verify_and_code_hook(root):
     wrapper.write_text(
         '#!/bin/sh\ncase "$1" in\n'
         'verify) exec "$FORGE_FIXTURE_PYTHON" -B -m code_forge "$@" ;;\n'
-        "review|gate-check) exit 0 ;;\n*) exit 97 ;;\nesac\n"
+        "review|gate-check|mutation-check) exit 0 ;;\n*) exit 97 ;;\nesac\n"
     )
     wrapper.chmod(0o700)
     hook = root / "owned-code-hook"
