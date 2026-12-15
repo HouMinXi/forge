@@ -209,6 +209,7 @@ class TestInstallHookChain:
         hooks_dir.mkdir(parents=True, exist_ok=True)
         hook_path = hooks_dir / "pre-commit"
         hook_path.write_text("#!/bin/sh\necho existing\n")
+        hook_path.chmod(0o755)
 
         # Install forge hook
         run_install_hooks(args=None, env={}, cwd=tmp_path)
@@ -243,6 +244,7 @@ class TestInstallHookChain:
         hooks_dir.mkdir(parents=True, exist_ok=True)
         hook_path = hooks_dir / "pre-commit"
         hook_path.write_text("#!/bin/sh\necho existing\n")
+        hook_path.chmod(0o755)
 
         # Install forge hook
         run_install_hooks(args=None, env={}, cwd=tmp_path)
@@ -331,6 +333,18 @@ class TestInstallHookChain:
         subprocess.run([hooks / "commit-msg", message], cwd=tmp_path, check=True)
         assert (tmp_path / "hook-calls").read_text().splitlines() == ["pre-commit", "commit-msg"]
         assert all(path.read_bytes() == data for path, data in backups.items())
+
+    @pytest.mark.parametrize("name", ["pre-commit", "commit-msg"])
+    def test_first_install_refuses_nonexecutable_custom_hook(self, tmp_path, monkeypatch, capsys, name):
+        hooks = self._repo_with_two_hooks(tmp_path, monkeypatch)
+        (hooks / name).chmod(0o644)
+        assert not list(hooks.glob("*.code-forge-backup"))
+        before = {p.name: (p.read_bytes(), p.stat().st_mode) for p in hooks.iterdir()}
+
+        assert run_install_hooks(cwd=tmp_path) == EXIT_FAIL
+
+        assert f"{name}: existing custom hook is not executable" in capsys.readouterr().err
+        assert {p.name: (p.read_bytes(), p.stat().st_mode) for p in hooks.iterdir()} == before
 
     @pytest.mark.parametrize("ambiguity", ["orphaned-backup", "missing-backup", "custom-with-backup"])
     def test_reinstall_preflights_both_hooks_before_writing(

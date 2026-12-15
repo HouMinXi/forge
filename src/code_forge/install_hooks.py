@@ -809,6 +809,8 @@ def _plan_hook_upgrade(hooks_dir: Path, name: str) -> _HookUpgrade:
     if not generated:
         if backup.exists():
             raise ambiguous("custom hook and backup both exist")
+        if not os.access(path, os.X_OK):
+            raise ambiguous("existing custom hook is not executable")
         return _HookUpgrade(path, backup, True)
 
     arg = '"$@"' if name == "pre-commit" else '"$1"'

@@ -637,10 +637,11 @@ For running this gate in CI rather than as a local hook, see
    Upgrading the tool does not update installed hooks. Rerun
    `code-forge install-hooks` to update them. Reinstall preserves existing
    `pre-commit` and `commit-msg` backup calls when it recognizes the Forge
-   chain. If either chain is ambiguous or its backup is not executable, the
-   installer leaves both hooks and backups untouched. Inspect them before
-   retrying. Check the result
-   with `code-forge doctor`.
+   chain. On first install, an existing custom hook must be executable before
+   it can be moved and chained. If either chain is ambiguous or an existing
+   custom hook or its backup is not executable, the installer leaves both hooks
+   and backups untouched. Inspect them before retrying. Check the result with
+   `code-forge doctor`.
 
 3. If you set `git config core.hooksPath`, the installer refuses to write there.
    With `code-forge` on the command search path, put these checks last in the

@@ -13048,6 +13048,8 @@
     "tests/test_install_hooks.py::TestInstallHookChain::test_backup_preserved_on_reinstall",
     "tests/test_install_hooks.py::TestInstallHookChain::test_chain_calls_backup_first",
     "tests/test_install_hooks.py::TestInstallHookChain::test_existing_hook_backed_up",
+    "tests/test_install_hooks.py::TestInstallHookChain::test_first_install_refuses_nonexecutable_custom_hook[commit-msg]",
+    "tests/test_install_hooks.py::TestInstallHookChain::test_first_install_refuses_nonexecutable_custom_hook[pre-commit]",
     "tests/test_install_hooks.py::TestInstallHookChain::test_reinstall_preflights_both_hooks_before_writing[custom-with-backup]",
     "tests/test_install_hooks.py::TestInstallHookChain::test_reinstall_preflights_both_hooks_before_writing[missing-backup]",
     "tests/test_install_hooks.py::TestInstallHookChain::test_reinstall_preflights_both_hooks_before_writing[orphaned-backup]",
