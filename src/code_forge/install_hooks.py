@@ -814,6 +814,8 @@ def _plan_hook_upgrade(hooks_dir: Path, name: str) -> _HookUpgrade:
     arg = '"$@"' if name == "pre-commit" else '"$1"'
     expected = f'"{backup}" {arg} || exit 1'
     if lines.count(expected) == 1 and backup.is_file():
+        if not os.access(backup, os.X_OK):
+            raise ambiguous(f"{backup.name} is not executable")
         return _HookUpgrade(path, backup, False)
     if backup.exists() or backup.name in text:
         raise ambiguous("cannot verify the existing backup chain")

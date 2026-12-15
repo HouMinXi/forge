@@ -287,13 +287,14 @@ class TestInstallHookChain:
         # First install with existing hook
         hook_path = hooks_dir / "pre-commit"
         hook_path.write_text("#!/bin/sh\necho original\n")
-        run_install_hooks(args=None, env={}, cwd=tmp_path)
+        hook_path.chmod(0o755)
+        assert run_install_hooks(args=None, env={}, cwd=tmp_path) == EXIT_PASS
 
         backup_path = hooks_dir / "pre-commit.code-forge-backup"
         assert "echo original" in backup_path.read_text()
 
         # Second install (over forge hook)
-        run_install_hooks(args=None, env={}, cwd=tmp_path)
+        assert run_install_hooks(args=None, env={}, cwd=tmp_path) == EXIT_PASS
 
         # Backup should still contain original content
         assert "echo original" in backup_path.read_text()

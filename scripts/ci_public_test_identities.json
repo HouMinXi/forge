@@ -9241,6 +9241,8 @@
     "tests/test_doctor.py::test_hook_drift_non_git_is_silent",
     "tests/test_doctor.py::test_hook_drift_rejects_broken_backup_chain[missing-backup-commit-msg]",
     "tests/test_doctor.py::test_hook_drift_rejects_broken_backup_chain[missing-backup-pre-commit]",
+    "tests/test_doctor.py::test_hook_drift_rejects_broken_backup_chain[nonexecutable-backup-commit-msg]",
+    "tests/test_doctor.py::test_hook_drift_rejects_broken_backup_chain[nonexecutable-backup-pre-commit]",
     "tests/test_doctor.py::test_hook_drift_rejects_broken_backup_chain[unreferenced-backup-commit-msg]",
     "tests/test_doctor.py::test_hook_drift_rejects_broken_backup_chain[unreferenced-backup-pre-commit]",
     "tests/test_doctor.py::test_hook_drift_stale_commit_msg_fails",

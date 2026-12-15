@@ -513,7 +513,7 @@ cd forge
 
    升级工具不会自动更新已有钩子。重新运行 `code-forge install-hooks` 更新。
    重装会保留能识别的 `pre-commit` 和 `commit-msg` 备份调用。
-   如果任一条链无法确认，安装器不会改动任何一个钩子；检查钩子和备份后再试。
+   如果任一条链无法确认或其备份不可执行，安装器不会改动任何钩子或备份；检查后再试。
    更新后可用 `code-forge doctor` 检查。
 
 3. 如果设置了 `git config core.hooksPath`，安装器会拒绝写入。
