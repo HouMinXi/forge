@@ -27429,6 +27429,8 @@
     "tests/test_phase6_schema_coverage_credit.py::test_sliced_protocol_history_is_per_claim",
     "tests/test_phase6_schema_coverage_credit.py::test_sliced_recurring_claim_does_not_write_incompatible_preserve_proof",
     "tests/test_phase6_schema_coverage_credit.py::test_unknown_token_still_refused",
+    "tests/test_phase6_schema_coverage_credit.py::test_unsliced_protocol_history_owns_its_failures[both]",
+    "tests/test_phase6_schema_coverage_credit.py::test_unsliced_protocol_history_owns_its_failures[sliced-only]",
     "tests/test_phase6_schema_coverage_credit.py::test_unsliced_recurring_claim_does_not_write_incompatible_preserve_proof",
     "tests/test_phase6_schema_coverage_credit.py::test_w28_eligibility_is_per_pass",
     "tests/test_phase6_schema_coverage_credit.py::test_w28_negative_keeps_the_audit_unavailable_wipe[attempted-payload-same-pass]",

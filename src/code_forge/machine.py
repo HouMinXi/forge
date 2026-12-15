@@ -2192,15 +2192,19 @@ class StateMachine:
             clean_rounds_after=self._state.consecutive_clean_rounds,
         )
         if self._phase_status["l1"] == "returned":
-            slice_failures = sorted(
-                {
-                    identity
-                    for finding in self._falsify_protocol_findings
-                    if (identity := self._slice_history_identity(finding)) is not None
-                }
-            )
+            slice_failures: set[str] = set()
+            unsliced_failures: set[str] = set()
+            for finding in self._falsify_protocol_findings:
+                identity = self._slice_history_identity(finding)
+                if identity is None:
+                    unsliced_failures.add(finding.fingerprint)
+                else:
+                    slice_failures.add(identity)
             if slice_failures:
-                row["slice_candidate_protocol_failures"] = slice_failures
+                row["slice_candidate_protocol_failures"] = sorted(slice_failures)
+                # Keep the full list for the legacy proof format, but never
+                # infer either list by subtraction: both may share a bucket.
+                row["unsliced_falsify_protocol_failures"] = sorted(unsliced_failures)
         if fixpoint is not None:
             row["fixpoint"] = fixpoint.name
         else:
@@ -5309,7 +5313,7 @@ class StateMachine:
                 continue
             if any(past.get(fp) == Disposition.CONFIRMED.value for past in unsliced_history):
                 continue
-            if any(fp in past.get("falsify_protocol_failures", []) for past in history):
+            if any(fp in self._unsliced_protocol_snapshot(past) for past in history):
                 return _FixpointResult.RESET
 
         if self._hold_confirmed_fingerprints:
@@ -6473,6 +6477,16 @@ class StateMachine:
         if not isinstance(data, dict):
             return {}
         return {key: disp for key, disp in data.items() if isinstance(disp, str)}
+
+    @staticmethod
+    def _unsliced_protocol_snapshot(row: dict) -> list[str]:
+        combined = row.get("falsify_protocol_failures", [])
+        unsliced = row.get("unsliced_falsify_protocol_failures")
+        if isinstance(unsliced, list) and all(isinstance(fp, str) and fp in combined for fp in unsliced):
+            return unsliced
+        # Old mixed rows cannot identify both owners; retain the previous
+        # conservative reset when no usable separated record is available.
+        return combined
 
     @staticmethod
     def _unsliced_snapshot(row: dict) -> dict[str, str]:
