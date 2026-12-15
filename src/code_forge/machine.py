@@ -6485,6 +6485,19 @@ class StateMachine:
         return {key: disp for key, disp in data.items() if isinstance(disp, str)}
 
     @staticmethod
+    def _unsliced_snapshot(row: dict) -> dict[str, str]:
+        summary = row.get("dispositions", {})
+        if "unsliced_dispositions" not in row:
+            # Earlier draft snapshots identify individual sliced claims but
+            # cannot attribute the fingerprint summary to either population.
+            return {} if "slice_candidate_dispositions" in row else summary
+        data = row["unsliced_dispositions"]
+        if not isinstance(data, dict):
+            return {}
+        # Respect fingerprints removed by the host's history/credit rules.
+        return {fp: disp for fp, disp in data.items() if fp in summary and isinstance(disp, str)}
+
+    @staticmethod
     def _disposition_rank(disp: Disposition) -> tuple[int, str]:
         if disp is Disposition.CONFIRMED:
             rank = 5
@@ -6583,7 +6596,7 @@ class StateMachine:
                 if history:
                     identity = self._slice_history_identity(f)
                     if identity is None:
-                        prior = history[-1].get("dispositions", {}).get(fp)
+                        prior = self._unsliced_snapshot(history[-1]).get(fp)
                     else:
                         prior = self._slice_snapshot(history[-1]).get(identity)
                     if prior == "UNCERTAIN":
@@ -6626,9 +6639,10 @@ class StateMachine:
         one or more rounds (a "gap round"); only checking [-1] would
         lose the dismissal in that case.
 
-        Semantics: the most recent round_history entry that mentions the
-        fingerprint wins.  If that entry's disposition is terminal
-        (DISMISSED/STYLE), it sticks.  If a later round explicitly
+        Semantics: the most recent round_history entry for the same
+        fingerprint (unsliced) or exact claim (sliced) wins.  If that
+        entry's disposition is terminal (DISMISSED/STYLE), it sticks.
+        If a later round explicitly
         re-confirmed the finding (non-terminal disposition), that
         override is respected -- the earlier DISMISSED does not leak
         through a deliberate re-confirmation.
@@ -6639,7 +6653,7 @@ class StateMachine:
             else self._product_history()
         )
         latest_disps = {
-            fp: disp for snapshot in history for fp, disp in snapshot.get("dispositions", {}).items()
+            fp: disp for snapshot in history for fp, disp in self._unsliced_snapshot(snapshot).items()
         }
         latest_slices = {
             identity: disp
@@ -6647,7 +6661,11 @@ class StateMachine:
             for identity, disp in self._slice_snapshot(snapshot).items()
         }
         # HOLD decisions are persisted after the last review snapshot.
-        latest_disps.update((f.fingerprint, f.disposition.value) for f in self._state.findings)
+        latest_disps.update(
+            (f.fingerprint, f.disposition.value)
+            for f in self._state.findings
+            if self._slice_history_identity(f) is None
+        )
         latest_slices.update(self._slice_history_dispositions(self._state.findings))
         for f in findings:
             identity = self._slice_history_identity(f)
@@ -6695,6 +6713,12 @@ class StateMachine:
         slices = self._slice_history_dispositions(self._product_findings())
         if slices:
             snapshot["slice_candidate_dispositions"] = slices
+            # The combined fingerprint summary remains for legacy readers.
+            # Only this separated view can authorize unsliced inheritance.
+            unsliced = [f for f in self._state.findings if self._slice_history_identity(f) is None]
+            snapshot["unsliced_dispositions"] = {
+                fp: disp.value for fp, disp in self._dominant_dispositions_by_fp(unsliced).items()
+            }
         if self._host_attempt_round is not None:
             # A trusted collision must still seed history; source comes from
             # the host's StateFinding, never from reviewer JSON.

@@ -127,6 +127,72 @@ def test_cross_slice_history_is_per_claim(tmp_path, case, order):
     }
 
 
+@pytest.mark.parametrize("prior_sliced", [True, False], ids=["sliced", "ordinary"])
+@pytest.mark.parametrize("terminal", [Disposition.DISMISSED, Disposition.STYLE])
+def test_unsliced_l1_terminal_inheritance(tmp_path, prior_sliced, terminal):
+    prior = _F("shared-anchor", terminal)
+    if prior_sliced:
+        prior.id = "qodo-1-slice-group1"
+        prior.description = "P3: different prior claim"
+    current = _F("shared-anchor", Disposition.CONFIRMED)
+    sm = _sm_with_sequence(tmp_path, [[prior], [current]], cap=2)
+    sm.run()
+    recovered = load_state(tmp_path / ".code-forge" / "state.json")
+    assert recovered is not None
+    assert len(recovered.round_history) == 2
+    assert recovered.round_history[0]["dispositions"] == {"shared-anchor": terminal.value}
+    assert recovered.findings[0].disposition is (Disposition.CONFIRMED if prior_sliced else terminal)
+
+
+@pytest.mark.parametrize("old_snapshot", [False, True], ids=["new-snapshot", "old-draft-snapshot"])
+def test_unsliced_l1_inheritance_after_mixed_snapshot(tmp_path, old_snapshot):
+    old_sliced = _F("shared-anchor", Disposition.STYLE)
+    old_sliced.id = "qodo-1-slice-chunk1"
+    old_ordinary = _F("shared-anchor", Disposition.DISMISSED)
+    sm = _make_sm(tmp_path)
+    sm.coverage_l1_active = False
+    sm._state.findings = [old_ordinary, old_sliced]
+    sm._append_round_snapshot(0, [], [old_ordinary, old_sliced])
+    row = sm._state.round_history[0]
+    assert row["dispositions"] == {"shared-anchor": "STYLE"}
+    if old_snapshot:
+        row.pop("unsliced_dispositions", None)
+    # A gap leaves the persisted snapshot as the only evidence.
+    sm._state.findings = []
+    current = _F("shared-anchor", Disposition.CONFIRMED)
+    sm._apply_dismissed_stickiness([current])
+    assert current.disposition is (Disposition.CONFIRMED if old_snapshot else Disposition.DISMISSED)
+
+
+def test_sliced_live_state_cannot_override_unsliced_history(tmp_path):
+    old_ordinary = _F("shared-anchor", Disposition.CONFIRMED)
+    sm = _make_sm(tmp_path)
+    sm.coverage_l1_active = False
+    sm._state.findings = [old_ordinary]
+    sm._append_round_snapshot(0, [], [old_ordinary])
+    live_sliced = _F("shared-anchor", Disposition.DISMISSED)
+    live_sliced.id = "qodo-1-slice-group1"
+    sm._state.findings = [live_sliced]
+    current = _F("shared-anchor", Disposition.CONFIRMED)
+    sm._apply_dismissed_stickiness([current])
+    assert current.disposition is Disposition.CONFIRMED
+
+
+@pytest.mark.parametrize("prior_sliced", [True, False], ids=["sliced", "ordinary"])
+def test_unsliced_promotion_uses_only_unsliced_history(tmp_path, prior_sliced):
+    old = _F("shared-anchor", Disposition.UNCERTAIN)
+    if prior_sliced:
+        old.id = "qodo-1-slice-group1"
+    sm = _make_sm(tmp_path)
+    sm.coverage_l1_active = False
+    sm._state.findings = [old]
+    sm._state.fix_attempts[old.fingerprint] = sm.max_fix_attempts
+    sm._append_round_snapshot(0, [], [old])
+    current = _F("shared-anchor", Disposition.CONFIRMED)
+    sm._apply_promotion_stickiness([current])
+    assert current.disposition is (Disposition.CONFIRMED if prior_sliced else Disposition.UNCERTAIN)
+
+
 def _replay_live_sets(state_path: Path) -> list[list[str]]:
     """The per-round set of fingerprints that were CONFIRMED or UNCERTAIN,
     straight from a real state.json round_history."""
