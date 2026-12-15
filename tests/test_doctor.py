@@ -577,8 +577,8 @@ def test_hook_drift_stale_pre_commit_fails(tmp_path):
     results = _by_hook(drift)
     assert results["pre-commit"] is False
     message = next(msg for ok, msg in drift if ok is False)
-    assert "reinstalling keeps backups but drops chained calls" in message
-    assert "restore required chaining afterward" in message
+    assert "differs from generated -- run code-forge install-hooks" in message
+    assert "drops chained calls" not in message
     # Only the changed hook is reported: a check that flags everything has
     # no negatives, so it can never report a false one.
     assert results["commit-msg"] is True
@@ -635,6 +635,45 @@ def test_hook_drift_chained_hook_is_current(tmp_path):
     assert (hooks_dir / "pre-commit.code-forge-backup").exists()
     results = _check_hook_drift(tmp_path)
     assert [ok for ok, _ in results] == [True, True]
+
+
+@pytest.mark.usefixtures("fixed_hook_invocation")
+@pytest.mark.parametrize("name", ["pre-commit", "commit-msg"])
+@pytest.mark.parametrize("broken", ["missing-backup", "unreferenced-backup"])
+def test_hook_drift_rejects_broken_backup_chain(tmp_path, name, broken):
+    from code_forge.doctor import _check_hook_drift
+
+    _init_repo(tmp_path)
+    hooks_dir = tmp_path / ".git" / "hooks"
+    hooks_dir.mkdir(exist_ok=True)
+    hook = hooks_dir / name
+    backup = hooks_dir / f"{name}.code-forge-backup"
+    custom = b"#!/bin/sh\nexit 0\n"
+    if broken == "missing-backup":
+        hook.write_bytes(custom)
+        hook.chmod(0o755)
+    _install(tmp_path)
+    assert [ok for ok, _ in _check_hook_drift(tmp_path)] == [True, True]
+
+    if broken == "missing-backup":
+        backup.unlink()
+    else:
+        backup.write_bytes(custom)
+        backup.chmod(0o755)
+
+    def snapshot():
+        return {path.name: (path.read_bytes(), path.stat().st_mode) for path in hooks_dir.iterdir()}
+
+    before = snapshot()
+    drift = _check_hook_drift(tmp_path)
+    assert _by_hook(drift) == {
+        "pre-commit": name != "pre-commit",
+        "commit-msg": name != "commit-msg",
+    }
+    message = next(msg for ok, msg in drift if ok is False)
+    assert "cannot verify the existing backup chain" in message
+    assert "inspect the hook and backup before reinstalling" in message
+    assert snapshot() == before
 
 
 @pytest.mark.usefixtures("fixed_hook_invocation")
