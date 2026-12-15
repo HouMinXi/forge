@@ -616,6 +616,22 @@ def test_sliced_recurring_claim_does_not_write_incompatible_preserve_proof(tmp_p
     assert sm._preserve_basis is None
 
 
+def test_unsliced_recurring_claim_does_not_write_incompatible_preserve_proof(tmp_path, monkeypatch):
+    claim = _product_finding("shared-bucket", desc="P3: recurring claim")
+    sm = _m4_machine(tmp_path, monkeypatch, claim, prior="FIXED")
+    # Exercise disagreement between the two history views, not the rules
+    # used to build the combined fingerprint summary.
+    sm._state.round_history[0]["unsliced_dispositions"] = {claim.fingerprint: "CONFIRMED"}
+    assert sm._fixpoint_reached() is _FixpointResult.CLEAN
+
+    schema_failure = _schema_finding()
+    sm._state.findings.append(schema_failure)
+    assert sm._fixpoint_reached() is _FixpointResult.RESET
+    assert sm._fixpoint_without([schema_failure]) is _FixpointResult.CLEAN
+    assert sm._schema_coverage_credit_preserve(_FixpointResult.RESET) is False
+    assert sm._preserve_basis is None
+
+
 def test_sliced_protocol_history_is_per_claim(tmp_path, monkeypatch):
     claim = _product_finding("shared-bucket", desc="P3: returning claim")
     claim.id = "qodo-1-slice-group2"
