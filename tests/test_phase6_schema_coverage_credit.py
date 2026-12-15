@@ -602,6 +602,85 @@ def test_m4_new_confirmed_or_uncertain_keeps_reset(tmp_path, monkeypatch, produc
     assert sm._schema_coverage_credit_preserve(_FixpointResult.RESET) is False
 
 
+def test_sliced_recurring_claim_does_not_write_incompatible_preserve_proof(tmp_path, monkeypatch):
+    claim = _product_finding("shared-bucket", desc="P3: recurring claim")
+    claim.id = "qodo-1-slice-group2"
+    sm = _m4_machine(tmp_path, monkeypatch, claim, prior="FIXED")
+    sm._state.round_history[0]["slice_candidate_dispositions"] = {
+        sm._slice_history_identity(claim): "CONFIRMED"
+    }
+    assert sm._fixpoint_reached() is _FixpointResult.CLEAN
+    sm._state.findings.append(_schema_finding())
+    assert sm._fixpoint_reached() is _FixpointResult.RESET
+    assert not sm._schema_coverage_credit_preserve(_FixpointResult.RESET)
+    assert sm._preserve_basis is None
+
+
+def test_unsliced_recurring_claim_does_not_write_incompatible_preserve_proof(tmp_path, monkeypatch):
+    claim = _product_finding("shared-bucket", desc="P3: recurring claim")
+    sm = _m4_machine(tmp_path, monkeypatch, claim, prior="FIXED")
+    # Exercise disagreement between the two history views, not the rules
+    # used to build the combined fingerprint summary.
+    sm._state.round_history[0]["unsliced_dispositions"] = {claim.fingerprint: "CONFIRMED"}
+    assert sm._fixpoint_reached() is _FixpointResult.CLEAN
+
+    schema_failure = _schema_finding()
+    sm._state.findings.append(schema_failure)
+    assert sm._fixpoint_reached() is _FixpointResult.RESET
+    assert sm._fixpoint_without([schema_failure]) is _FixpointResult.CLEAN
+    assert sm._schema_coverage_credit_preserve(_FixpointResult.RESET) is False
+    assert sm._preserve_basis is None
+
+
+def test_sliced_protocol_history_is_per_claim(tmp_path, monkeypatch):
+    claim = _product_finding("shared-bucket", desc="P3: returning claim")
+    claim.id = "qodo-1-slice-group2"
+    sm = _m4_machine(tmp_path, monkeypatch, claim, prior="UNCERTAIN")
+    key = sm._slice_history_identity(claim)
+    other = _product_finding("shared-bucket", desc="P3: independent claim")
+    other.id = "qodo-1-slice-group1"
+    row = sm._state.round_history[0]
+    row["slice_candidate_dispositions"] = {key: "UNCERTAIN"}
+    row["falsify_protocol_failures"] = [claim.fingerprint]
+    row["slice_candidate_protocol_failures"] = [sm._slice_history_identity(other)]
+    assert sm._fixpoint_reached() is _FixpointResult.CLEAN
+    row["slice_candidate_protocol_failures"] = [key]
+    assert sm._fixpoint_reached() is _FixpointResult.RESET
+
+
+@pytest.mark.parametrize("unsliced_failed", [False, True], ids=["sliced-only", "both"])
+def test_unsliced_protocol_history_owns_its_failures(tmp_path, monkeypatch, unsliced_failed):
+    sibling = _product_finding("shared-bucket", Disposition.UNCERTAIN, "P3: sliced A")
+    sibling.id = "qodo-1-slice-group1"
+    claim = _product_finding("shared-bucket", Disposition.UNCERTAIN, "P3: unsliced B")
+    sm = _guard_machine(tmp_path, monkeypatch)
+    _host_rows(sm)
+    sm._state.findings = [sibling, claim]
+    sm._phase_findings = {"l1": [sibling, claim]}
+    sm._falsify_protocol_findings = [sibling, claim] if unsliced_failed else [sibling]
+    sm._state.consecutive_clean_rounds = 0
+    row = _finish(sm, "reset")
+    assert row["falsify_protocol_failures"] == ["shared-bucket"]
+    assert row["slice_candidate_protocol_failures"] == [sm._slice_history_identity(sibling)]
+
+    # Round-trip the host writer's row. Test the next lookup with no live
+    # protocol or infrastructure failures to mask a history-driven RESET.
+    path = tmp_path / "state.json"
+    save_state(sm._state, path)
+    resumed = _guard_machine(tmp_path, monkeypatch)
+    resumed._state = load_state(path)
+    resumed._state.round = 3
+    resumed._state.findings = [_product_finding("shared-bucket", desc="P3: unsliced B")]
+    assert resumed._fixpoint_reached() is (
+        _FixpointResult.RESET if unsliced_failed else _FixpointResult.CLEAN
+    )
+    stored = resumed._state.round_history[-1]
+    assert stored["unsliced_falsify_protocol_failures"] == (["shared-bucket"] if unsliced_failed else [])
+    # A pre-split snapshot retains the conservative legacy behavior.
+    del stored["unsliced_falsify_protocol_failures"]
+    assert resumed._fixpoint_reached() is _FixpointResult.RESET
+
+
 def _m4_prior_row(index, dispositions, **extra):
     row = _earned_row(index, index + 1)
     row["dispositions"] = dispositions

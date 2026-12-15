@@ -958,10 +958,8 @@ def _dedup_by_fingerprint(
     pass the same set across passes) so the dedup holds across an entire
     fold, not just within one batch.
 
-    Shared by every L1 fold site -- build_l1_provider and
-    build_grouped_l1_provider in factories.py, plus the L1 chunk fold
-    in outlet_c.py -- so the "first-in-wins" claim is true on every
-    path, not just one.
+    Used within a response or slice. Cross-slice aggregation uses
+    _dedup_across_slices instead.
     """
     if seen is None:
         seen = set()
@@ -971,6 +969,33 @@ def _dedup_by_fingerprint(
             continue
         seen.add(f.fingerprint)
         kept.append(f)
+    return kept
+
+
+def _dedup_across_slices(findings: list, seen: set, *, scope: str) -> list:
+    """Keep distinct L1 observations; fold only exact repeats across slices."""
+    prior = set(seen)
+    kept = []
+    for finding in findings:
+        if finding.source == "L1":
+            key = (
+                "l1",
+                finding.fingerprint,
+                finding.file,
+                tuple(finding.line_range),
+                finding.description,
+                finding.excerpt,
+                finding.severity,
+            )
+        else:
+            key = ("legacy", finding.fingerprint)
+        if key in prior:
+            continue
+        seen.add(key)
+        if finding.source == "L1":
+            # Candidate IDs are response-local; retain the pass prefix.
+            finding.id = f"{finding.id}-slice-{scope}"
+        kept.append(finding)
     return kept
 
 

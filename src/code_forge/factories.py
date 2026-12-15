@@ -1212,7 +1212,7 @@ def build_grouped_l1_provider(
     def _composite(call):
         call.pass_usage = []
         from .llm_invoke import Usage  # lazy, same as _provider
-        from .reviewer_json import _dedup_by_fingerprint  # lazy, same as _provider
+        from .reviewer_json import _dedup_across_slices  # lazy, same as _provider
 
         all_findings = []
         all_excerpts = []
@@ -1223,12 +1223,12 @@ def build_grouped_l1_provider(
         total_output = 0
         total_cached = 0
         total_duration = 0.0
-        for scope, provider in providers:
+        for index, (scope, provider) in enumerate(providers, start=1):
             findings, excerpts, usage, duration = provider()
             call.pass_usage.extend(dict(row, group=scope.name) for row in provider.pass_usage)
             call.acquisition_failures.extend(provider.acquisition_failures)
             call.host_captures.extend(provider.host_captures)
-            all_findings.extend(_dedup_by_fingerprint(findings, seen))
+            all_findings.extend(_dedup_across_slices(findings, seen, scope=f"group{index}"))
             all_excerpts.extend(excerpts)
             call.attempted_excerpts.extend(
                 GroupedReviewAttempt(attempted, scope) for attempted in provider.attempted_excerpts
