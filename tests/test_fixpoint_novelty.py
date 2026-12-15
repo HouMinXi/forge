@@ -33,7 +33,7 @@ import pytest
 
 from code_forge.disposition import Disposition
 from code_forge.llm_invoke import Usage
-from code_forge.state import StateFinding, load_state
+from code_forge.state import CorruptedStateError, StateFinding, load_state
 from tests.test_runtime_machine import _make_sm
 
 FIX = Path(__file__).parent / "fixtures" / "fixpoint"
@@ -249,6 +249,48 @@ def test_unsliced_inheritance_resumes_in_new_process(tmp_path):
     assert resumed is not None
     assert len(resumed.round_history) == 3
     assert resumed.findings[0].disposition is Disposition.DISMISSED
+
+
+@pytest.mark.parametrize("old_mixed", [False, True], ids=["empty-round", "old-mixed-round"])
+def test_unsliced_dismissal_cannot_cross_ambiguous_snapshot(tmp_path, old_mixed):
+    dismissed = _F("shared-anchor", Disposition.DISMISSED)
+    other = _F("shared-anchor", Disposition.CONFIRMED)
+    other.id = "qodo-1-slice-chunk1"
+    other.description = "P3: different sliced claim"
+    _sm_with_sequence(tmp_path, [[dismissed], [other] if old_mixed else []], cap=2).run()
+    path = tmp_path / ".code-forge" / "state.json"
+    saved = json.loads(path.read_text())
+    assert len(saved["round_history"]) == 2
+    assert saved["round_history"][0]["dispositions"] == {"shared-anchor": "DISMISSED"}
+    middle = saved["round_history"][1]
+    assert middle["dispositions"] == ({"shared-anchor": "CONFIRMED"} if old_mixed else {})
+    if old_mixed:
+        assert middle["slice_candidate_dispositions"]
+        del middle["unsliced_dispositions"]
+    saved.update(findings=[], dispositions={})
+    path.write_text(json.dumps(saved))
+
+    current = _F("shared-anchor", Disposition.CONFIRMED)
+    _sm_with_sequence(tmp_path, [[current]], cap=1).run()
+    resumed = load_state(path)
+    assert resumed is not None and len(resumed.round_history) == 3
+    expected = Disposition.CONFIRMED if old_mixed else Disposition.DISMISSED
+    assert resumed.findings[0].disposition is expected
+
+
+def test_unsliced_lookup_rejects_null_protocol_history_in_legacy_row(tmp_path):
+    old = _F("shared-anchor", Disposition.UNCERTAIN)
+    _sm_with_sequence(tmp_path, [[old]], cap=1).run()
+    path = tmp_path / ".code-forge" / "state.json"
+    saved = json.loads(path.read_text())
+    saved["round_history"][0].update(
+        falsify_protocol_failures=None, unsliced_falsify_protocol_failures=["shared-anchor"]
+    )
+    path.write_text(json.dumps(saved))
+
+    current = _F("shared-anchor", Disposition.CONFIRMED)
+    with pytest.raises(CorruptedStateError, match="invalid falsifier protocol failure identity"):
+        _sm_with_sequence(tmp_path, [[current]], cap=1).run()
 
 
 def _replay_live_sets(state_path: Path) -> list[list[str]]:

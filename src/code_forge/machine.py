@@ -6481,6 +6481,9 @@ class StateMachine:
     @staticmethod
     def _unsliced_protocol_snapshot(row: dict) -> list[str]:
         combined = row.get("falsify_protocol_failures", [])
+        if not isinstance(combined, list):
+            # Legacy non-host rows can bypass the host row shape checks.
+            raise CorruptedStateError("invalid falsifier protocol failure identity")
         unsliced = row.get("unsliced_falsify_protocol_failures")
         if isinstance(unsliced, list) and all(isinstance(fp, str) and fp in combined for fp in unsliced):
             return unsliced
@@ -6656,9 +6659,17 @@ class StateMachine:
             if self._host_attempt_round is not None or self._host_receipt_active()
             else self._product_history()
         )
-        latest_disps = {
-            fp: disp for snapshot in history for fp, disp in self._unsliced_snapshot(snapshot).items()
-        }
+        latest_disps: dict[str, str] = {}
+        for snapshot in history:
+            if "slice_candidate_dispositions" in snapshot and not isinstance(
+                snapshot.get("unsliced_dispositions"), dict
+            ):
+                # The old mixed row reports an observation but cannot say
+                # whose disposition it is. Do not reach past it for these
+                # fingerprints; other fingerprints still have a normal gap.
+                for fp in snapshot.get("dispositions", {}):
+                    latest_disps.pop(fp, None)
+            latest_disps.update(self._unsliced_snapshot(snapshot))
         latest_slices = {
             identity: disp
             for snapshot in history
