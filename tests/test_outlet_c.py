@@ -14,6 +14,7 @@ from unittest.mock import patch
 import pytest
 
 from code_forge.baseline import ResolvedReview
+from code_forge.disposition import Disposition
 from code_forge.falsify import StubFalsifier
 from code_forge.llm_invoke import LLMResult, Usage
 from code_forge.outlet_c import run_outlet_c
@@ -1014,8 +1015,8 @@ def _c3_assert_decoy_round_reset(state, companion_id):
     comps = [f for f in state.findings if f.id == companion_id and f.source == "UNTRUSTED"]
     assert len(comps) == 1
     fp = comps[0].fingerprint
-    # The companion stays in the persisted row: nothing was stripped.
-    assert latest["dispositions"][fp] == "UNCERTAIN"
+    # The companion itself stays uncertain even if a trusted row shares its bucket.
+    assert comps[0].disposition == Disposition.UNCERTAIN
     # Window wiped: the two earned cycles are gone.
     assert state.consecutive_clean_rounds == 0
     assert state.earned_clean_window["cycles"] == []
@@ -1026,8 +1027,8 @@ def _c3_assert_decoy_round_reset(state, companion_id):
 def test_c3v2_outlet_c_chunked_decoy_resets(tmp_path, monkeypatch):
     """T1 (CR1 dedup probe, run-level): chunk A's schema-fail decoy claims F in
     b.py; chunk B's accepted expert response carries the trusted F. The fold
-    keeps the decoy's companion and drops F, but expert received 2 responses in
-    the round, so rule 2a makes it ineligible and the round resets."""
+    keeps the decoy's companion and the independently corroborated F. Expert
+    received two responses, so rule 2a still makes the round reset."""
     calls = {"n": 0}
 
     def spawn(pass_name, chunk):
@@ -1050,8 +1051,10 @@ def test_c3v2_outlet_c_chunked_decoy_resets(tmp_path, monkeypatch):
     comps = [f for f in state.findings if f.source == "UNTRUSTED"]
     assert len(comps) == 1 and comps[0].id.startswith("l1-expert-untrusted-")
     fp = _c3_assert_decoy_round_reset(state, comps[0].id)
-    # The trusted copy lost the first-in-wins dedup (pre-existing residual).
-    assert [f.source for f in state.findings if f.fingerprint == fp] == ["UNTRUSTED"]
+    assert {f.source: f.disposition for f in state.findings if f.fingerprint == fp} == {
+        "UNTRUSTED": Disposition.UNCERTAIN,
+        "L1": Disposition.CONFIRMED,
+    }
     assert state.round_history[-1]["dispositions"]["schema-fail-expert"] == "CONFIRMED"
 
 
@@ -1087,7 +1090,8 @@ def test_c3v2_outlet_c_pure_deletion_chunk_resets_without_belt(tmp_path, monkeyp
     comps = [f for f in state.findings if f.source == "UNTRUSTED"]
     assert len(comps) == 1 and comps[0].id.startswith("l1-adversarial-untrusted-")
     fp = _c3_assert_decoy_round_reset(state, comps[0].id)
-    assert not [f for f in state.findings if f.source == "L1" and f.fingerprint == fp]
+    trusted = [f for f in state.findings if f.source == "L1" and f.fingerprint == fp]
+    assert [f.disposition for f in trusted] == [Disposition.UNCERTAIN]
 
 
 def _c3_counting_call():

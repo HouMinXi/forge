@@ -31,6 +31,7 @@ from .reviewer_json import (
     require_l1_excerpt_evidence,
     validate_reviewer_json,
     _collect_excerpts,
+    _dedup_across_slices,
     _dedup_by_fingerprint,
     _json_to_state_findings,
 )
@@ -349,6 +350,7 @@ def run_outlet_c(
         all_excerpts: list[dict] = []
         total_usage = Usage()
         total_duration = 0.0
+        seen_chunks: set[tuple] = set()
         for chunk_index, chunk in enumerate(chunks, start=1):
             c_findings, c_excerpts, c_usage, c_dur = _run_chunk(
                 chunk,
@@ -358,15 +360,16 @@ def run_outlet_c(
                 rejection_state=call,
                 chunk=chunk_index,
             )
-            all_findings.extend(c_findings)
+            all_findings.extend(
+                _dedup_across_slices(
+                    _dedup_by_fingerprint(c_findings), seen_chunks, scope=f"chunk{chunk_index}"
+                )
+            )
             all_excerpts.extend(c_excerpts)
             total_usage = _sum_usage(total_usage, c_usage)
             total_duration += c_dur
 
-        # Dedup by fingerprint (shared first-in-wins helper, same fold
-        # semantics as every factories.py L1 site).
-        deduped = _dedup_by_fingerprint(all_findings)
-        return (deduped, all_excerpts, total_usage, total_duration)
+        return (all_findings, all_excerpts, total_usage, total_duration)
 
     sm = StateMachine(
         mode=Mode.LOCAL,
