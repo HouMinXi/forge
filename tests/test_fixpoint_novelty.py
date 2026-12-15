@@ -24,6 +24,9 @@ the mere act of L1 re-sampling something it already reported.
 from __future__ import annotations
 
 import json
+import os
+import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -191,6 +194,61 @@ def test_unsliced_promotion_uses_only_unsliced_history(tmp_path, prior_sliced):
     current = _F("shared-anchor", Disposition.CONFIRMED)
     sm._apply_promotion_stickiness([current])
     assert current.disposition is (Disposition.CONFIRMED if prior_sliced else Disposition.UNCERTAIN)
+
+
+@pytest.mark.parametrize(
+    "prior_unsliced", [None, Disposition.CONFIRMED, Disposition.FIXED], ids=["new", "recurring", "fixed"]
+)
+def test_unsliced_l1_fixpoint_uses_unsliced_history(tmp_path, prior_unsliced):
+    sliced = _F("shared-anchor", Disposition.CONFIRMED)
+    sliced.id = "qodo-1-slice-group1"
+    sliced.description = "P3: different sliced claim"
+    old = [sliced]
+    if prior_unsliced is not None:
+        old.append(_F("shared-anchor", prior_unsliced))
+    current = _F("shared-anchor", Disposition.CONFIRMED)
+    sm = _sm_with_sequence(tmp_path, [old, [current]], cap=2)
+    sm.run()
+    recovered = load_state(tmp_path / ".code-forge" / "state.json")
+    assert recovered is not None
+    assert len(recovered.round_history) == 2
+    assert recovered.round_history[0]["dispositions"] == {"shared-anchor": "CONFIRMED"}
+    assert recovered.findings[0].disposition is Disposition.CONFIRMED
+    expected = "CLEAN" if prior_unsliced is Disposition.CONFIRMED else "RESET"
+    assert recovered.round_history[-1]["fixpoint"] == expected
+
+
+def test_unsliced_inheritance_resumes_in_new_process(tmp_path):
+    sliced = _F("shared-anchor", Disposition.STYLE)
+    sliced.id = "qodo-1-slice-chunk1"
+    ordinary = _F("shared-anchor", Disposition.DISMISSED)
+    # Leave a gap so current findings cannot mask loss of persisted history.
+    _sm_with_sequence(tmp_path, [[sliced, ordinary], []], cap=2).run()
+    state_path = tmp_path / ".code-forge" / "state.json"
+    saved = load_state(state_path)
+    assert saved is not None and not saved.findings
+    assert saved.round_history[0]["dispositions"] == {"shared-anchor": "STYLE"}
+    assert saved.round_history[0]["unsliced_dispositions"] == {"shared-anchor": "DISMISSED"}
+    root = Path(__file__).resolve().parents[1]
+    subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            "from pathlib import Path; import sys; "
+            "from tests.test_fixpoint_novelty import _F, _sm_with_sequence, Disposition; "
+            "finding = _F('shared-anchor', Disposition.CONFIRMED); "
+            "_sm_with_sequence(Path(sys.argv[1]), [[finding]], cap=1).run()",
+            str(tmp_path),
+        ],
+        cwd=root,
+        env={**os.environ, "PYTHONPATH": str(root / "src")},
+        check=True,
+        timeout=20,
+    )
+    resumed = load_state(state_path)
+    assert resumed is not None
+    assert len(resumed.round_history) == 3
+    assert resumed.findings[0].disposition is Disposition.DISMISSED
 
 
 def _replay_live_sets(state_path: Path) -> list[list[str]]:

@@ -2339,26 +2339,20 @@ class StateMachine:
         # credit-neutral. A pending falsifier protocol observation is not.
         preserve = counterfactual == _FixpointResult.CLEAN or self._l2_only_incomplete(counterfactual)
         if preserve:
-            # The existing persisted preserve proof is still keyed by
-            # fingerprint. If it cannot represent a slice-specific decision,
-            # retain the ordinary reset rather than writing an invalid proof.
+            # The existing persisted preserve proof uses the combined
+            # fingerprint view. A CLEAN identity-specific counterfactual
+            # does not necessarily validate in that view.
             from .state_preserved import _recurring_confirmed
 
             excluded = {id(f) for f in schema_coverage + companions}
-            sliced_confirmed = [
-                f
+            history = self._product_history(prior=True)
+            previous = history[-1].get("dispositions", {}) if history else {}
+            if any(
+                not _recurring_confirmed(f.fingerprint, history, previous)
                 for f in self._product_findings()
-                if id(f) not in excluded
-                and f.disposition is Disposition.CONFIRMED
-                and self._slice_history_identity(f) is not None
-            ]
-            if sliced_confirmed:
-                history = self._product_history(prior=True)
-                previous = history[-1].get("dispositions", {}) if history else {}
-                if any(
-                    not _recurring_confirmed(f.fingerprint, history, previous) for f in sliced_confirmed
-                ):
-                    return False
+                if id(f) not in excluded and f.disposition is Disposition.CONFIRMED
+            ):
+                return False
 
             self._c3_strip_fps = {
                 finding.fingerprint
@@ -5275,13 +5269,13 @@ class StateMachine:
                 ):
                     return _FixpointResult.RESET
 
+        # The fingerprint summary also contains sliced claims and cannot
+        # establish novelty or reversion for the unsliced population.
         # Previous round's dispositions, for clause (b) only (a FIXED
         # that comes back CONFIRMED is a reversion against the round that
         # fixed it). Clause (a) uses ever_seen below, not this.
-        if history:
-            prior_disps = history[-1].get("dispositions", {})
-        else:
-            prior_disps = {}
+        unsliced_history = [self._unsliced_snapshot(past) for past in history]
+        prior_disps = unsliced_history[-1] if unsliced_history else {}
 
         # Every fingerprint this review has already dispositioned, in any
         # earlier round. "New" for clause (a) means new to the REVIEW.
@@ -5294,10 +5288,8 @@ class StateMachine:
         # and comes back is recurring, not new; whether it holds the
         # review open is the severity tiers' question below.
         ever_seen: set = set()
-        for past in history:
-            ever_seen.update(
-                set(past.get("dispositions", {})) - set(past.get("untrusted_fingerprints", []))
-            )
+        for past, unsliced in zip(history, unsliced_history, strict=True):
+            ever_seen.update(set(unsliced) - set(past.get("untrusted_fingerprints", [])))
 
         # (a) a CONFIRMED fingerprint no earlier round has seen = full reset
         for fp, disp in current_disps.items():
@@ -5315,9 +5307,7 @@ class StateMachine:
         for fp, disp in current_disps.items():
             if disp != Disposition.CONFIRMED:
                 continue
-            if any(
-                past.get("dispositions", {}).get(fp) == Disposition.CONFIRMED.value for past in history
-            ):
+            if any(past.get(fp) == Disposition.CONFIRMED.value for past in unsliced_history):
                 continue
             if any(fp in past.get("falsify_protocol_failures", []) for past in history):
                 return _FixpointResult.RESET
