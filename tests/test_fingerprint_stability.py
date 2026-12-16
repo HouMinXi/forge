@@ -181,7 +181,7 @@ class TestBucketCollision:
         assert fp1 == fp2, "same-bucket collision is the intended trade-off"
 
     def test_first_in_wins_dedup(self):
-        """When two genuine defects share a fingerprint, the REAL L1 fold
+        """When two copies of one claim share a fingerprint, the REAL L1 fold
         in factories.py keeps the first one encountered.  This drives
         build_l1_provider end-to-end (llm_invoke stubbed) with two
         same-bucket findings from the same pass -- the exact collision
@@ -221,7 +221,7 @@ class TestBucketCollision:
                         "file": "chat.ts",
                         "line": 982,
                         "severity": "P1",
-                        "description": "critical logic error",
+                        "description": "minor style issue",
                     },
                 ],
                 "code_excerpts": [
@@ -255,7 +255,7 @@ class TestBucketCollision:
             assert "minor style" in f.description, (
                 "first-in-wins by insertion order, not severity: %s" % f.description
             )
-            assert "critical logic error" not in f.description
+            assert f.severity == "P3" and f.line_range == [979, 979]
 
     def test_different_passes_same_bucket_survive(self):
         """Even if two findings are at the same bucket, different passes

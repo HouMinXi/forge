@@ -1,0 +1,267 @@
+# SPDX-License-Identifier: Apache-2.0
+from __future__ import annotations
+
+import json
+from pathlib import Path
+from unittest.mock import patch
+
+import pytest
+
+from code_forge import factories, llm_invoke
+from code_forge.autofix import StubAutoFixer
+from code_forge.backend import BackendConfig
+from code_forge.baseline import ResolvedReview
+from code_forge.disposition import Disposition
+from code_forge.falsify import Falsifier
+from code_forge.llm_invoke import LLMResult, Usage
+from code_forge.machine import Mode, StateMachine
+from code_forge.outlet_c import run_outlet_c
+from code_forge.state import StateFinding, Verdict
+
+SAME_ANCHOR_DIFF = "\n".join(
+    [
+        "diff --git a/pkg/service.py b/pkg/service.py",
+        "index 1111111..2222222 100644",
+        "--- a/pkg/service.py",
+        "+++ b/pkg/service.py",
+        "@@ -10,3 +10,6 @@ def handle(req):",
+        "     if req is None:",
+        "         return None",
+        "+    if req.limit <= 0:",
+        "+        return fallback(req)",
+        "+    cache[req.id] = True",
+        "     return process(req)",
+        "",
+    ]
+)
+
+SECOND_FILE_DIFF = "\n".join(
+    [
+        "diff --git a/pkg/other.py b/pkg/other.py",
+        "index 3333333..4444444 100644",
+        "--- a/pkg/other.py",
+        "+++ b/pkg/other.py",
+        "@@ -1,2 +1,3 @@",
+        " x = 1",
+        "+y = 2",
+        " z = 3",
+        "",
+    ]
+)
+
+SHARED_EXCERPT = "    if req.limit <= 0:\n        return fallback(req)"
+
+VALID_EXCERPTS = [
+    {
+        "file": "pkg/service.py",
+        "start_line": 10,
+        "end_line": 15,
+        "content": (
+            "    if req is None:\n"
+            "        return None\n"
+            "    if req.limit <= 0:\n"
+            "        return fallback(req)\n"
+            "    cache[req.id] = True\n"
+            "    return process(req)"
+        ),
+    }
+]
+
+OTHER_EXCERPTS = [
+    {
+        "file": "pkg/other.py",
+        "start_line": 1,
+        "end_line": 3,
+        "content": "x = 1\ny = 2\nz = 3",
+    }
+]
+
+CLAIM_QUOTA = {
+    "severity": "P1",
+    "file": "pkg/service.py",
+    "line": 12,
+    "description": "Zero limit bypasses quota accounting before fallback",
+    "excerpt": SHARED_EXCERPT,
+}
+
+CLAIM_AUDIT = {
+    "severity": "P2",
+    "file": "pkg/service.py",
+    "line": 12,
+    "description": "Fallback branch omits rejected-request audit counter",
+    "excerpt": SHARED_EXCERPT,
+}
+
+
+class ClaimSelectiveFalsifier(Falsifier):
+    def __init__(self, confirm_substring: str) -> None:
+        self.confirm_substring = confirm_substring
+        self.calls: list[tuple[str, str]] = []
+
+    def falsify(self, finding: StateFinding, *, host_audit=None) -> Disposition:
+        self.calls.append((finding.id, finding.description))
+        if self.confirm_substring in finding.description:
+            return Disposition.CONFIRMED
+        return Disposition.DISMISSED
+
+
+def _write_matching_worktree(wt: Path) -> None:
+    (wt / "pkg").mkdir(parents=True, exist_ok=True)
+    (wt / "pkg" / "service.py").write_text(
+        "\n".join(
+            [f"# pad {i}" for i in range(1, 10)]
+            + [
+                "    if req is None:",
+                "        return None",
+                "    if req.limit <= 0:",
+                "        return fallback(req)",
+                "    cache[req.id] = True",
+                "    return process(req)",
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    (wt / "pkg" / "other.py").write_text("x = 1\ny = 2\nz = 3\n", encoding="utf-8")
+
+
+def _run_outlet_a_round(
+    wt: Path,
+    ordered_qodo_claims: list[dict],
+    falsifier: Falsifier,
+    *,
+    grouped: bool = False,
+) -> tuple[Verdict, dict, dict]:
+    _write_matching_worktree(wt)
+    clean = {"findings": [], "code_excerpts": VALID_EXCERPTS}
+    payloads = {
+        "qodo": {"findings": ordered_qodo_claims, "code_excerpts": VALID_EXCERPTS},
+        "expert": clean,
+        "adversarial": clean,
+    }
+    resolved = ResolvedReview([Path("pkg/service.py")], "1111111", SAME_ANCHOR_DIFF, "git")
+    backend = BackendConfig("probe", "api", "probe-model", format="openai", max_tokens=1024)
+    role_iter = iter(("qodo", "expert", "adversarial"))
+
+    def fake_invoke(_prompt, **_kw):
+        role = next(role_iter)
+        return LLMResult(content=payloads[role], usage=Usage(10, 10))
+
+    with (
+        patch.object(llm_invoke, "llm_invoke", fake_invoke),
+        patch.object(factories, "_serial_passes_requested", return_value=True),
+    ):
+        provider = factories.build_l1_provider(
+            "real", resolved, backend=backend, max_attempts=1, initial_delay_s=0.0
+        )
+        if grouped:
+            provider = factories.build_grouped_l1_provider(
+                "real",
+                [{"name": "test", "resolved": resolved}],
+                backend=backend,
+                max_attempts=1,
+                initial_delay_s=0.0,
+            )
+        sm = StateMachine(
+            mode=Mode.LOCAL,
+            falsifier=falsifier,
+            autofixer=StubAutoFixer(),
+            revert_fn=lambda _f: None,
+            resolved_review=resolved,
+            source_hash="outlet-a-sha",
+            baseline_spec_repr="git:1111111",
+            cwd=wt,
+            registry={},
+            l0_runner=lambda _r, _f: ([], []),
+            l1_provider=provider,
+            l2_runner=lambda *a, **kw: [],
+            max_total_rounds=1,
+            clean_round_threshold=1,
+        )
+        verdict = sm.run()
+
+    state_json = json.loads((wt / ".code-forge" / "state.json").read_text(encoding="utf-8"))
+    receipt_json = json.loads(
+        (wt / ".code-forge" / "receipts" / "receipt-c1p1.json").read_text(encoding="utf-8")
+    )
+    return verdict, state_json, receipt_json
+
+
+@pytest.mark.parametrize("route", ["a", "a-grouped", "c-single", "c-multi"])
+@pytest.mark.parametrize(
+    ("left", "right"),
+    [
+        ("Retail", "retail"),
+        ("retail", "Retail"),
+        ("R  2", "R 2"),
+        ("R 2", "R  2"),
+        ("Retail", "Retail"),
+    ],
+)
+def test_literal_response_routes(tmp_path, monkeypatch, route, left, right):
+    claims = [
+        dict(CLAIM_QUOTA, description=f'Unexpected label "{value}" in the fallback result.')
+        for value in (left, right)
+    ]
+    falsifier = ClaimSelectiveFalsifier(f'"{right}"')
+    if route.startswith("a"):
+        _verdict, state, receipt = _run_outlet_a_round(
+            tmp_path,
+            claims,
+            falsifier,
+            grouped=route == "a-grouped",
+        )
+    else:
+        multi = route == "c-multi"
+        monkeypatch.setenv("FORGE_DIFF_CHUNK_THRESHOLD_KB", "0" if multi else "100")
+        _write_matching_worktree(tmp_path)
+
+        def spawn(pass_name, chunk):
+            if "pkg/service.py" not in chunk:
+                return json.dumps({"findings": [], "code_excerpts": OTHER_EXCERPTS})
+            return json.dumps(
+                {
+                    "findings": claims if pass_name == "qodo" else [],
+                    "code_excerpts": VALID_EXCERPTS,
+                }
+            )
+
+        resolved = ResolvedReview(
+            [Path("pkg/service.py"), Path("pkg/other.py")] if multi else [Path("pkg/service.py")],
+            "1111111",
+            SAME_ANCHOR_DIFF + (SECOND_FILE_DIFF if multi else ""),
+            "git",
+        )
+        run_outlet_c(
+            resolved_review=resolved,
+            source_hash="literal-claims",
+            cwd=tmp_path,
+            spawn_fn=spawn,
+            falsifier=falsifier,
+            max_total_rounds=1,
+            clean_round_threshold=1,
+            l2_runner=lambda *a, **kw: [],
+        )
+        store = tmp_path / ".code-forge"
+        state = json.loads((store / "state.json").read_text(encoding="utf-8"))
+        receipt = json.loads((store / "receipts/receipt-c1p1.json").read_text(encoding="utf-8"))
+
+    expected = {
+        f"[qodo] {claim['description']}": (
+            "CONFIRMED" if f'"{right}"' in claim["description"] else "DISMISSED"
+        )
+        for claim in claims
+    }
+    assert [description for _, description in falsifier.calls] == list(expected)
+    ids = {fid for fid, _ in falsifier.calls}
+    assert len(ids) == len(expected)
+    for report in (state, receipt):
+        rows = [
+            row
+            for row in report["findings"]
+            if row["source"] == "L1" and row["file"] == "pkg/service.py"
+        ]
+        assert len(rows) == len(expected)
+        assert {row["description"]: row["disposition"] for row in rows} == expected
+        if left == right and route in {"a", "c-single"} and report is state:
+            assert rows[0]["id"] == f"l1-qodo-{rows[0]['fingerprint']}"

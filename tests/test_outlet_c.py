@@ -1024,6 +1024,20 @@ def _c3_assert_decoy_round_reset(state, companion_id):
     return fp
 
 
+def _c3_assert_decoy_receipt(root, pass_number, trusted):
+    receipt = json.loads(
+        (root / ".code-forge" / "receipts" / f"receipt-c3p{pass_number}.json").read_text(
+            encoding="utf-8"
+        )
+    )
+    claims = [
+        (row["source"], row["disposition"])
+        for row in receipt["findings"]
+        if row["source"] in {"UNTRUSTED", "L1"}
+    ]
+    assert sorted(claims) == [("L1", trusted.value), ("UNTRUSTED", "UNCERTAIN")]
+
+
 def test_c3v2_outlet_c_chunked_decoy_resets(tmp_path, monkeypatch):
     """T1 (CR1 dedup probe, run-level): chunk A's schema-fail decoy claims F in
     b.py; chunk B's accepted expert response carries the trusted F. The fold
@@ -1056,6 +1070,7 @@ def test_c3v2_outlet_c_chunked_decoy_resets(tmp_path, monkeypatch):
         "L1": Disposition.CONFIRMED,
     }
     assert state.round_history[-1]["dispositions"]["schema-fail-expert"] == "CONFIRMED"
+    _c3_assert_decoy_receipt(tmp_path, 2, Disposition.CONFIRMED)
 
 
 def test_c3v2_outlet_c_pure_deletion_chunk_resets_without_belt(tmp_path, monkeypatch):
@@ -1092,6 +1107,7 @@ def test_c3v2_outlet_c_pure_deletion_chunk_resets_without_belt(tmp_path, monkeyp
     fp = _c3_assert_decoy_round_reset(state, comps[0].id)
     trusted = [f for f in state.findings if f.source == "L1" and f.fingerprint == fp]
     assert [f.disposition for f in trusted] == [Disposition.UNCERTAIN]
+    _c3_assert_decoy_receipt(tmp_path, 3, Disposition.UNCERTAIN)
 
 
 def _c3_counting_call():
