@@ -49,11 +49,11 @@ def _make_finding(
     )
 
 
-def _resolved_with_shas(base="a" * 40, head="b" * 40):
+def _resolved_with_shas(base="a" * 40, head="b" * 40, *, git_diff=None):
     return ResolvedReview(
         source_files=[Path("a.py")],
         baseline_content=None,
-        git_diff=None,
+        git_diff=git_diff,
         mode_hint="git",
         base_sha=base,
         head_sha=head,
@@ -551,7 +551,7 @@ def test_ci_worktree_persistence_and_repo_root_field(tmp_path, monkeypatch):
 # ---------------------------------------------------------------------------
 
 
-def _write_ledger_line(root: Path, fingerprint: str, terminal_state: str):
+def _write_ledger_line(root: Path, fingerprint: str, terminal_state: str, *, suppression_key=""):
     """Write a single ledger row to root/.code-forge/ledger.jsonl."""
     (root / ".code-forge").mkdir(parents=True, exist_ok=True)
     ledger_file = root / ".code-forge" / "ledger.jsonl"
@@ -570,6 +570,7 @@ def _write_ledger_line(root: Path, fingerprint: str, terminal_state: str):
         "evidence_class": "test",
         "ts": "2026-01-01T00:00:00Z",
         "version_sensitive": False,
+        "suppression_key": suppression_key,
     }
     with open(ledger_file, "a", encoding="utf-8") as f:
         f.write(json.dumps(row, sort_keys=False, ensure_ascii=False) + "\n")
@@ -906,3 +907,58 @@ def test_ci_pinned_paths_does_not_suppress_unpinned_coverage_gap(tmp_path):
     verdict = machine.run()
     assert verdict == Verdict.FAIL
     assert cov.disposition == Disposition.UNCERTAIN
+
+
+@pytest.mark.parametrize(
+    ("scenario", "expected"),
+    [
+        ("exact", Disposition.DISMISSED),
+        ("other-claim", Disposition.CONFIRMED),
+        ("other-review", Disposition.CONFIRMED),
+        ("legacy", Disposition.CONFIRMED),
+        ("exact-reopened", Disposition.CONFIRMED),
+        ("bucket-reopened", Disposition.CONFIRMED),
+        ("other-reopened", Disposition.DISMISSED),
+        ("exact-requalified", Disposition.DISMISSED),
+    ],
+)
+def test_ci_l1_ledger_suppression_requires_exact_authority(tmp_path, scenario, expected):
+    reviewed = _resolved_with_shas(git_diff="reviewed changes")
+    writer = _build_machine(tmp_path, reviewed)
+    old = _make_finding("fp-shared", Disposition.DISMISSED, source="L1", description="old claim")
+    key = writer._finding_suppression_key(old)
+    assert key
+    if scenario == "legacy":
+        _write_ledger_line(tmp_path, old.fingerprint, "DISPROVED")
+    else:
+        writer._state.findings.append(old)
+        assert writer._write_ledger_rows() == 1
+        assert next(iter_rows(tmp_path)).suppression_key == key
+
+    if scenario == "exact-reopened":
+        _write_ledger_line(tmp_path, old.fingerprint, "UNADJUDICATED", suppression_key=key)
+    elif scenario in {"bucket-reopened", "exact-requalified"}:
+        _write_ledger_line(tmp_path, old.fingerprint, "ESCAPED")
+        if scenario == "exact-requalified":
+            _write_ledger_line(tmp_path, old.fingerprint, "DISPROVED", suppression_key=key)
+    elif scenario == "other-reopened":
+        other = _make_finding(old.fingerprint, source="L1", description="independent claim")
+        _write_ledger_line(
+            tmp_path,
+            old.fingerprint,
+            "UNADJUDICATED",
+            suppression_key=writer._finding_suppression_key(other),
+        )
+
+    current = _resolved_with_shas(
+        git_diff="different changes" if scenario == "other-review" else reviewed.git_diff
+    )
+    contender = _make_finding(
+        old.fingerprint,
+        source="L1",
+        description="another claim" if scenario == "other-claim" else old.description,
+    )
+    machine = _build_ci_machine(tmp_path, current)
+    machine._state.findings.append(contender)
+    machine._suppress_known_findings()
+    assert contender.disposition is expected
