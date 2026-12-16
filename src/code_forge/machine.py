@@ -6719,7 +6719,16 @@ class StateMachine:
             for f in self._state.findings
             if self._slice_history_identity(f) is None
         )
-        latest_slices.update(self._slice_history_dispositions(self._state.findings))
+        # A current finding can carry a HOLD override only for a claim
+        # observed in the last snapshot. A restored pre-upgrade finding
+        # has usable content but cannot promote its old bucket ruling
+        # to an exact claim ruling just because we can hash it now.
+        last_claims = self._slice_snapshot(history[-1]) if history else {}
+        latest_slices.update(
+            (identity, disp)
+            for identity, disp in self._slice_history_dispositions(self._state.findings).items()
+            if identity in last_claims
+        )
         for f in findings:
             identity = self._slice_history_identity(f)
             prior = (

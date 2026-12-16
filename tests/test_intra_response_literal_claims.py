@@ -16,7 +16,7 @@ from code_forge.falsify import Falsifier
 from code_forge.llm_invoke import LLMResult, Usage
 from code_forge.machine import Mode, StateMachine
 from code_forge.outlet_c import run_outlet_c
-from code_forge.state import StateFinding, Verdict
+from code_forge.state import StateFinding, Verdict, load_state
 
 SAME_ANCHOR_DIFF = "\n".join(
     [
@@ -345,3 +345,45 @@ def test_legacy_bucket_only_snapshot_resumes_conservatively(tmp_path):
         tmp_path, [claim], ClaimSelectiveFalsifier("Zero limit"), roomy_diff=True
     )
     assert repeated["round_history"][2]["fixpoint"] == "CLEAN"
+
+
+@pytest.mark.parametrize("prior", ["legacy-dismissal", "exact-dismissal", "exact-hold"])
+def test_resumed_sticky_dismissal_requires_exact_snapshot(tmp_path, monkeypatch, prior):
+    from code_forge.hold import run_hold_ui
+
+    claim = dict(CLAIM_QUOTA, severity="P3")
+    path = tmp_path / ".code-forge" / "state.json"
+    if prior == "legacy-dismissal":
+        with patch.object(StateMachine, "_slice_history_identity", staticmethod(lambda finding: None)):
+            _run_outlet_a_round(
+                tmp_path, [claim], ClaimSelectiveFalsifier("never matches"), roomy_diff=True
+            )
+    elif prior == "exact-dismissal":
+        _run_outlet_a_round(tmp_path, [claim], ClaimSelectiveFalsifier("never matches"), roomy_diff=True)
+    else:
+
+        class Uncertain(Falsifier):
+            def falsify(self, finding: StateFinding, *, host_audit=None) -> Disposition:
+                return Disposition.UNCERTAIN
+
+        # Preserve the actual HOLD state, then record the human decision
+        # using the real HOLD writer before loading it in a new machine.
+        monkeypatch.setenv("FORGE_HOLD_NONINTERACTIVE", "1")
+        _, held, _ = _run_outlet_a_round(tmp_path, [claim], Uncertain(), roomy_diff=True)
+        assert any(f["disposition"] == "UNCERTAIN" for f in held["findings"])
+        monkeypatch.delenv("FORGE_HOLD_NONINTERACTIVE")
+        persisted = load_state(path)
+        assert persisted is not None
+        run_hold_ui(persisted, path, input_fn=lambda _: "d", output_fn=lambda _: None)
+    before = json.loads(path.read_text(encoding="utf-8"))
+    assert before["findings"][0]["disposition"] == "DISMISSED"
+    assert ("slice_candidate_dispositions" in before["round_history"][-1]) == (
+        prior != "legacy-dismissal"
+    )
+
+    rejudge = ClaimSelectiveFalsifier("Zero limit")
+    _, resumed, _ = _run_outlet_a_round(tmp_path, [claim], rejudge, roomy_diff=True)
+    assert len(rejudge.calls) == 1
+    assert resumed["round_history"][:-1] == before["round_history"]
+    expected = "CONFIRMED" if prior == "legacy-dismissal" else "DISMISSED"
+    assert [f["disposition"] for f in resumed["findings"] if f["source"] == "L1"] == [expected]
