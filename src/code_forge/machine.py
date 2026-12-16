@@ -5949,7 +5949,7 @@ class StateMachine:
 
         D-23: Reads ledger via resolve_ledger_root, loads gate.yaml pinned_paths
         and style_downgrade, then for each CONFIRMED finding:
-          - fingerprint in known_terminal_fingerprints -> DISMISSED
+          - matching claim-bound L1 ruling or legacy non-L1 fingerprint -> DISMISSED
           - file matches pinned_paths glob -> DISMISSED
           - source in style_downgrade.pass_names or description matches keyword -> STYLE
         Fail-open: ledger read failure or missing gate.yaml silently degrades.
@@ -5960,7 +5960,7 @@ class StateMachine:
         import yaml
 
         from .ledger import (
-            known_terminal_fingerprints,
+            ci_suppression_authority,
             resolve_ledger_root,
         )
 
@@ -5994,11 +5994,12 @@ class StateMachine:
             self._state.infra_errors.append(msg)
             print(msg, file=sys.stderr)
 
-        # --- Load known terminal fingerprints from ledger ---
+        # --- Load terminal rulings from the ledger ---
         known_fps: set[str] = set()
+        scoped_rulings: set[tuple[str, str]] = set()
         try:
             ledger_root = resolve_ledger_root(self.cwd)
-            known_fps = known_terminal_fingerprints(ledger_root)
+            known_fps, scoped_rulings = ci_suppression_authority(ledger_root)
         except (OSError, ValueError, AttributeError, TypeError) as exc:
             msg = f"CI: ledger read for suppression failed (fail-open): {exc}"
             self._state.infra_errors.append(msg)
@@ -6012,12 +6013,16 @@ class StateMachine:
             if is_mutation_survivor(f):
                 continue
 
-            # 1. Ledger-known fingerprint
-            if f.fingerprint in known_fps:
+            # 1. L1 must match the reviewed diff and the exact claim.
+            if f.source == "L1":
+                key = self._finding_suppression_key(f)
+                ledger_matched = bool(key) and (f.fingerprint, key) in scoped_rulings
+            else:
+                ledger_matched = f.fingerprint in known_fps
+            if ledger_matched:
                 f.disposition = Disposition.DISMISSED
-                self._state.infra_errors.append(
-                    f"ledger: suppressed {f.fingerprint} (known terminal fingerprint)"
-                )
+                authority = "known terminal ruling" if f.source == "L1" else "known terminal fingerprint"
+                self._state.infra_errors.append(f"ledger: suppressed {f.fingerprint} ({authority})")
                 continue
 
             # 2. Pinned path
