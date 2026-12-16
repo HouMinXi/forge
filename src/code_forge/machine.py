@@ -6021,9 +6021,8 @@ class StateMachine:
                 ledger_matched = f.fingerprint in known_fps
             if ledger_matched:
                 f.disposition = Disposition.DISMISSED
-                self._state.infra_errors.append(
-                    f"ledger: suppressed {f.fingerprint} (known terminal ruling)"
-                )
+                authority = "known terminal ruling" if f.source == "L1" else "known terminal fingerprint"
+                self._state.infra_errors.append(f"ledger: suppressed {f.fingerprint} ({authority})")
                 continue
 
             # 2. Pinned path
