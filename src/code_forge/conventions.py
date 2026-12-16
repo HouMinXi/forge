@@ -24,6 +24,10 @@ import sys
 from pathlib import Path
 from typing import Optional
 
+import yaml
+
+from .errors import ConventionsConfigError
+
 _SKIP_DIRS = frozenset(
     {
         "__pycache__",
@@ -38,6 +42,8 @@ _SKIP_DIRS = frozenset(
     }
 )
 _MAX_ROSTER_FILES = 20_000
+_MAX_CONVENTIONS_CONFIG_BYTES = 65_536
+_ALLOWED_SAME_REPO_KEYS = frozenset({"exclude_dirs"})
 _FileStamp = tuple[int, int, int, int, int, int]
 _DirectoryStamp = tuple[int, int, int]
 
@@ -745,12 +751,184 @@ def _read_regular_text(
         return None
 
 
+def _validate_exclude_dir_entry(raw_entry: object, index: int) -> Path:
+    if not isinstance(raw_entry, str):
+        raise ConventionsConfigError(
+            "conventions.yaml: 'same_repo.exclude_dirs[%d]' must be a string, got %s"
+            % (index, type(raw_entry).__name__)
+        )
+    if not raw_entry or raw_entry.strip() != raw_entry:
+        raise ConventionsConfigError(
+            "conventions.yaml: 'same_repo.exclude_dirs[%d]' must be a non-empty trimmed path" % index
+        )
+    if "\x00" in raw_entry or "\\" in raw_entry:
+        raise ConventionsConfigError(
+            "conventions.yaml: 'same_repo.exclude_dirs[%d]' contains invalid character: %r"
+            % (index, raw_entry)
+        )
+    if raw_entry.startswith("/") or Path(raw_entry).is_absolute():
+        raise ConventionsConfigError(
+            "conventions.yaml: 'same_repo.exclude_dirs[%d]' must be repo-root relative: %r"
+            % (index, raw_entry)
+        )
+    segments = raw_entry.split("/")
+    if any(seg in ("", ".", "..") for seg in segments):
+        raise ConventionsConfigError(
+            "conventions.yaml: 'same_repo.exclude_dirs[%d]' has invalid segment in %r"
+            % (index, raw_entry)
+        )
+    return Path(*segments)
+
+
+def _load_same_repo_exclude_dirs(cwd: Path) -> frozenset[Path]:
+    """Load validated repo-root-relative exclude_dirs for same-repo scanning.
+
+    Preserves legacy conventions.yaml degradation when the file is absent,
+    inaccessible, non-regular, unreadable without O_NOFOLLOW, non-UTF-8,
+    unparseable YAML, empty/comment-only, non-mapping, or lacks 'same_repo'.
+    Raises ConventionsConfigError once a parsed top-level mapping explicitly
+    declares 'same_repo' with an invalid structure or entry.
+    """
+    try:
+        scan_root = cwd.resolve()
+    except (OSError, RuntimeError, ValueError):
+        return frozenset()
+    cfg_path = scan_root / ".code-forge" / "conventions.yaml"
+    try:
+        text = _read_regular_text(
+            cfg_path,
+            max_bytes=_MAX_CONVENTIONS_CONFIG_BYTES,
+            errors="strict",
+            scan_root=scan_root,
+        )
+    except UnicodeDecodeError:
+        return frozenset()
+    if text is None:
+        return frozenset()
+    try:
+        data = yaml.safe_load(text)
+    except (yaml.YAMLError, RecursionError, ValueError):
+        return frozenset()
+    if not isinstance(data, dict) or "same_repo" not in data:
+        return frozenset()
+    same_repo = data["same_repo"]
+    if not isinstance(same_repo, dict):
+        raise ConventionsConfigError("conventions.yaml: 'same_repo' must be a mapping")
+    unknown_same = sorted(
+        str(k) for k in same_repo if not (isinstance(k, str) and k in _ALLOWED_SAME_REPO_KEYS)
+    )
+    if unknown_same:
+        raise ConventionsConfigError(
+            "conventions.yaml: unknown key(s) in 'same_repo': " + ", ".join(unknown_same)
+        )
+    if "exclude_dirs" not in same_repo:
+        return frozenset()
+    raw_dirs = same_repo["exclude_dirs"]
+    if not isinstance(raw_dirs, list):
+        raise ConventionsConfigError("conventions.yaml: 'same_repo.exclude_dirs' must be a list")
+    return frozenset(_validate_exclude_dir_entry(entry, idx) for idx, entry in enumerate(raw_dirs))
+
+
+def _matches_excluded_rel_dir(rel_path: Path, exclude_rel_dirs: frozenset[Path]) -> bool:
+    if not rel_path.parts:
+        return False
+    if rel_path in exclude_rel_dirs:
+        return True
+    return any(parent in exclude_rel_dirs for parent in rel_path.parents if parent.parts)
+
+
+def _physical_rel_to_root(target: Path, real_scan_root: Path) -> Optional[Path]:
+    try:
+        resolved = Path(os.path.realpath(str(target))).resolve()
+        return resolved.relative_to(real_scan_root)
+    except (OSError, RuntimeError, ValueError):
+        return None
+
+
+def _path_in_excluded_dirs(
+    candidate: Path,
+    scan_root: Path,
+    real_scan_root: Optional[Path],
+    exclude_rel_dirs: frozenset[Path],
+) -> bool:
+    for base in (scan_root, real_scan_root):
+        if base is None:
+            continue
+        try:
+            rel = candidate.relative_to(base)
+        except ValueError:
+            continue
+        if _matches_excluded_rel_dir(rel, exclude_rel_dirs):
+            return True
+    return False
+
+
+def _symlink_chain_hits_excluded_dir(
+    link_path: Path,
+    scan_root: Path,
+    real_scan_root: Optional[Path],
+    exclude_rel_dirs: frozenset[Path],
+    *,
+    _depth: int = 0,
+) -> bool:
+    if _depth >= 40:
+        return False
+    cur = link_path
+    seen: set[Path] = set()
+    for _ in range(40 - _depth):
+        if cur in seen:
+            return False
+        seen.add(cur)
+        try:
+            if not os.path.islink(cur):
+                return False
+            step = Path(os.path.realpath(str(cur.parent))).resolve()
+            if _path_in_excluded_dirs(step, scan_root, real_scan_root, exclude_rel_dirs):
+                return True
+            raw_target = os.readlink(cur)
+        except (OSError, RuntimeError, ValueError):
+            return False
+        parts = Path(raw_target).parts
+        for idx, part in enumerate(parts):
+            if part == "/":
+                step = Path("/")
+            elif part in ("", "."):
+                continue
+            elif part == "..":
+                try:
+                    step = Path(os.path.realpath(str(step))).resolve().parent
+                except (OSError, RuntimeError, ValueError):
+                    return False
+            else:
+                step = step / part
+                if _path_in_excluded_dirs(step, scan_root, real_scan_root, exclude_rel_dirs):
+                    return True
+                if idx < len(parts) - 1 and os.path.islink(step):
+                    if _symlink_chain_hits_excluded_dir(
+                        step,
+                        scan_root,
+                        real_scan_root,
+                        exclude_rel_dirs,
+                        _depth=_depth + 1,
+                    ):
+                        return True
+                    try:
+                        step = Path(os.path.realpath(str(step))).resolve()
+                    except (OSError, RuntimeError, ValueError):
+                        return False
+                    if _path_in_excluded_dirs(step, scan_root, real_scan_root, exclude_rel_dirs):
+                        return True
+        cur = step
+    return False
+
+
 def _extract_python_public_names(
     dirpath: Path,
     *,
     scan_status: Optional[_ScanStatus] = None,
     scan_root: Optional[Path] = None,
     scan_root_fd: Optional[int] = None,
+    exclude_rel_dirs: frozenset[Path] = frozenset(),
 ) -> tuple[list[str], list[str]]:
     """Extract public function and class names from Python source files.
 
@@ -822,15 +1000,72 @@ def _extract_python_public_names(
             scan_status.fail()
         scan_status.python_walk_root = selected_root
 
+    real_scan_root: Optional[Path] = None
+    if exclude_rel_dirs:
+        try:
+            real_scan_root = Path(os.path.realpath(str(scan_root))).resolve()
+        except (OSError, RuntimeError, ValueError):
+            real_scan_root = scan_root
+        if _matches_excluded_rel_dir(walk_root.relative_to(scan_root), exclude_rel_dirs):
+            return ([], [])
+        if os.path.islink(walk_root) and _symlink_chain_hits_excluded_dir(
+            walk_root, scan_root, real_scan_root, exclude_rel_dirs
+        ):
+            return ([], [])
+        phys_walk_rel = _physical_rel_to_root(walk_root, real_scan_root)
+        if phys_walk_rel is not None and _matches_excluded_rel_dir(phys_walk_rel, exclude_rel_dirs):
+            return ([], [])
+
     for root, dirs, files in _walk_source(walk_root, scan_root, scan_root_fd, scan_status):
-        # Prune _SKIP_DIRS in-place so os.walk does not descend into them.
-        dirs[:] = [d for d in dirs if d not in _SKIP_DIRS]
+        # Prune _SKIP_DIRS and opt-in same-repo excluded relative dirs in-place.
+        if not exclude_rel_dirs:
+            dirs[:] = [d for d in dirs if d not in _SKIP_DIRS]
+        else:
+            root_path = Path(root)
+            try:
+                logical_root_rel = root_path.relative_to(scan_root)
+            except ValueError:
+                logical_root_rel = None
+            phys_root_rel = (
+                _physical_rel_to_root(root_path, real_scan_root) if real_scan_root is not None else None
+            )
+            kept_dirs: list[str] = []
+            for d in dirs:
+                if d in _SKIP_DIRS:
+                    continue
+                if logical_root_rel is not None and _matches_excluded_rel_dir(
+                    logical_root_rel / d, exclude_rel_dirs
+                ):
+                    continue
+                if phys_root_rel is not None and _matches_excluded_rel_dir(
+                    phys_root_rel / d, exclude_rel_dirs
+                ):
+                    continue
+                child_path = root_path / d
+                if real_scan_root is not None and os.path.islink(child_path):
+                    if _symlink_chain_hits_excluded_dir(
+                        child_path, scan_root, real_scan_root, exclude_rel_dirs
+                    ):
+                        continue
+                    link_rel = _physical_rel_to_root(child_path, real_scan_root)
+                    if link_rel is not None and _matches_excluded_rel_dir(link_rel, exclude_rel_dirs):
+                        continue
+                kept_dirs.append(d)
+            dirs[:] = kept_dirs
 
         for filename in files:
             if not filename.endswith(".py"):
                 continue
 
             py_file = Path(root) / filename
+            if (
+                exclude_rel_dirs
+                and os.path.islink(py_file)
+                and _symlink_chain_hits_excluded_dir(
+                    py_file, scan_root, real_scan_root, exclude_rel_dirs
+                )
+            ):
+                continue
 
             # Symlink traversal guard:
             # Use Path.parents for path-component-safe containment check
@@ -846,6 +1081,11 @@ def _extract_python_public_names(
             if real_path != scan_root and scan_root not in real_path.parents:
                 if scan_status is not None:
                     scan_status.fail()
+                continue
+            if exclude_rel_dirs and (
+                _path_in_excluded_dirs(py_file, scan_root, real_scan_root, exclude_rel_dirs)
+                or _path_in_excluded_dirs(real_path, scan_root, real_scan_root, exclude_rel_dirs)
+            ):
                 continue
             if scan_status is not None:
                 scan_status.record_candidate(py_file, real_path, scan_root)
@@ -915,7 +1155,8 @@ def get_same_repo_digest(cwd: Path) -> str:
     Returns:
         Formatted digest string, or "" if no Python sources found.
     """
-    funcs, classes = _extract_python_public_names(cwd)
+    exclude_dirs = _load_same_repo_exclude_dirs(cwd)
+    funcs, classes = _extract_python_public_names(cwd, exclude_rel_dirs=exclude_dirs)
     if not funcs and not classes:
         return ""
     parts = []

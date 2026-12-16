@@ -1340,3 +1340,425 @@ class TestRegularTextReader:
         monkeypatch.delattr(os, "O_NONBLOCK", raising=False)
         monkeypatch.delattr(os, "O_BINARY", raising=False)
         assert _read_regular_text(path) == "ordinary"
+
+
+class TestSameRepoExcludeDirs:
+    @staticmethod
+    def _write_cfg(repo: Path, content: str | bytes) -> Path:
+        cfg = repo / ".code-forge" / "conventions.yaml"
+        cfg.parent.mkdir(parents=True, exist_ok=True)
+        if isinstance(content, bytes):
+            cfg.write_bytes(content)
+        else:
+            cfg.write_text(content)
+        return cfg
+
+    @staticmethod
+    def _track_excluded_scandir(monkeypatch, target_dir: Path) -> list[Path]:
+        real_scandir = os.scandir
+        target_real = target_dir.resolve()
+        hits: list[Path] = []
+
+        def tracked_scandir(path=None):
+            if isinstance(path, (str, os.PathLike)):
+                resolved = Path(os.path.realpath(os.fsdecode(path))).resolve()
+                if resolved == target_real or target_real in resolved.parents:
+                    hits.append(resolved)
+            return real_scandir(path)
+
+        monkeypatch.setattr(os, "scandir", tracked_scandir)
+        return hits
+
+    def test_default_without_config_unchanged(self, tmp_path):
+        (tmp_path / "pkg").mkdir()
+        (tmp_path / "pkg" / "core.py").write_text("def core_api(): pass\n")
+        (tmp_path / ".worktrees" / "wt1").mkdir(parents=True)
+        (tmp_path / ".worktrees" / "wt1" / "dup.py").write_text("def worktree_api(): pass\n")
+        digest = get_same_repo_digest(tmp_path)
+        assert "core_api" in digest and "worktree_api" in digest
+
+    @pytest.mark.parametrize("missing", ["no-follow", "dir-fd"])
+    @pytest.mark.parametrize(
+        "cfg_text",
+        [
+            "siblings:\n  - ../sibling\n",
+            "same_repo:\n  exclude_dirs:\n    - .worktrees\n",
+        ],
+    )
+    def test_missing_no_follow_or_dir_fd_fails_closed_without_raising(
+        self, tmp_path, monkeypatch, missing, cfg_text
+    ):
+        from code_forge import conventions
+        from code_forge.cli import _assemble_post_image
+
+        repo = tmp_path / "repo"
+        (repo / "src").mkdir(parents=True)
+        (repo / "src" / "local.py").write_text("def local_api(): pass\n")
+        (repo / ".worktrees" / "wt1").mkdir(parents=True)
+        (repo / ".worktrees" / "wt1" / "wt.py").write_text("def wt_api(): pass\n")
+        self._write_cfg(repo, cfg_text)
+
+        if missing == "no-follow":
+            monkeypatch.delattr(os, "O_NOFOLLOW", raising=False)
+        else:
+            monkeypatch.setattr(conventions, "_HAS_DIR_FD_OPEN", False)
+
+        assert get_same_repo_digest(repo) == ""
+        assert get_digest(repo) == ""
+        assert _assemble_post_image(repo, "")[1] == ""
+
+    @pytest.mark.parametrize(
+        ("kind", "payload"),
+        [
+            ("empty", b""),
+            ("whitespace", b"   \n\t\n"),
+            ("comment-only", b"# legacy comment mentioning same_repo\n"),
+            ("malformed-yaml", b"{{{{invalid yaml\n"),
+            ("unclosed-siblings", b"siblings: [unclosed\n"),
+            ("bad-utf8-siblings", b"siblings: \xff\n"),
+            ("bad-utf8-raw", b"\xff\xfe\x00"),
+            ("top-level-list", b"- ../sibling\n"),
+            ("top-level-scalar", b"legacy_scalar\n"),
+            ("unknown-top-level-key", b"siblings: []\nlegacy_extra: 42\n"),
+            ("oversize-legacy", b"siblings: []\n# " + b"x" * 70_000 + b"\n"),
+            ("symlink-config", b"siblings: []\n"),
+            ("fifo-config", b""),
+        ],
+    )
+    def test_legacy_unparsed_or_non_same_repo_configs_degrade_gracefully(self, tmp_path, kind, payload):
+        from code_forge.cli import _assemble_post_image
+
+        if kind == "fifo-config" and not hasattr(os, "mkfifo"):
+            pytest.skip("requires POSIX FIFO")
+
+        repo = tmp_path / "repo"
+        (repo / "src").mkdir(parents=True)
+        (repo / "src" / "local.py").write_text("def local_preserved(): pass\n")
+        cfg_dir = repo / ".code-forge"
+        cfg_dir.mkdir()
+        cfg_path = cfg_dir / "conventions.yaml"
+        if kind == "symlink-config":
+            real_cfg = repo / "shared_conventions.yaml"
+            real_cfg.write_bytes(payload)
+            cfg_path.symlink_to(real_cfg)
+        elif kind == "fifo-config":
+            os.mkfifo(cfg_path)
+        else:
+            cfg_path.write_bytes(payload)
+
+        assert "local_preserved" in get_same_repo_digest(repo)
+        assert "local_preserved" in get_digest(repo)
+        assert "local_preserved" in _assemble_post_image(repo, "")[1]
+
+    @pytest.mark.parametrize(
+        "cfg_text",
+        [
+            "same_repo: {}\n",
+            "same_repo:\n  exclude_dirs: []\n",
+            "siblings: []\nsame_repo:\n  exclude_dirs: []\n",
+        ],
+    )
+    def test_valid_empty_same_repo_configs_keep_default_scan(self, tmp_path, cfg_text):
+        (tmp_path / "pkg").mkdir()
+        (tmp_path / "pkg" / "core.py").write_text("def core_api(): pass\n")
+        (tmp_path / ".worktrees" / "w1").mkdir(parents=True)
+        (tmp_path / ".worktrees" / "w1" / "wt.py").write_text("def wt_api(): pass\n")
+        self._write_cfg(tmp_path, cfg_text)
+        digest = get_same_repo_digest(tmp_path)
+        assert "core_api" in digest and "wt_api" in digest
+
+    def test_opt_in_excludes_root_worktrees_without_traversal(self, tmp_path, monkeypatch):
+        from code_forge import conventions
+
+        (tmp_path / "pkg").mkdir()
+        (tmp_path / "pkg" / "core.py").write_text("def core_api(): pass\n")
+        excluded = tmp_path / ".worktrees"
+        (excluded / "wt1").mkdir(parents=True)
+        (excluded / "wt1" / "leak.py").write_text("def leaked_wt_symbol(): pass\n")
+        deep_same = tmp_path / "tests" / "fixtures" / ".worktrees"
+        deep_same.mkdir(parents=True)
+        (deep_same / "keep.py").write_text("def deep_fixture_symbol(): pass\n")
+        self._write_cfg(tmp_path, "same_repo:\n  exclude_dirs:\n    - .worktrees\n")
+
+        real_walk = conventions._walk_source
+        walk_visited: list[Path] = []
+        repo_real = tmp_path.resolve()
+
+        def tracked_walk(*args, **kwargs):
+            for dirpath, dirs, files in real_walk(*args, **kwargs):
+                walk_visited.append(Path(dirpath).resolve().relative_to(repo_real))
+                yield dirpath, dirs, files
+
+        monkeypatch.setattr(conventions, "_walk_source", tracked_walk)
+        scandir_hits = self._track_excluded_scandir(monkeypatch, excluded)
+
+        digest = get_same_repo_digest(tmp_path)
+        assert "core_api" in digest and "deep_fixture_symbol" in digest
+        assert "leaked_wt_symbol" not in digest
+        assert scandir_hits == []
+        assert not any(p == Path(".worktrees") or Path(".worktrees") in p.parents for p in walk_visited)
+        assert Path("tests/fixtures/.worktrees") in walk_visited
+
+    def test_src_layout_prunes_repo_relative_subpath_without_traversal(self, tmp_path, monkeypatch):
+        (tmp_path / "src" / "core").mkdir(parents=True)
+        (tmp_path / "src" / "core" / "mod.py").write_text("def kept_src_fn(): pass\n")
+        gen = tmp_path / "src" / "generated"
+        gen.mkdir(parents=True)
+        (gen / "big.py").write_text("def excluded_gen_fn(): pass\n")
+        nested = tmp_path / "src" / "nested" / "src" / "generated"
+        nested.mkdir(parents=True)
+        (nested / "ok.py").write_text("def kept_nested_gen_fn(): pass\n")
+        self._write_cfg(tmp_path, "same_repo:\n  exclude_dirs:\n    - src/generated\n")
+
+        scandir_hits = self._track_excluded_scandir(monkeypatch, gen)
+        digest = get_same_repo_digest(tmp_path)
+        assert "kept_src_fn" in digest and "kept_nested_gen_fn" in digest
+        assert "excluded_gen_fn" not in digest
+        assert scandir_hits == []
+
+    def test_src_symlink_to_pkg_prunes_physical_subpath_without_visiting(self, tmp_path, monkeypatch):
+        from code_forge import conventions
+
+        (tmp_path / "pkg" / "core").mkdir(parents=True)
+        (tmp_path / "pkg" / "core" / "api.py").write_text("def pkg_core_fn(): pass\n")
+        gen = tmp_path / "pkg" / "generated"
+        (gen / "sub").mkdir(parents=True)
+        (gen / "sub" / "gen.py").write_text("def pkg_generated_fn(): pass\n")
+        deep = tmp_path / "pkg" / "nested" / "pkg" / "generated"
+        deep.mkdir(parents=True)
+        (deep / "deep.py").write_text("def pkg_deep_kept_fn(): pass\n")
+        (tmp_path / "src").symlink_to("pkg", target_is_directory=True)
+        self._write_cfg(tmp_path, "same_repo:\n  exclude_dirs:\n    - pkg/generated\n")
+
+        real_walk = conventions._walk_source
+        gen_real = gen.resolve()
+        walk_hits: list[Path] = []
+
+        def tracked_walk(*args, **kwargs):
+            for dirpath, dirs, files in real_walk(*args, **kwargs):
+                resolved = Path(os.path.realpath(dirpath)).resolve()
+                if resolved == gen_real or gen_real in resolved.parents:
+                    walk_hits.append(resolved)
+                yield dirpath, dirs, files
+
+        monkeypatch.setattr(conventions, "_walk_source", tracked_walk)
+        scandir_hits = self._track_excluded_scandir(monkeypatch, gen)
+
+        digest = get_same_repo_digest(tmp_path)
+        assert "pkg_core_fn" in digest and "pkg_deep_kept_fn" in digest
+        assert "pkg_generated_fn" not in digest
+        assert walk_hits == [] and scandir_hits == []
+
+    def test_directory_symlink_to_excluded_target_is_pruned_without_visiting(
+        self, tmp_path, monkeypatch
+    ):
+        excluded = tmp_path / ".worktrees"
+        excluded.mkdir()
+        (excluded / "hidden.py").write_text("def hidden_via_alias(): pass\n")
+        (tmp_path / "pkg").mkdir()
+        (tmp_path / "pkg" / "visible.py").write_text("def visible_fn(): pass\n")
+        (tmp_path / "pkg" / "alias_wt").symlink_to("../.worktrees", target_is_directory=True)
+        self._write_cfg(tmp_path, "same_repo:\n  exclude_dirs:\n    - .worktrees\n")
+
+        hits = self._track_excluded_scandir(monkeypatch, excluded)
+        digest = get_same_repo_digest(tmp_path)
+        assert "visible_fn" in digest and "hidden_via_alias" not in digest
+        assert hits == []
+
+    @pytest.mark.parametrize(
+        "layout",
+        [
+            "flat-direct",
+            "src-direct",
+            "multi-hop",
+            "via-dir-symlink",
+            "bounce-through-excluded",
+            "dangling-into-excluded",
+            "deep-link-dotdot-kept",
+        ],
+    )
+    def test_file_symlink_pointing_into_excluded_dir_is_not_read_or_extracted(
+        self, tmp_path, monkeypatch, layout
+    ):
+        from code_forge import conventions
+
+        excluded_wt = tmp_path / ".worktrees" / "wt1"
+        excluded_wt.mkdir(parents=True)
+        (excluded_wt / "leaked.py").write_text("def leaked_via_file_symlink(): pass\n")
+
+        deep_ok_dir = tmp_path / "tests" / "fixtures" / ".worktrees"
+        deep_ok_dir.mkdir(parents=True)
+        (deep_ok_dir / "kept.py").write_text("def kept_deep_target(): pass\n")
+
+        scan_dir = tmp_path / ("pkg" if layout == "flat-direct" else "src")
+        scan_dir.mkdir()
+        (scan_dir / "visible.py").write_text("def visible_local(): pass\n")
+        (scan_dir / "alias_keep.py").symlink_to("../tests/fixtures/.worktrees/kept.py")
+
+        if layout in ("flat-direct", "src-direct"):
+            (scan_dir / "alias_leak.py").symlink_to("../.worktrees/wt1/leaked.py")
+        elif layout == "multi-hop":
+            (tmp_path / "pkg").mkdir()
+            (tmp_path / "pkg" / "hop2.py").symlink_to("../.worktrees/wt1/leaked.py")
+            (scan_dir / "hop1.py").symlink_to("../pkg/hop2.py")
+        elif layout == "via-dir-symlink":
+            (tmp_path / "pkg").mkdir()
+            (tmp_path / "pkg" / "dir_link").symlink_to("../.worktrees/wt1", target_is_directory=True)
+            (scan_dir / "via_dir.py").symlink_to("../pkg/dir_link/leaked.py")
+        elif layout == "bounce-through-excluded":
+            unwalked = tmp_path / "scratch"
+            unwalked.mkdir()
+            (unwalked / "bounced.py").write_text("def leaked_via_file_symlink(): pass\n")
+            (excluded_wt / "bounce.py").symlink_to("../../scratch/bounced.py")
+            (scan_dir / "sneak.py").symlink_to("../.worktrees/wt1/bounce.py")
+        elif layout == "dangling-into-excluded":
+            (scan_dir / "dangling.py").symlink_to("../.worktrees/wt1/missing.py")
+            (scan_dir / "alias_leak.py").symlink_to("../.worktrees/wt1/leaked.py")
+        else:
+            (tmp_path / "tests" / "fixtures" / "sub").mkdir(parents=True)
+            (tmp_path / "deep_link").symlink_to("tests/fixtures/sub", target_is_directory=True)
+            (scan_dir / "alias_keep.py").unlink()
+            (scan_dir / "alias_dotdot_keep.py").symlink_to("../deep_link/../.worktrees/kept.py")
+            (scan_dir / "alias_leak.py").symlink_to("../.worktrees/wt1/leaked.py")
+
+        self._write_cfg(tmp_path, "same_repo:\n  exclude_dirs:\n    - .worktrees\n")
+
+        real_read = conventions._read_regular_text
+        real_open_scan = conventions._open_scan_file
+        excluded_access: list[Path] = []
+        excluded_root = (tmp_path / ".worktrees").resolve()
+
+        def track_read(path, *args, **kwargs):
+            resolved = Path(os.path.realpath(str(path))).resolve()
+            if resolved == excluded_root or excluded_root in resolved.parents:
+                excluded_access.append(resolved)
+            return real_read(path, *args, **kwargs)
+
+        def track_open(path, *args, **kwargs):
+            resolved = Path(os.path.realpath(str(path))).resolve()
+            if resolved == excluded_root or excluded_root in resolved.parents:
+                excluded_access.append(resolved)
+            return real_open_scan(path, *args, **kwargs)
+
+        monkeypatch.setattr(conventions, "_read_regular_text", track_read)
+        monkeypatch.setattr(conventions, "_open_scan_file", track_open)
+
+        digest = get_same_repo_digest(tmp_path)
+        assert "visible_local" in digest and "kept_deep_target" in digest
+        assert "leaked_via_file_symlink" not in digest
+        assert excluded_access == []
+
+    def test_single_descriptor_open_on_conventions_yaml(self, tmp_path, monkeypatch):
+        import errno
+        from code_forge import conventions
+
+        (tmp_path / "mod.py").write_text("def single_pass_fn(): pass\n")
+        self._write_cfg(tmp_path, "same_repo:\n  exclude_dirs:\n    - .worktrees\n")
+
+        real_open_beneath = conventions._open_beneath
+        cfg_fds: list[int] = []
+
+        def tracked_open_beneath(directory_fd, relative, flags):
+            fd = real_open_beneath(directory_fd, relative, flags)
+            if Path(relative) == Path(".code-forge") / "conventions.yaml":
+                cfg_fds.append(fd)
+            return fd
+
+        monkeypatch.setattr(conventions, "_open_beneath", tracked_open_beneath)
+        assert "single_pass_fn" in get_same_repo_digest(tmp_path)
+        assert len(cfg_fds) == 1
+        with pytest.raises(OSError) as exc_info:
+            os.close(cfg_fds[0])
+        assert exc_info.value.errno == errno.EBADF
+
+    def test_sibling_isolation_and_local_config_independence(self, tmp_path):
+        import subprocess
+
+        repo = tmp_path / "primary"
+        sibling = tmp_path / "sibling"
+        (repo / "pkg").mkdir(parents=True)
+        (repo / "pkg" / "local.py").write_text("def primary_kept(): pass\n")
+        (repo / ".worktrees" / "w1").mkdir(parents=True)
+        (repo / ".worktrees" / "w1" / "drop.py").write_text("def primary_dropped(): pass\n")
+        self._write_cfg(
+            repo,
+            "siblings:\n  - ../sibling\nsame_repo:\n  exclude_dirs:\n    - .worktrees\n",
+        )
+
+        (sibling / "pkg").mkdir(parents=True)
+        (sibling / "pkg" / "sib.py").write_text("def sibling_kept(): pass\n")
+        (sibling / ".worktrees" / "sw1").mkdir(parents=True)
+        (sibling / ".worktrees" / "sw1" / "sib_wt.py").write_text("def sibling_worktree_kept(): pass\n")
+        self._write_cfg(
+            sibling,
+            "same_repo:\n  exclude_dirs:\n    - .worktrees\n    - ../invalid_in_sibling\n",
+        )
+        for cmd in (
+            ["git", "init", "-q", str(sibling)],
+            ["git", "-C", str(sibling), "add", "-A"],
+            [
+                "git",
+                "-C",
+                str(sibling),
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=test@example.invalid",
+                "-c",
+                "core.hooksPath=/dev/null",
+                "commit",
+                "-qm",
+                "sibling fixture",
+            ],
+        ):
+            subprocess.run(cmd, capture_output=True, text=True, check=True)
+
+        digest = get_digest(repo)
+        assert "primary_kept" in digest and "primary_dropped" not in digest
+        assert "sibling_kept" in digest and "sibling_worktree_kept" in digest
+
+    def test_cli_assemble_post_image_maps_invalid_config_to_cli_error(self, tmp_path):
+        from code_forge.cli import _assemble_post_image
+        from code_forge.errors import CliError
+
+        self._write_cfg(tmp_path, "same_repo:\n  exclude_dirs:\n    - ../outside\n")
+        with pytest.raises(CliError, match=r"^conventions\.yaml:"):
+            _assemble_post_image(tmp_path, "")
+
+    @pytest.mark.parametrize(
+        ("payload", "pattern"),
+        [
+            (b"same_repo:\n", "'same_repo' must be a mapping"),
+            (b"same_repo:\n  - .worktrees\n", "'same_repo' must be a mapping"),
+            (b"same_repo: .worktrees\n", "'same_repo' must be a mapping"),
+            (b"same_repo:\n  bad_key: []\n", "unknown key"),
+            (b"same_repo:\n  123: []\n", "unknown key"),
+            (b"same_repo:\n  exclude_dirs:\n", "'same_repo.exclude_dirs' must be a list"),
+            (
+                b"same_repo:\n  exclude_dirs: .worktrees\n",
+                "'same_repo.exclude_dirs' must be a list",
+            ),
+            (b"same_repo:\n  exclude_dirs:\n    - 123\n", "must be a string"),
+            (b"same_repo:\n  exclude_dirs:\n    - true\n", "must be a string"),
+            (b"same_repo:\n  exclude_dirs:\n    - ''\n", "non-empty trimmed path"),
+            (
+                b"same_repo:\n  exclude_dirs:\n    - ' .worktrees'\n",
+                "non-empty trimmed path",
+            ),
+            (b"same_repo:\n  exclude_dirs:\n    - .\n", "invalid segment"),
+            (b"same_repo:\n  exclude_dirs:\n    - ./.worktrees\n", "invalid segment"),
+            (b"same_repo:\n  exclude_dirs:\n    - ../sibling\n", "invalid segment"),
+            (b"same_repo:\n  exclude_dirs:\n    - a/../b\n", "invalid segment"),
+            (b"same_repo:\n  exclude_dirs:\n    - .worktrees/\n", "invalid segment"),
+            (b"same_repo:\n  exclude_dirs:\n    - a//b\n", "invalid segment"),
+            (b"same_repo:\n  exclude_dirs:\n    - 'a\\b'\n", "invalid character"),
+            (b"same_repo:\n  exclude_dirs:\n    - /abs/path\n", "repo-root relative"),
+        ],
+    )
+    def test_invalid_same_repo_config_raises_hard_error(self, tmp_path, payload, pattern):
+        from code_forge.errors import ConventionsConfigError
+
+        (tmp_path / "mod.py").write_text("def sample_fn(): pass\n")
+        self._write_cfg(tmp_path, payload)
+        with pytest.raises(ConventionsConfigError, match=pattern):
+            get_same_repo_digest(tmp_path)

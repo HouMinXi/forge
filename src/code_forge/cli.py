@@ -47,7 +47,7 @@ from .env_resolver import (
     resolve_max_fix_attempts,
     resolve_max_total_rounds,
 )
-from .errors import BaselineResolutionError, CliError, CoverageConfigError
+from .errors import BaselineResolutionError, CliError, ConventionsConfigError, CoverageConfigError
 from .exit_codes import (
     EXIT_BUSY,
     EXIT_CLI_ERROR,
@@ -1965,7 +1965,11 @@ def _assemble_post_image(
             parts.append("## File: %s\n```\n%s\n```" % (label, text))
         except (OSError, IOError):
             pass
-    return "\n\n".join(parts), get_digest(cwd)
+    try:
+        conventions_digest = get_digest(cwd)
+    except ConventionsConfigError as exc:
+        raise CliError(str(exc)) from exc
+    return "\n\n".join(parts), conventions_digest
 
 
 def _run_test_assertion_review(
