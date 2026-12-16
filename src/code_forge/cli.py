@@ -1894,11 +1894,14 @@ def _assemble_post_image(
     cwd: Path,
     diff_text: str,
     context_lines: int = 40,
+    *,
+    conventions_digest: str | None = None,
 ) -> tuple[str, str]:
     """Build post-image content and conventions digest for reviewer context.
 
     Shared by both Outlet C (subagent) and Outlet A (subprocess) paths.
-    Returns (post_image, conventions_digest).
+    Returns (post_image, conventions_digest). When conventions_digest is
+    supplied (including ""), reuse that snapshot without rescanning cwd.
 
     Only the neighbourhood of each hunk is included. Sending whole files
     dominates the prompt -- on a seven-file change it measured 87% of the
@@ -1917,7 +1920,6 @@ def _assemble_post_image(
     positive paths and binary contents are skipped by the reader below.
     """
     from .diff import get_changed_files, get_removed_files, parse_diff_hunks
-    from .conventions import get_digest
 
     changed_files = get_changed_files(diff_text or "")
     removed_files = set(get_removed_files(diff_text or ""))
@@ -1965,10 +1967,13 @@ def _assemble_post_image(
             parts.append("## File: %s\n```\n%s\n```" % (label, text))
         except (OSError, IOError):
             pass
-    try:
-        conventions_digest = get_digest(cwd)
-    except ConventionsConfigError as exc:
-        raise CliError(str(exc)) from exc
+    if conventions_digest is None:
+        from .conventions import get_digest
+
+        try:
+            conventions_digest = get_digest(cwd)
+        except ConventionsConfigError as exc:
+            raise CliError(str(exc)) from exc
     return "\n\n".join(parts), conventions_digest
 
 
@@ -5718,7 +5723,14 @@ def _run(args, env, cwd: Path, *, audit_diagnostics=None) -> Verdict:
                     resolved.git_diff or "",
                     _g.members,
                 )
-                _pi_g, _conv_g = _assemble_post_image(cwd, _gdiff)
+                # Reuse the outer conventions snapshot for this review run
+                # (including ""); mid-run worktree edits do not trigger
+                # per-group conventions rescans.
+                _pi_g, _conv_g = _assemble_post_image(
+                    cwd,
+                    _gdiff,
+                    conventions_digest=_conv_digest_a,
+                )
                 _specs.append(
                     {
                         "name": _g.name,
