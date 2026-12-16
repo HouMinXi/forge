@@ -132,6 +132,7 @@ def _run_outlet_a_round(
     *,
     grouped: bool = False,
     following_claims: list[dict] | None = None,
+    roomy_diff: bool = False,
 ) -> tuple[Verdict, dict, dict]:
     _write_matching_worktree(wt)
     clean = {"findings": [], "code_excerpts": VALID_EXCERPTS}
@@ -142,11 +143,12 @@ def _run_outlet_a_round(
     }
     diff = SAME_ANCHOR_DIFF
     responses = [payloads]
-    if following_claims is not None:
+    if roomy_diff or following_claims is not None:
         padding = [f"# additional body context {i}" for i in range(20)]
         diff = diff.replace("+10,6", "+10,26") + "".join(f"+{line}\n" for line in padding)
         with (wt / "pkg" / "service.py").open("a") as stream:
             stream.writelines(f"{line}\n" for line in padding)
+    if following_claims is not None:
         responses.append(
             dict(payloads, qodo={"findings": following_claims, "code_excerpts": VALID_EXCERPTS})
         )
@@ -314,3 +316,32 @@ def test_literal_claim_identity_across_rounds(tmp_path, transition, expected):
         f"[qodo] {(a if expected == 'CLEAN' else c)['description']}"
     ]
     assert state["round_history"][1]["fixpoint"] == expected
+
+
+def test_legacy_bucket_only_snapshot_resumes_conservatively(tmp_path):
+    claim = dict(CLAIM_QUOTA, severity="P3")
+    # Use the real writer but with the pre-upgrade singleton classifier:
+    # the round has a bucket disposition, not a claim-specific identity.
+    with patch.object(StateMachine, "_slice_history_identity", staticmethod(lambda finding: None)):
+        _run_outlet_a_round(tmp_path, [claim], ClaimSelectiveFalsifier("Zero limit"), roomy_diff=True)
+    state_file = tmp_path / ".code-forge" / "state.json"
+    (old_row,) = json.loads(state_file.read_text(encoding="utf-8"))["round_history"]
+    assert "slice_candidate_dispositions" not in old_row
+    assert "unsliced_dispositions" not in old_row
+    assert list(old_row["dispositions"].values()) == ["CONFIRMED"]
+
+    # Resume through StateMachine.run() on the same review; a bucket-only
+    # record cannot authorize treating the exact claim as already adjudicated.
+    rejudge = ClaimSelectiveFalsifier("Zero limit")
+    _, resumed, _ = _run_outlet_a_round(tmp_path, [claim], rejudge, roomy_diff=True)
+    assert len(rejudge.calls) == 1
+    assert resumed["round_history"][0] == old_row
+    assert resumed["round_history"][1]["fixpoint"] == "RESET"
+    assert list(resumed["round_history"][1]["slice_candidate_dispositions"].values()) == ["CONFIRMED"]
+
+    # The next resume has real exact history and must no longer reset
+    # merely because the same low-density P3 was reported again.
+    _, repeated, _ = _run_outlet_a_round(
+        tmp_path, [claim], ClaimSelectiveFalsifier("Zero limit"), roomy_diff=True
+    )
+    assert repeated["round_history"][2]["fixpoint"] == "CLEAN"

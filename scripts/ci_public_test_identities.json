@@ -13453,6 +13453,7 @@
     "tests/test_integration.py::TestIntegrationFail::test_fail_on_shellcheck_violation",
     "tests/test_integration.py::TestIntegrationState::test_state_json_written_with_versions",
     "tests/test_integration.py::TestIntegrationUnmeasuredMutation::test_clean_shellcheck_still_fails",
+    "tests/test_intra_response_literal_claims.py::test_legacy_bucket_only_snapshot_resumes_conservatively",
     "tests/test_intra_response_literal_claims.py::test_literal_claim_identity_across_rounds[narrow-CLEAN]",
     "tests/test_intra_response_literal_claims.py::test_literal_claim_identity_across_rounds[new-after-collision-RESET]",
     "tests/test_intra_response_literal_claims.py::test_literal_claim_identity_across_rounds[new-after-singleton-RESET]",
