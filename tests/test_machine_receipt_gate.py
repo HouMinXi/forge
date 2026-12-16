@@ -795,6 +795,16 @@ ACQUIRED_DIFF = (
 PASS_NAMES = ("qodo", "expert", "adversarial")
 
 
+def _acquired_raw_claim(name):
+    return {
+        "file": "control.txt",
+        "line": 1,
+        "severity": "P2",
+        "description": f"{name} current candidate",
+        "excerpt": ACQUIRED_CONTENT,
+    }
+
+
 def _acquired_case(
     tmp_path, monkeypatch, *, failed_pass=None, mode=Mode.LOCAL, invocation=1, findings=False
 ):
@@ -819,19 +829,7 @@ def _acquired_case(
         name = "qodo" if "structural" in role else "expert" if "senior" in role else "adversarial"
         counts["transport"] += 1
         payload = {
-            "findings": (
-                [
-                    {
-                        "file": "control.txt",
-                        "line": 1,
-                        "severity": "P2",
-                        "description": f"{name} current candidate",
-                        "excerpt": ACQUIRED_CONTENT,
-                    }
-                ]
-                if findings and name != failed_pass
-                else []
-            ),
+            "findings": [_acquired_raw_claim(name)] if findings and name != failed_pass else [],
             "code_excerpts": [
                 {
                     "file": "control.txt",
@@ -1344,28 +1342,31 @@ def test_terminal_acquired_omits_historical_execution(tmp_path, monkeypatch, sta
 def test_terminal_acquired_preserves_sticky_dispositions(
     tmp_path, monkeypatch, current, history, promoted, expected
 ):
+    from dataclasses import replace
+
     from code_forge.disposition import Disposition
-    from code_forge.reviewer_json import _location_fingerprint
-    from code_forge.state import StateFinding
+    from code_forge.reviewer_json import _json_to_state_findings
     from code_forge.verify import _load_receipts
 
     case = _acquired_case(tmp_path, monkeypatch, failed_pass="qodo", findings=True)
     machine = case["machine"]
-    fp = _location_fingerprint("control.txt", 1, "expert")
+    (claim,) = _json_to_state_findings({"findings": [_acquired_raw_claim("expert")]}, "expert")
+    fp = claim.fingerprint
+    identity = machine._slice_history_identity(claim)
+    assert identity is not None
     machine._state.rounds_with_failed_pass = 2
-    machine._state.round_history = [{"dispositions": {fp: value} if value else {}} for value in history]
+    machine._state.round_history = [
+        {
+            "dispositions": {fp: value},
+            "slice_candidate_dispositions": {identity: value},
+            "unsliced_dispositions": {},
+        }
+        if value
+        else {"dispositions": {}}
+        for value in history
+    ]
     if current:
-        machine._state.findings = [
-            StateFinding(
-                id="prior-expert",
-                fingerprint=fp,
-                source="L1",
-                disposition=Disposition(current),
-                file="control.txt",
-                line_range=[1, 1],
-                description="prior persisted decision",
-            )
-        ]
+        machine._state.findings = [replace(claim, disposition=Disposition(current))]
     if promoted:
         machine._state.fix_attempts[fp] = machine.max_fix_attempts
     machine.exec_falsify = True

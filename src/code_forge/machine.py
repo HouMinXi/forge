@@ -6478,8 +6478,17 @@ class StateMachine:
 
     @staticmethod
     def _slice_history_identity(finding: StateFinding) -> str | None:
-        """Tie across rounds only on the exact L1 claim, not its slice ordinal."""
-        if finding.source != "L1" or "-slice-" not in finding.id:
+        """Track acquired L1 claims independently of their public ID suffix."""
+        if finding.source != "L1":
+            return None
+        # The reviewer JSON boundary emits l1-{pass}-{fingerprint} for a
+        # singleton and may append a slice suffix when siblings coexist.
+        # Both carry exact claim evidence; custom legacy IDs keep bucket
+        # behavior unless already marked as independently acquired slices.
+        acquired_singleton = finding.id.startswith("l1-") and finding.id.endswith(
+            f"-{finding.fingerprint}"
+        )
+        if not acquired_singleton and "-slice-" not in finding.id:
             return None
         claim = (
             finding.fingerprint,
@@ -6681,7 +6690,7 @@ class StateMachine:
         lose the dismissal in that case.
 
         Semantics: the most recent round_history entry for the same
-        fingerprint (unsliced) or exact claim (sliced) wins.  If that
+        fingerprint (legacy) or exact acquired L1 claim wins.  If that
         entry's disposition is terminal (DISMISSED/STYLE), it sticks.
         If a later round explicitly
         re-confirmed the finding (non-terminal disposition), that
@@ -6710,12 +6719,25 @@ class StateMachine:
             for identity, disp in self._slice_snapshot(snapshot).items()
         }
         # HOLD decisions are persisted after the last review snapshot.
+        # Sliced candidates share a bucket with distinct claims and must
+        # not leak into the bucket map. An acquired singleton is one exact
+        # claim, so its persisted override still reaches the unsliced
+        # companion (a salvaged UNTRUSTED candidate) through the bucket key.
         latest_disps.update(
             (f.fingerprint, f.disposition.value)
             for f in self._state.findings
-            if self._slice_history_identity(f) is None
+            if self._slice_history_identity(f) is None or "-slice-" not in f.id
         )
-        latest_slices.update(self._slice_history_dispositions(self._state.findings))
+        # A current finding can carry a HOLD override only for a claim
+        # observed in the last snapshot. A restored pre-upgrade finding
+        # has usable content but cannot promote its old bucket ruling
+        # to an exact claim ruling just because we can hash it now.
+        last_claims = self._slice_snapshot(history[-1]) if history else {}
+        latest_slices.update(
+            (identity, disp)
+            for identity, disp in self._slice_history_dispositions(self._state.findings).items()
+            if identity in last_claims
+        )
         for f in findings:
             identity = self._slice_history_identity(f)
             prior = (

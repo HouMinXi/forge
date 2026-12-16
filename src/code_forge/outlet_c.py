@@ -206,15 +206,12 @@ def _run_chunk(
         try:
             validated = validate_reviewer_json(raw)
             require_l1_excerpt_evidence(validated, chunk_diff)
+            # Outlet C names the outlet rather than inventing a model.
             findings.extend(
-                # Outlet C spawns a subprocess per pass and never holds a
-                # BackendConfig, so it names the outlet rather than
-                # inventing a model.
-                _json_to_state_findings(
-                    validated,
-                    pass_name,
-                    backend="subagent",
-                ),
+                _dedup_by_fingerprint(
+                    _json_to_state_findings(validated, pass_name, backend="subagent"),
+                    response_local=True,
+                )
             )
             all_excerpts.extend(_collect_excerpts(validated, pass_name=pass_name))
         except ValueError as e:
