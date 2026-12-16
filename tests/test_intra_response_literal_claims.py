@@ -131,6 +131,7 @@ def _run_outlet_a_round(
     falsifier: Falsifier,
     *,
     grouped: bool = False,
+    following_claims: list[dict] | None = None,
 ) -> tuple[Verdict, dict, dict]:
     _write_matching_worktree(wt)
     clean = {"findings": [], "code_excerpts": VALID_EXCERPTS}
@@ -139,13 +140,22 @@ def _run_outlet_a_round(
         "expert": clean,
         "adversarial": clean,
     }
-    resolved = ResolvedReview([Path("pkg/service.py")], "1111111", SAME_ANCHOR_DIFF, "git")
+    diff = SAME_ANCHOR_DIFF
+    responses = [payloads]
+    if following_claims is not None:
+        padding = [f"# additional body context {i}" for i in range(20)]
+        diff = diff.replace("+10,6", "+10,26") + "".join(f"+{line}\n" for line in padding)
+        with (wt / "pkg" / "service.py").open("a") as stream:
+            stream.writelines(f"{line}\n" for line in padding)
+        responses.append(
+            dict(payloads, qodo={"findings": following_claims, "code_excerpts": VALID_EXCERPTS})
+        )
+    resolved = ResolvedReview([Path("pkg/service.py")], "1111111", diff, "git")
     backend = BackendConfig("probe", "api", "probe-model", format="openai", max_tokens=1024)
-    role_iter = iter(("qodo", "expert", "adversarial"))
+    answer_iter = iter(batch[role] for batch in responses for role in ("qodo", "expert", "adversarial"))
 
     def fake_invoke(_prompt, **_kw):
-        role = next(role_iter)
-        return LLMResult(content=payloads[role], usage=Usage(10, 10))
+        return LLMResult(content=next(answer_iter), usage=Usage(10, 10))
 
     with (
         patch.object(llm_invoke, "llm_invoke", fake_invoke),
@@ -175,7 +185,7 @@ def _run_outlet_a_round(
             l0_runner=lambda _r, _f: ([], []),
             l1_provider=provider,
             l2_runner=lambda *a, **kw: [],
-            max_total_rounds=1,
+            max_total_rounds=len(responses),
             clean_round_threshold=1,
         )
         verdict = sm.run()
@@ -265,3 +275,42 @@ def test_literal_response_routes(tmp_path, monkeypatch, route, left, right):
         assert {row["description"]: row["disposition"] for row in rows} == expected
         if left == right and route in {"a", "c-single"} and report is state:
             assert rows[0]["id"] == f"l1-qodo-{rows[0]['fingerprint']}"
+
+
+@pytest.mark.parametrize(
+    ("transition", "expected"),
+    [
+        ("narrow", "CLEAN"),
+        ("widen", "CLEAN"),
+        ("new-after-collision", "RESET"),
+        ("new-after-singleton", "RESET"),
+    ],
+)
+def test_literal_claim_identity_across_rounds(tmp_path, transition, expected):
+    a = dict(CLAIM_QUOTA, severity="P3", description="Independent defect alpha")
+    b = dict(CLAIM_AUDIT, severity="P3", description="Independent decoy beta")
+    c = dict(CLAIM_QUOTA, severity="P3", description="Independent defect gamma")
+
+    class TwoClaimFalsifier(Falsifier):
+        def falsify(self, finding: StateFinding, *, host_audit=None) -> Disposition:
+            return Disposition.DISMISSED if "beta" in finding.description else Disposition.CONFIRMED
+
+    first, second = {
+        "narrow": ([a, b], [a]),
+        "widen": ([a], [a, b]),
+        "new-after-collision": ([a, b], [c]),
+        "new-after-singleton": ([a], [c]),
+    }[transition]
+    _, state, _ = _run_outlet_a_round(
+        tmp_path,
+        first,
+        TwoClaimFalsifier(),
+        following_claims=second,
+    )
+    assert len(state["round_history"]) == 2
+    assert state["round_history"][0]["fixpoint"] == "RESET"
+    surviving = [f for f in state["findings"] if f["source"] == "L1" and f["disposition"] == "CONFIRMED"]
+    assert [f["description"] for f in surviving] == [
+        f"[qodo] {(a if expected == 'CLEAN' else c)['description']}"
+    ]
+    assert state["round_history"][1]["fixpoint"] == expected

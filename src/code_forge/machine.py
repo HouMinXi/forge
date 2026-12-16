@@ -6473,8 +6473,17 @@ class StateMachine:
 
     @staticmethod
     def _slice_history_identity(finding: StateFinding) -> str | None:
-        """Tie across rounds only on the exact L1 claim, not its slice ordinal."""
-        if finding.source != "L1" or "-slice-" not in finding.id:
+        """Track acquired L1 claims independently of their public ID suffix."""
+        if finding.source != "L1":
+            return None
+        # The reviewer JSON boundary emits l1-{pass}-{fingerprint} for a
+        # singleton and may append a slice suffix when siblings coexist.
+        # Both carry exact claim evidence; custom legacy IDs keep bucket
+        # behavior unless already marked as independently acquired slices.
+        acquired_singleton = finding.id.startswith("l1-") and finding.id.endswith(
+            f"-{finding.fingerprint}"
+        )
+        if not acquired_singleton and "-slice-" not in finding.id:
             return None
         claim = (
             finding.fingerprint,
@@ -6676,7 +6685,7 @@ class StateMachine:
         lose the dismissal in that case.
 
         Semantics: the most recent round_history entry for the same
-        fingerprint (unsliced) or exact claim (sliced) wins.  If that
+        fingerprint (legacy) or exact acquired L1 claim wins.  If that
         entry's disposition is terminal (DISMISSED/STYLE), it sticks.
         If a later round explicitly
         re-confirmed the finding (non-terminal disposition), that
