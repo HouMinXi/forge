@@ -962,3 +962,25 @@ def test_ci_l1_ledger_suppression_requires_exact_authority(tmp_path, scenario, e
     machine._state.findings.append(contender)
     machine._suppress_known_findings()
     assert contender.disposition is expected
+
+
+def test_ci_l1_scoped_ruling_retains_legacy_non_l1_bucket_behavior(tmp_path):
+    reviewed = _resolved_with_shas(git_diff="reviewed changes")
+    writer = _build_machine(tmp_path, reviewed)
+    old = _make_finding("fp-shared", Disposition.DISMISSED, source="L1", description="old claim")
+    writer._state.findings.append(old)
+    assert writer._write_ledger_rows() == 1
+    assert next(iter_rows(tmp_path)).suppression_key == writer._finding_suppression_key(old)
+
+    machine = _build_ci_machine(tmp_path, reviewed)
+    legacy = _make_finding(
+        old.fingerprint, Disposition.CONFIRMED, source="L0", description="other claim"
+    )
+    machine._state.findings.append(legacy)
+    machine._suppress_known_findings()
+    # Only L1 consumers were moved to claim-scoped authority. For legacy
+    # non-L1 consumers, keyed rows still participate in bucket replay.
+    assert legacy.disposition is Disposition.DISMISSED
+    assert f"ledger: suppressed {old.fingerprint} (known terminal fingerprint)" in (
+        machine._state.infra_errors
+    )
