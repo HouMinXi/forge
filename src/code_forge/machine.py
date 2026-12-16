@@ -6714,10 +6714,14 @@ class StateMachine:
             for identity, disp in self._slice_snapshot(snapshot).items()
         }
         # HOLD decisions are persisted after the last review snapshot.
+        # Sliced candidates share a bucket with distinct claims and must
+        # not leak into the bucket map. An acquired singleton is one exact
+        # claim, so its persisted override still reaches the unsliced
+        # companion (a salvaged UNTRUSTED candidate) through the bucket key.
         latest_disps.update(
             (f.fingerprint, f.disposition.value)
             for f in self._state.findings
-            if self._slice_history_identity(f) is None
+            if self._slice_history_identity(f) is None or "-slice-" not in f.id
         )
         # A current finding can carry a HOLD override only for a claim
         # observed in the last snapshot. A restored pre-upgrade finding
