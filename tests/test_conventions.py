@@ -1467,6 +1467,46 @@ class TestSameRepoExcludeDirs:
         digest = get_same_repo_digest(tmp_path)
         assert "core_api" in digest and "wt_api" in digest
 
+    @pytest.mark.parametrize(
+        ("cfg_text", "message"),
+        [
+            (
+                "same_repo: {exclude_dirs: [.worktrees]}\nsame_repo: {}\n",
+                "duplicate top-level 'same_repo' key",
+            ),
+            (
+                "same_repo:\n  exclude_dirs: [.worktrees]\n  exclude_dirs: []\n",
+                "duplicate key 'exclude_dirs' in 'same_repo'",
+            ),
+        ],
+        ids=["same-repo", "exclude-dirs"],
+    )
+    def test_explicit_duplicate_config_keys_stop_before_scan(
+        self, tmp_path, monkeypatch, cfg_text, message
+    ):
+        from code_forge import conventions
+        from code_forge.errors import ConventionsConfigError
+
+        self._write_cfg(tmp_path, cfg_text)
+        monkeypatch.setattr(
+            conventions,
+            "_extract_python_public_names",
+            lambda *args, **kwargs: pytest.fail("started scan despite duplicate config"),
+        )
+        with pytest.raises(ConventionsConfigError, match=message):
+            get_same_repo_digest(tmp_path)
+
+    def test_unrelated_duplicate_legacy_key_still_allows_exclusion(self, tmp_path):
+        (tmp_path / ".worktrees").mkdir()
+        (tmp_path / ".worktrees" / "wt.py").write_text("def worktree_hidden(): pass\n")
+        (tmp_path / "core.py").write_text("def local_preserved(): pass\n")
+        self._write_cfg(
+            tmp_path, "siblings: []\nsiblings: []\nsame_repo: {exclude_dirs: [.worktrees]}\n"
+        )
+        digest = get_same_repo_digest(tmp_path)
+        assert "local_preserved" in digest
+        assert "worktree_hidden" not in digest
+
     def test_opt_in_excludes_root_worktrees_without_traversal(self, tmp_path, monkeypatch):
         from code_forge import conventions
 

@@ -780,6 +780,33 @@ def _validate_exclude_dir_entry(raw_entry: object, index: int) -> Path:
     return Path(*segments)
 
 
+def _same_repo_duplicate_key(document: yaml.Node | None) -> str | None:
+    """Inspect explicit keys before PyYAML flattens merges and overwrites them."""
+    if not isinstance(document, yaml.MappingNode):
+        return None
+
+    def string_key(node: yaml.Node) -> str | None:
+        if isinstance(node, yaml.ScalarNode) and node.tag == "tag:yaml.org,2002:str":
+            return node.value
+        return None
+
+    sections = [value for key, value in document.value if string_key(key) == "same_repo"]
+    if len(sections) > 1:
+        return "duplicate top-level 'same_repo' key"
+    if not sections or not isinstance(sections[0], yaml.MappingNode):
+        return None
+
+    seen: set[str] = set()
+    for key, _ in sections[0].value:
+        label = string_key(key)
+        if label is None:
+            continue
+        if label in seen:
+            return f"duplicate key {label!r} in 'same_repo'"
+        seen.add(label)
+    return None
+
+
 def _load_same_repo_exclude_dirs(cwd: Path) -> frozenset[Path]:
     """Load validated repo-root-relative exclude_dirs for same-repo scanning.
 
@@ -806,9 +833,17 @@ def _load_same_repo_exclude_dirs(cwd: Path) -> frozenset[Path]:
     if text is None:
         return frozenset()
     try:
-        data = yaml.safe_load(text)
+        loader = yaml.SafeLoader(text)
+        try:
+            document = loader.get_single_node()
+            duplicate = _same_repo_duplicate_key(document)
+            data = loader.construct_document(document) if document is not None else None
+        finally:
+            loader.dispose()
     except (yaml.YAMLError, RecursionError, ValueError):
         return frozenset()
+    if duplicate is not None:
+        raise ConventionsConfigError(f"conventions.yaml: {duplicate}")
     if not isinstance(data, dict) or "same_repo" not in data:
         return frozenset()
     same_repo = data["same_repo"]
