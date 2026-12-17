@@ -523,13 +523,37 @@ class TestLocalHookRegistrationTarget:
                 assert RealFalsifier().falsify(finding) == expected
 
     def test_local_cleanup_body_is_not_an_open_ended_qualifier(self):
-        local = (
-            "the file registers a top-level after() hook at lines 9-13 that iterates every "
-            "directory pushed by tmpFile and removes it with fs.rmSync(dir, { recursive: true, "
-            "force: true })"
+        # The same frozen diff and finding are used for both explanations.
+        # Neither wording proves that the qualified registration is local.
+        diff_text = (
+            "diff --git a/example.ts b/example.ts\n"
+            "new file mode 100644\n"
+            "--- /dev/null\n"
+            "+++ b/example.ts\n"
+            "@@ -0,0 +1,6 @@\n"
+            "+import fs from 'node:fs';\n"
+            "+import { after } from 'node:test';\n"
+            "+const directories: string[] = [];\n"
+            "+after(() => {\n"
+            "+  for (const dir of directories) fs.rmSync(dir, { recursive: true, force: true });\n"
+            "+});\n"
         )
+        finding = _finding(DIFF_CLAIM)
+        finding.file = "example.ts"
+        finding.line_range = [4, 4]
+        local = "The file registers a top-level after() hook at lines 4-6"
         assert asserts_library_behaviour(local + ".") is None
-        assert asserts_library_behaviour(local + " using pytest_cov's registry.") is not None
+        details = " that iterates every directory pushed by tmpFile and "
+        actions = ("removes it with", "deletes it using")
+        prompts, decisions = [], []
+        for action in actions:
+            explanation = local + details + action + " fs.rmSync(dir, { recursive: true, force: true })."
+            with patch("code_forge.falsify_real.llm_invoke") as invoke:
+                invoke.return_value.content = {"verdict": "DISMISSED", "reasoning": explanation}
+                decisions.append(RealFalsifier(diff_text=diff_text).falsify(finding))
+                prompts.append(invoke.call_args.args[0])
+        assert decisions == [Disposition.UNCERTAIN, Disposition.UNCERTAIN]
+        assert prompts[0] == prompts[1] and "for (const dir of directories)" in prompts[0]
         assert (
             asserts_library_behaviour(
                 "The file registers an after() hook that runs through a shared registry."

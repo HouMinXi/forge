@@ -147,12 +147,9 @@ _LOCAL_HOOK_REGISTRATION = re.compile(
     r"(?P<verb>registers)[ \t]+(?:a|an)[ \t]+(?:top-level[ \t]+)?"
     r"(?:(?P<ticks>\x60)?[A-Za-z_]\w*\(\)(?(ticks)\x60)[ \t]+hook|cleanup[ \t]+handler)\b"
     # A local subject alone is not enough: the same verb can take a third-party
-    # target. Only accept a closed clause, with optional local source detail.
-    # This qualified form describes the cleanup body, not a registration target.
-    r"(?:[ \t]+at[ \t]+lines?[ \t]+\d+(?:-\d+)?"
-    r"(?:[ \t]+that iterates every directory pushed by[ \t]+[A-Za-z_]\w*"
-    r"[ \t]+and removes it with[ \t]+(?-i:fs\.rmSync\([A-Za-z_]\w*,"
-    r"[ \t]*\{[ \t]*recursive:[ \t]*true,[ \t]*force:[ \t]*true[ \t]*\}\)))?)?"
+    # target. Allow a plain source-line reference, not a description of the
+    # hook body or any qualifier whose scope is not established by this rule.
+    r"(?:[ \t]+at[ \t]+lines?[ \t]+\d+(?:-\d+)?)?"
     # A comma is not a closing boundary unless a separate registration
     # clause follows. In particular, ", via <package>" is still the same verb.
     r"(?=[ \t]*(?:[.!?](?=\s|\Z)|\Z|,[ \t]*(?:and|but|while|whereas)[ \t]+"
