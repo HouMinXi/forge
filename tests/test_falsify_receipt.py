@@ -420,3 +420,143 @@ def test_library_boolean_and_version_claims_still_require_host_evidence():
                         "receipt": {"command": "not run", "output": "not verified"},
                     }
                     assert RealFalsifier().falsify(finding) is Disposition.UNCERTAIN, claim
+
+
+class TestLocalHookRegistration:
+    @pytest.mark.parametrize(
+        "local",
+        [
+            "The file registers a top-level after() hook.",
+            "No leak: the file registers a top-level \x60after()\x60 hook at lines 9-13.",
+            "No leak: this file registers an after() hook.",
+            "The test module registers a cleanup handler.",
+        ],
+        ids=["sentence_start", "code_span", "this_file", "test_module"],
+    )
+    def test_local_registration_does_not_request_library_evidence(self, local):
+        assert asserts_library_behaviour(local) is None
+
+    @pytest.mark.parametrize(
+        "claim, subject_prefix",
+        [
+            ("numpy registers np.bool_ in the numbers ABCs.", "numpy registers"),
+            (
+                "pytest_cov in the file registers a top-level cleanup() hook.",
+                "pytest_cov in the file registers",
+            ),
+            (
+                "Here the file registers a top-level after() hook, "
+                "and numpy registers np.bool_ in the numbers ABCs.",
+                "numpy registers",
+            ),
+            (
+                "Here the file registers a top-level after() hook, "
+                "and pytest_cov in the file registers a top-level atexit() hook.",
+                "pytest_cov in the file registers",
+            ),
+            (
+                "pytest_cov imports the file and registers an after() hook.",
+                "pytest_cov imports the file and registers",
+            ),
+        ],
+        ids=["bare_external", "in_file", "mixed_numpy", "mixed_pytest_cov", "imports_file"],
+    )
+    def test_external_registration_matches_its_own_subject(self, claim, subject_prefix):
+        matched = asserts_library_behaviour(claim)
+        assert matched is not None and matched.startswith(subject_prefix)
+
+    @pytest.mark.parametrize("verdict", ["CONFIRMED", "DISMISSED"])
+    def test_l2_only_downgrades_when_external_clause_is_present(self, monkeypatch, verdict):
+        from types import SimpleNamespace
+
+        local = "Here the file registers a top-level after() hook"
+        external = ", and pytest_cov in the file registers a top-level atexit() hook"
+        finding = _finding(DIFF_CLAIM)
+        for explanation, expected in (
+            (local + ".", Disposition(verdict)),
+            (local + external + ".", Disposition.UNCERTAIN),
+        ):
+            with monkeypatch.context() as m:
+                m.setattr(
+                    "code_forge.falsify_real.llm_invoke",
+                    lambda *_args, explanation=explanation, **_kwargs: SimpleNamespace(
+                        content={"verdict": verdict, "reasoning": explanation}
+                    ),
+                )
+                assert RealFalsifier().falsify(finding) == expected
+
+
+class TestLocalHookRegistrationTarget:
+    @pytest.mark.parametrize(
+        "tail",
+        [
+            " with pytest_cov's global registry",
+            " through a shared registry",
+            ", via pytest_cov",
+            " (through pytest_cov)",
+            " at lines 9-13 with pytest_cov's global registry",
+        ],
+        ids=[
+            "external_target",
+            "ambiguous_target",
+            "comma_target",
+            "parenthetical_target",
+            "cited_external_target",
+        ],
+    )
+    def test_same_verb_with_unverified_target_still_needs_evidence(self, tail):
+        local = "No leak: the file registers a cleanup handler"
+        assert asserts_library_behaviour(local + ".") is None
+        matched = asserts_library_behaviour(local + tail + ".")
+        assert matched is not None and matched.endswith("registers")
+
+    @pytest.mark.parametrize("verdict", ["CONFIRMED", "DISMISSED"])
+    def test_l2_keeps_paired_local_verdict_but_not_external_target(self, verdict):
+        local = "No leak: the file registers a cleanup handler"
+        finding = _finding(DIFF_CLAIM)
+        for description, expected in (
+            (local + ".", Disposition(verdict)),
+            (local + " with pytest_cov's global registry.", Disposition.UNCERTAIN),
+        ):
+            with patch("code_forge.falsify_real.llm_invoke") as invoke:
+                invoke.return_value.content = {"verdict": verdict, "reasoning": description}
+                assert RealFalsifier().falsify(finding) == expected
+
+    def test_local_cleanup_body_is_not_an_open_ended_qualifier(self):
+        # The same frozen diff and finding are used for both explanations.
+        # Neither wording proves that the qualified registration is local.
+        diff_text = (
+            "diff --git a/example.ts b/example.ts\n"
+            "new file mode 100644\n"
+            "--- /dev/null\n"
+            "+++ b/example.ts\n"
+            "@@ -0,0 +1,6 @@\n"
+            "+import fs from 'node:fs';\n"
+            "+import { after } from 'node:test';\n"
+            "+const directories: string[] = [];\n"
+            "+after(() => {\n"
+            "+  for (const dir of directories) fs.rmSync(dir, { recursive: true, force: true });\n"
+            "+});\n"
+        )
+        finding = _finding(DIFF_CLAIM)
+        finding.file = "example.ts"
+        finding.line_range = [4, 4]
+        local = "The file registers a top-level after() hook at lines 4-6"
+        assert asserts_library_behaviour(local + ".") is None
+        details = " that iterates every directory pushed by tmpFile and "
+        actions = ("removes it with", "deletes it using")
+        prompts, decisions = [], []
+        for action in actions:
+            explanation = local + details + action + " fs.rmSync(dir, { recursive: true, force: true })."
+            with patch("code_forge.falsify_real.llm_invoke") as invoke:
+                invoke.return_value.content = {"verdict": "DISMISSED", "reasoning": explanation}
+                decisions.append(RealFalsifier(diff_text=diff_text).falsify(finding))
+                prompts.append(invoke.call_args.args[0])
+        assert decisions == [Disposition.UNCERTAIN, Disposition.UNCERTAIN]
+        assert prompts[0] == prompts[1] and "for (const dir of directories)" in prompts[0]
+        assert (
+            asserts_library_behaviour(
+                "The file registers an after() hook that runs through a shared registry."
+            )
+            is not None
+        )
