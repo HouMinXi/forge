@@ -484,3 +484,55 @@ class TestLocalHookRegistration:
                     ),
                 )
                 assert RealFalsifier().falsify(finding) == expected
+
+
+class TestLocalHookRegistrationTarget:
+    @pytest.mark.parametrize(
+        "tail",
+        [
+            " with pytest_cov's global registry",
+            " through a shared registry",
+            ", via pytest_cov",
+            " (through pytest_cov)",
+            " at lines 9-13 with pytest_cov's global registry",
+        ],
+        ids=[
+            "external_target",
+            "ambiguous_target",
+            "comma_target",
+            "parenthetical_target",
+            "cited_external_target",
+        ],
+    )
+    def test_same_verb_with_unverified_target_still_needs_evidence(self, tail):
+        local = "No leak: the file registers a cleanup handler"
+        assert asserts_library_behaviour(local + ".") is None
+        matched = asserts_library_behaviour(local + tail + ".")
+        assert matched is not None and matched.endswith("registers")
+
+    @pytest.mark.parametrize("verdict", ["CONFIRMED", "DISMISSED"])
+    def test_l2_keeps_paired_local_verdict_but_not_external_target(self, verdict):
+        local = "No leak: the file registers a cleanup handler"
+        finding = _finding(DIFF_CLAIM)
+        for description, expected in (
+            (local + ".", Disposition(verdict)),
+            (local + " with pytest_cov's global registry.", Disposition.UNCERTAIN),
+        ):
+            with patch("code_forge.falsify_real.llm_invoke") as invoke:
+                invoke.return_value.content = {"verdict": verdict, "reasoning": description}
+                assert RealFalsifier().falsify(finding) == expected
+
+    def test_local_cleanup_body_is_not_an_open_ended_qualifier(self):
+        local = (
+            "the file registers a top-level after() hook at lines 9-13 that iterates every "
+            "directory pushed by tmpFile and removes it with fs.rmSync(dir, { recursive: true, "
+            "force: true })"
+        )
+        assert asserts_library_behaviour(local + ".") is None
+        assert asserts_library_behaviour(local + " using pytest_cov's registry.") is not None
+        assert (
+            asserts_library_behaviour(
+                "The file registers an after() hook that runs through a shared registry."
+            )
+            is not None
+        )

@@ -145,7 +145,18 @@ _LOCAL_HOOK_REGISTRATION = re.compile(
     r"(?:^|[.!?;:\n][ \t]*|,[ \t]*(?:and|but|while|whereas)[ \t]+)"
     r"(?:here[ \t]+)?(?:the|this)[ \t]+(?:file|test[ \t]+module)[ \t]+"
     r"(?P<verb>registers)[ \t]+(?:a|an)[ \t]+(?:top-level[ \t]+)?"
-    r"(?:(?P<ticks>\x60)?[A-Za-z_]\w*\(\)(?(ticks)\x60)[ \t]+hook|cleanup[ \t]+handler)\b",
+    r"(?:(?P<ticks>\x60)?[A-Za-z_]\w*\(\)(?(ticks)\x60)[ \t]+hook|cleanup[ \t]+handler)\b"
+    # A local subject alone is not enough: the same verb can take a third-party
+    # target. Only accept a closed clause, with optional local source detail.
+    # This qualified form describes the cleanup body, not a registration target.
+    r"(?:[ \t]+at[ \t]+lines?[ \t]+\d+(?:-\d+)?"
+    r"(?:[ \t]+that iterates every directory pushed by[ \t]+[A-Za-z_]\w*"
+    r"[ \t]+and removes it with[ \t]+(?-i:fs\.rmSync\([A-Za-z_]\w*,"
+    r"[ \t]*\{[ \t]*recursive:[ \t]*true,[ \t]*force:[ \t]*true[ \t]*\}\)))?)?"
+    # A comma is not a closing boundary unless a separate registration
+    # clause follows. In particular, ", via <package>" is still the same verb.
+    r"(?=[ \t]*(?:[.!?](?=\s|\Z)|\Z|,[ \t]*(?:and|but|while|whereas)[ \t]+"
+    r"[A-Za-z_][\w.]*\b[^.!?;\n]{0,60}?\bregisters\b))",
     re.IGNORECASE,
 )
 _COORDINATE_CLAUSE = re.compile(r",[ \t]*(?:and|but|while|whereas)[ \t]+", re.IGNORECASE)
