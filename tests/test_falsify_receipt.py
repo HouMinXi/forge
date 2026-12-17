@@ -420,3 +420,67 @@ def test_library_boolean_and_version_claims_still_require_host_evidence():
                         "receipt": {"command": "not run", "output": "not verified"},
                     }
                     assert RealFalsifier().falsify(finding) is Disposition.UNCERTAIN, claim
+
+
+class TestLocalHookRegistration:
+    @pytest.mark.parametrize(
+        "local",
+        [
+            "The file registers a top-level after() hook.",
+            "No leak: the file registers a top-level \x60after()\x60 hook at lines 9-13.",
+            "No leak: this file registers an after() hook.",
+            "The test module registers a cleanup handler.",
+        ],
+        ids=["sentence_start", "code_span", "this_file", "test_module"],
+    )
+    def test_local_registration_does_not_request_library_evidence(self, local):
+        assert asserts_library_behaviour(local) is None
+
+    @pytest.mark.parametrize(
+        "claim, subject_prefix",
+        [
+            ("numpy registers np.bool_ in the numbers ABCs.", "numpy registers"),
+            (
+                "pytest_cov in the file registers a top-level cleanup() hook.",
+                "pytest_cov in the file registers",
+            ),
+            (
+                "Here the file registers a top-level after() hook, "
+                "and numpy registers np.bool_ in the numbers ABCs.",
+                "numpy registers",
+            ),
+            (
+                "Here the file registers a top-level after() hook, "
+                "and pytest_cov in the file registers a top-level atexit() hook.",
+                "pytest_cov in the file registers",
+            ),
+            (
+                "pytest_cov imports the file and registers an after() hook.",
+                "pytest_cov imports the file and registers",
+            ),
+        ],
+        ids=["bare_external", "in_file", "mixed_numpy", "mixed_pytest_cov", "imports_file"],
+    )
+    def test_external_registration_matches_its_own_subject(self, claim, subject_prefix):
+        matched = asserts_library_behaviour(claim)
+        assert matched is not None and matched.startswith(subject_prefix)
+
+    @pytest.mark.parametrize("verdict", ["CONFIRMED", "DISMISSED"])
+    def test_l2_only_downgrades_when_external_clause_is_present(self, monkeypatch, verdict):
+        from types import SimpleNamespace
+
+        local = "Here the file registers a top-level after() hook"
+        external = ", and pytest_cov in the file registers a top-level atexit() hook"
+        finding = _finding(DIFF_CLAIM)
+        for explanation, expected in (
+            (local + ".", Disposition(verdict)),
+            (local + external + ".", Disposition.UNCERTAIN),
+        ):
+            with monkeypatch.context() as m:
+                m.setattr(
+                    "code_forge.falsify_real.llm_invoke",
+                    lambda *_args, explanation=explanation, **_kwargs: SimpleNamespace(
+                        content={"verdict": verdict, "reasoning": explanation}
+                    ),
+                )
+                assert RealFalsifier().falsify(finding) == expected
