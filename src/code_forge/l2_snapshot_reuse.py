@@ -46,6 +46,7 @@ _EXCLUDED_RUNTIME_FILES = {
     ".code-forge/ledger.jsonl",
     ".code-forge/ledger.jsonl.lock",
     ".code-forge/forge.lock",
+    ".code-forge/code-forge.lock",
     ".code-forge/mutation-owner.lock",
     ".code-forge/local_assertion_report.json",
 }
@@ -64,7 +65,7 @@ def _is_excluded_runtime_artifact(rel_posix: str) -> bool:
     if rel_posix in _EXCLUDED_RUNTIME_FILES or rel_posix.startswith(_EXCLUDED_RUNTIME_DIRS):
         return True
     parts = rel_posix.split("/")
-    return "__pycache__" in parts or ".pytest_cache" in parts
+    return "__pycache__" in parts or ".pytest_cache" in parts or ".ruff_cache" in parts
 
 
 def enumerate_worktree_closure_paths(
