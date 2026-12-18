@@ -12745,6 +12745,7 @@
     "tests/test_graph_triage_db_uri_paths.py::test_relative_database_uses_cwd_not_repository_root[triage]",
     "tests/test_graph_triage_db_uri_paths.py::test_symlink_database_path[dependents]",
     "tests/test_graph_triage_db_uri_paths.py::test_symlink_database_path[triage]",
+    "tests/test_graph_triage_concurrent_impact.py::test_later_failure_stops_refill_while_first_query_is_blocked",
     "tests/test_graph_triage_deleted_entities.py::test_all_deleted_does_not_query_head_or_claim_complete",
     "tests/test_graph_triage_deleted_entities.py::test_mixed_deleted_added_modified_skips_only_deleted",
     "tests/test_graph_triage_deleted_entities.py::test_non_deleted_failure_still_marks_impact_incomplete[deleted-first]",

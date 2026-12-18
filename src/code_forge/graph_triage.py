@@ -22,7 +22,7 @@ import sqlite3
 import subprocess
 import sys
 import tempfile
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from contextlib import closing
 from dataclasses import dataclass, field, replace
 from pathlib import Path
@@ -819,31 +819,43 @@ class GraphTriageRunner:
                 (targets[0], _query_target(targets[0]))
             ]
         elif queried_count > 1:
-            with ThreadPoolExecutor(max_workers=min(_SEM_IMPACT_WORKERS, queried_count)) as pool:
-                futures = [pool.submit(_query_target, target) for target in targets]
-                impacts = []
-                for target, future in zip(targets, futures, strict=True):
-                    impact = future.result()
-                    if impact.get("_status") or impact.get("_timed_out"):
-                        for pending in futures:
-                            pending.cancel()
-                        name = target[0]
-                        detail = impact.get("_error", "sem impact timed out")
-                        message = "GraphTriageRunner: incomplete impact for %r: %s" % (
-                            name,
-                            detail,
-                        )
-                        self.acquisition_outcome = replace(
-                            outcome,
-                            status="impact_incomplete",
-                            diagnostic=message,
-                            impact_complete=False,
-                            skipped_deleted_count=skipped_deleted,
-                        )
-                        self.infra_errors.append(message)
-                        print(message, file=sys.stderr)
-                        return []
-                    impacts.append((target, impact))
+            limit = min(_SEM_IMPACT_WORKERS, queried_count)
+            queued = iter(enumerate(targets))
+            results: dict[int, dict] = {}
+            failures: dict[int, dict] = {}
+            with ThreadPoolExecutor(max_workers=limit) as pool:
+                pending = {pool.submit(_query_target, targets[index]): index for index in range(limit)}
+                for _ in range(limit):
+                    next(queued)
+
+                while pending:
+                    done, _ = wait(pending, return_when=FIRST_COMPLETED)
+                    for future in done:
+                        index = pending.pop(future)
+                        impact = future.result()
+                        if impact.get("_status") or impact.get("_timed_out"):
+                            failures[index] = impact
+                        else:
+                            results[index] = {
+                                "impact": {"total": impact.get("impact", {}).get("total", 0)},
+                                "dependents": impact.get("dependents", [])[:5],
+                            }
+                    # Drain launched work for a deterministic diagnostic, but stop
+                    # replenishing the window the moment a failure is observed.
+                    if failures:
+                        continue
+                    for _ in range(limit - len(pending)):
+                        item = next(queued, None)
+                        if item is None:
+                            break
+                        index, target = item
+                        pending[pool.submit(_query_target, target)] = index
+
+            if failures:
+                index = min(failures)
+                impacts = [(targets[index], failures[index])]
+            else:
+                impacts = [(target, results[index]) for index, target in enumerate(targets)]
         else:
             impacts = []
 

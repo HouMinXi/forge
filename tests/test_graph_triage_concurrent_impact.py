@@ -5,6 +5,8 @@ from __future__ import annotations
 
 import threading
 import time
+from collections import Counter
+from concurrent.futures import wait as wait_for_futures
 from pathlib import Path
 from unittest.mock import patch
 
@@ -155,3 +157,54 @@ def test_concurrent_impact_any_failure_reports_impact_incomplete_deterministical
     assert runner.acquisition_outcome.skipped_deleted_count == 1
     assert "failFirst" in runner.acquisition_outcome.diagnostic
     assert len(runner.infra_errors) == 1
+
+
+def test_later_failure_stops_refill_while_first_query_is_blocked(tmp_path: Path) -> None:
+    entities = [
+        {
+            "entityName": f"fn{i}",
+            "entityId": f"src/a.ts::function::fn{i}",
+            "filePath": "src/a.ts",
+            "changeType": "modified",
+        }
+        for i in range(8)
+    ]
+    first_batch = threading.Barrier(4, timeout=5)
+    allow_peers_to_finish = threading.Event()
+    lock = threading.Lock()
+    started = []
+    wait_calls = 0
+
+    def fake_impact(name, *_args, **_kwargs):
+        with lock:
+            started.append(name)
+        if name in {"fn0", "fn1", "fn2", "fn3"}:
+            first_batch.wait()
+        if name == "fn1":
+            return {"_status": "execution_error", "_error": "probe failure"}
+        assert allow_peers_to_finish.wait(timeout=5)
+        return {"impact": {"total": 3}, "dependents": []}
+
+    def observed_wait(futures, *, return_when):
+        nonlocal wait_calls
+        wait_calls += 1
+        if wait_calls == 2:
+            # The coordinator saw fn1 fail while fn0 was still blocked.
+            assert len(futures) == 3
+            allow_peers_to_finish.set()
+        return wait_for_futures(futures, return_when=return_when)
+
+    runner = GraphTriageRunner()
+    outcome = SemAcquisition("completed", entities, capability=_ok_cap())
+    with (
+        patch("code_forge.graph_triage._run_sem", return_value=outcome),
+        patch("code_forge.graph_triage._get_sem_impact", side_effect=fake_impact),
+        patch("code_forge.graph_triage.wait", side_effect=observed_wait),
+    ):
+        assert runner._run_with_sem("diff", tmp_path) == []
+
+    assert Counter(started) == Counter(["fn0", "fn1", "fn2", "fn3"])
+    assert runner.acquisition_outcome is not None
+    assert runner.acquisition_outcome.status == "impact_incomplete"
+    assert runner.acquisition_outcome.impact_complete is False
+    assert "fn1" in runner.acquisition_outcome.diagnostic
