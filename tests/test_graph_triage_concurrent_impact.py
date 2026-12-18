@@ -24,11 +24,15 @@ def _ok_cap() -> SemCapability:
     return SemCapability(True, True, "modern", version="0.30.1")
 
 
+@pytest.mark.parametrize("flag", [None, "1"], ids=["default", "explicit"])
 def test_concurrent_impact_preserves_deterministic_order_and_bounds_workers(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, flag: str | None
 ) -> None:
     """Out-of-order completions still yield deterministic input order for ties."""
-    monkeypatch.setenv("FORGE_SEM_PARALLEL_IMPACT", "1")
+    if flag is None:
+        monkeypatch.delenv("FORGE_SEM_PARALLEL_IMPACT", raising=False)
+    else:
+        monkeypatch.setenv("FORGE_SEM_PARALLEL_IMPACT", flag)
     assert _SEM_IMPACT_WORKERS == 4
 
     entities = [
@@ -217,14 +221,11 @@ def test_later_failure_stops_refill_while_first_query_is_blocked(
     assert "fn1" in runner.acquisition_outcome.diagnostic
 
 
-@pytest.mark.parametrize("flag", [None, "0", "yes"], ids=["unset", "zero", "invalid"])
-def test_impact_without_explicit_opt_in_stops_at_first_failure(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, flag: str | None
+@pytest.mark.parametrize("flag", ["0", "", "yes"], ids=["zero", "blank", "invalid"])
+def test_serial_override_stops_at_first_failure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, flag: str
 ) -> None:
-    if flag is None:
-        monkeypatch.delenv("FORGE_SEM_PARALLEL_IMPACT", raising=False)
-    else:
-        monkeypatch.setenv("FORGE_SEM_PARALLEL_IMPACT", flag)
+    monkeypatch.setenv("FORGE_SEM_PARALLEL_IMPACT", flag)
 
     entities = [
         {"filePath": "src/a.ts", "entityName": f"fn{i}", "changeType": "modified"} for i in range(6)

@@ -815,7 +815,7 @@ class GraphTriageRunner:
             return _get_sem_impact(name, file_path, repo_root)
 
         ranked: list[dict] = []
-        parallel = os.environ.get("FORGE_SEM_PARALLEL_IMPACT") == "1"
+        parallel = os.environ.get("FORGE_SEM_PARALLEL_IMPACT", "1") == "1"
         impacts: Iterable[tuple[tuple[str, str, Optional[str], int, int], dict]]
         if not parallel or queried_count <= 1:
             # Keep the serial path lazy: the first failed lookup must prevent
