@@ -781,18 +781,18 @@ class GraphTriageRunner:
         # index for this repo.  Skip all remaining entities instead of
         # accumulating N x 15s hangs.
         ranked: list[dict] = []
+        targets = []
         skipped_deleted = 0
-        queried_count = 0
         for entity in entities:
-            name = entity.get("entityName", "")
-            if _is_unnamed(name):
+            if _is_unnamed(entity.get("entityName", "")):
                 continue
-
             if entity.get("changeType") == "deleted":
                 skipped_deleted += 1
-                continue
+            else:
+                targets.append(entity)
 
-            queried_count += 1
+        for entity in targets:
+            name = entity.get("entityName", "")
             file_path = entity.get("filePath", "")
             raw_entity_id = entity.get("entityId")
             entity_id = raw_entity_id if isinstance(raw_entity_id, str) and raw_entity_id else None
@@ -838,7 +838,7 @@ class GraphTriageRunner:
             )
             print("GraphTriageRunner: %s" % scope_note, file=sys.stderr)
 
-        if skipped_deleted > 0 and queried_count == 0:
+        if skipped_deleted > 0 and not targets:
             self.acquisition_outcome = replace(
                 outcome,
                 status="completed_empty",

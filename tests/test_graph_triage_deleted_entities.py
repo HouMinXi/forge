@@ -8,6 +8,8 @@ import subprocess
 from pathlib import Path
 from unittest.mock import patch
 
+import pytest
+
 from code_forge.graph_triage import (
     GraphTriageRunner,
     SemAcquisition,
@@ -137,7 +139,8 @@ def test_all_deleted_does_not_query_head_or_claim_complete(tmp_path: Path, capsy
     assert "HEAD" in captured.err
 
 
-def test_non_deleted_failure_still_marks_impact_incomplete(tmp_path: Path) -> None:
+@pytest.mark.parametrize("deleted_first", [True, False], ids=["deleted-first", "failure-first"])
+def test_non_deleted_failure_still_marks_impact_incomplete(tmp_path: Path, deleted_first: bool) -> None:
     """Query failure on a non-deleted entity must still fail closed as impact_incomplete."""
     del_id = "scripts/dev/responses-ws-proxy.mjs::variable::SESSION_TERMINAL_TURN_KEY"
     mod_id = "scripts/dev/responses-ws-proxy.mjs::class::ResponsesWsSession"
@@ -159,6 +162,8 @@ def test_non_deleted_failure_still_marks_impact_incomplete(tmp_path: Path) -> No
             "endLine": 1102,
         },
     ]
+    if not deleted_first:
+        entities.reverse()
     calls: list[list[str]] = []
 
     def fake_run(cmd, **_kwargs):
