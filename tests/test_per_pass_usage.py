@@ -662,7 +662,9 @@ def test_factory_native_duration_without_tokens(
         monkeypatch.setattr(transport_owner, transport_name, delayed_transport)
 
     real_invoke = invoke.llm_invoke
-    measurements = {role: [] for role in ROLES}
+    groups = ("first", "second") if grouped else (None,)
+    markers = {group: f"duration-fixture-group-{group}" for group in groups}
+    measurements = {}
     lock = threading.Lock()
 
     def observe_result(prompt, **kwargs):
@@ -680,15 +682,22 @@ def test_factory_native_duration_without_tokens(
             )
             if role in prompt
         )
+        group = next((group for group, marker in markers.items() if marker in prompt), None)
+        assert not grouped or group is not None
+        key = (group, ROLES[index])
         with lock:
-            measurements[ROLES[index]].append(result.duration_s)
+            assert key not in measurements
+            measurements[key] = result.duration_s
         return result
 
     monkeypatch.setattr(invoke, "llm_invoke", observe_result)
     if grouped:
         provider = build_grouped_l1_provider(
             "real",
-            [{"name": name, "resolved": resolved()} for name in ("first", "second")],
+            [
+                {"name": group, "resolved": resolved(), "split_context": markers[group]}
+                for group in groups
+            ],
             backend=backend,
             max_attempts=1,
         )
@@ -700,10 +709,10 @@ def test_factory_native_duration_without_tokens(
     cost = json.loads(path.read_text())["cost"]
     expected_count = 6 if grouped else 3
     assert len(cost["per_pass"]) == expected_count
-    assert all(len(values) == (2 if grouped else 1) for values in measurements.values())
+    assert set(measurements) == {(group, role) for group in groups for role in ROLES}
     for index, row in enumerate(cost["per_pass"]):
         role = ROLES[index % 3]
-        expected_duration = measurements[role][index // 3]
+        expected_duration = measurements[(groups[index // 3], role)]
         assert row["pass_name"] == role
         assert row["duration_s"] == expected_duration
         assert row["input"] is None and row["output"] is None and row["cached"] is None
@@ -717,7 +726,7 @@ def test_factory_native_duration_without_tokens(
         0,
     )
     if api_format == "cli":
-        assert cost["total_duration_s"] == sum(sum(values) for values in measurements.values())
+        assert cost["total_duration_s"] == pytest.approx(sum(measurements.values()))
     else:
         assert cost["total_duration_s"] > 0.0
 
