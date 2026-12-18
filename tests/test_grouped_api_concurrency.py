@@ -507,7 +507,155 @@ class SpyTimeoutCircuitBreaker(TimeoutCircuitBreaker):
         super().record_other_error()
 
 
+def _breaker_group_specs():
+    return [
+        {
+            "name": group,
+            "resolved": ResolvedReview(
+                [Path(f"{group}.c")], None, _c_file_diff(f"{group}.c", "int x;", "int y;"), "git"
+            ),
+            "post_image": "int x;\nint y;\n",
+            "split_context": f"breaker-fixture:{group}",
+        }
+        for group in ("alpha", "beta", "gamma")
+    ]
+
+
 class TestGroupedApiConcurrencyAcceptance:
+    def test_timeout_trip_returns_before_active_sibling_can_recover(self, monkeypatch):
+        monkeypatch.setenv("FORGE_MOCK_API_KEY", "mock-key")
+        monkeypatch.delenv("FORGE_L1_GROUP_CONCURRENCY", raising=False)
+        monkeypatch.delenv("FORGE_L1_SERIAL", raising=False)
+        beta_ready = threading.Event()
+        beta_arrived = threading.Barrier(3, action=beta_ready.set, timeout=8)
+        release_beta = threading.Event()
+        coordinator_done = threading.Event()
+        breaker_replayed = threading.Event()
+        errors = []
+        breaker_error = TimeoutBreaker("original timeout breaker failure")
+
+        class TripsOnTimeout(TimeoutCircuitBreaker):
+            def record_timeout(self):
+                breaker_replayed.set()
+                raise breaker_error
+
+        def responder(group, role, cause, _prompt):
+            if group == "beta" and cause == "initial":
+                beta_arrived.wait()
+                assert release_beta.wait(timeout=12)
+                if role == "qodo":
+                    return openai_raw_text('{"findings": [BROKEN_JSON]}')
+            return openai_ok({"findings": [], "code_excerpts": []})
+
+        native_invoke = llm_invoke.llm_invoke
+
+        def invoke(prompt, *args, **kwargs):
+            if "breaker-fixture:alpha" in prompt:
+                assert beta_ready.wait(timeout=8)
+                raise llm_invoke.LLMInvokeError("controlled timeout", is_timeout=True)
+            return native_invoke(prompt, *args, **kwargs)
+
+        monkeypatch.setattr(llm_invoke, "llm_invoke", invoke)
+        existing_threads = set(threading.enumerate())
+        with LocalMockOpenAIServer(responder) as server, install_exact_request_attribution():
+            backend = BackendConfig(
+                "local-mock",
+                "api",
+                "mock",
+                format="openai",
+                base_url=server.base_url,
+                api_key_env="FORGE_MOCK_API_KEY",
+                stream=False,
+                timeout_s=15,
+            )
+            provider = factories.build_grouped_l1_provider(
+                "auto",
+                _breaker_group_specs(),
+                backend=backend,
+                breaker=TripsOnTimeout(),
+                max_attempts=2,
+                initial_delay_s=0.01,
+            )
+
+            def coordinate():
+                try:
+                    provider()
+                except TimeoutBreaker as exc:
+                    errors.append(exc)
+                finally:
+                    coordinator_done.set()
+
+            coordinator = threading.Thread(target=coordinate, daemon=True)
+            coordinator.start()
+            try:
+                assert beta_ready.wait(timeout=8)
+                assert breaker_replayed.wait(timeout=8)
+                returned_before_beta = coordinator_done.wait(timeout=2)
+                gate_closed_before_beta = provider._last_send_gate.snapshot()["cancelled"]
+            finally:
+                release_beta.set()
+                coordinator.join(timeout=8)
+                for worker in set(threading.enumerate()) - existing_threads:
+                    if worker.name.startswith("forge-c1-"):
+                        worker.join(timeout=8)
+                        assert not worker.is_alive()
+
+            assert not coordinator.is_alive()
+            assert errors == [breaker_error]
+            assert returned_before_beta and gate_closed_before_beta
+            assert Counter((r["group"], r["cause"]) for r in server.records) == {("beta", "initial"): 3}
+            assert provider._last_send_gate.snapshot()["post_cancel_admissions"] == 0
+
+    def test_pretripped_truncation_preserves_serial_infra_without_sending(self, monkeypatch):
+        from code_forge.state import PassOutcome, derive_pass_outcomes
+
+        monkeypatch.setenv("FORGE_MOCK_API_KEY", "mock-key")
+        monkeypatch.delenv("FORGE_L1_SERIAL", raising=False)
+        results = []
+        with LocalMockOpenAIServer(
+            lambda *_: openai_ok({"findings": [], "code_excerpts": []})
+        ) as server:
+            backend = BackendConfig(
+                "local-mock",
+                "api",
+                "mock",
+                format="openai",
+                base_url=server.base_url,
+                api_key_env="FORGE_MOCK_API_KEY",
+                stream=False,
+            )
+            for concurrency in ("0", None):
+                if concurrency is None:
+                    monkeypatch.delenv("FORGE_L1_GROUP_CONCURRENCY")
+                else:
+                    monkeypatch.setenv("FORGE_L1_GROUP_CONCURRENCY", concurrency)
+                breaker = TruncationBreaker(threshold=1)
+                with pytest.raises(llm_invoke.TruncationBreakerError):
+                    breaker.record_truncation()
+                provider = factories.build_grouped_l1_provider(
+                    "auto",
+                    _breaker_group_specs(),
+                    backend=backend,
+                    continuation_breaker=breaker,
+                    max_attempts=1,
+                )
+                for _ in range(2):
+                    findings, excerpts, usage, _ = provider()
+                    assert not excerpts and (
+                        usage.input_tokens,
+                        usage.output_tokens,
+                        usage.cached_input_tokens,
+                    ) == (0, 0, 0)
+                    outcomes = derive_pass_outcomes(findings)
+                    assert outcomes == dict.fromkeys(
+                        ("qodo", "expert", "adversarial"), PassOutcome.ERROR
+                    )
+                    assert {row["kind"] for row in provider.host_captures} == {"truncated"}
+                    results.append([(f.id, f.source, f.description) for f in findings])
+                assert breaker.count == 1
+            assert server.records == []
+        assert len(results) == 4 and all(result == results[0] for result in results)
+
     def test_breaker_mutation_is_ordered_against_lease_seal(self):
         class CheckedTruncationBreaker(TruncationBreaker):
             def record_truncation(self):

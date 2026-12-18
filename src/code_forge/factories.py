@@ -1509,7 +1509,10 @@ def build_grouped_l1_provider(
             and len(providers) > 1
         )
 
-        if not parallel_groups:
+        # Let the normal provider classify a pre-tripped breaker for every
+        # pass without a send. Skipping all groups would look like clean L1.
+        pretripped = getattr(caller_continuation_breaker, "tripped", False)
+        if not parallel_groups or pretripped:
             send_gate = _InvocationSendGate()
             call._last_send_gate = send_gate
             serial_lease = (
@@ -1608,7 +1611,6 @@ def build_grouped_l1_provider(
             next_to_submit = 0
             folded_cursor = 0
             stop_latch = False
-            escaping_exc: BaseException | None = None
 
             def _replenish() -> None:
                 nonlocal inflight_count, next_to_submit, stop_latch
@@ -1619,8 +1621,12 @@ def build_grouped_l1_provider(
                     and inflight_count < _MAX_CONCURRENT_API_GROUPS
                     and next_to_submit < folded_cursor + _MAX_CONCURRENT_API_GROUPS
                 ):
-                    if caller_continuation_breaker is not None and getattr(
-                        caller_continuation_breaker, "tripped", False
+                    # If it tripped since the entry check, still run the
+                    # first provider's no-send failure classification.
+                    if (
+                        next_to_submit
+                        and caller_continuation_breaker is not None
+                        and getattr(caller_continuation_breaker, "tripped", False)
                     ):
                         stop_latch = True
                         break
@@ -1642,21 +1648,18 @@ def build_grouped_l1_provider(
                     if kind == "err":
                         stop_latch = True
 
-                    while escaping_exc is None and folded_cursor in outcomes:
+                    while folded_cursor in outcomes:
                         o_kind, o_payload = outcomes[folded_cursor]
+                        # Once the fatal outcome is selected in declaration
+                        # order, unwind now. Waiting on siblings would leave
+                        # their retry/correction sends open.
                         if o_kind == "err":
-                            escaping_exc = o_payload  # type: ignore[assignment]
-                            stop_latch = True
-                            break
+                            assert isinstance(o_payload, BaseException)
+                            raise o_payload
                         lease = group_leases[folded_cursor]
                         if lease is not None and caller_breaker is not None:
-                            try:
-                                for method_name in lease.pop_events():
-                                    getattr(caller_breaker, method_name)()
-                            except BaseException as b_exc:  # noqa: BLE001
-                                escaping_exc = b_exc
-                                stop_latch = True
-                                break
+                            for method_name in lease.pop_events():
+                                getattr(caller_breaker, method_name)()
                         scope, provider = providers[folded_cursor]
                         _fold_group_into_call(
                             call,
@@ -1678,8 +1681,8 @@ def build_grouped_l1_provider(
 
                     _replenish()
             finally:
-                cancel_flag.set()
                 send_gate.cancel()
+                cancel_flag.set()
                 for lease in group_leases:
                     if lease is not None:
                         lease.seal()
@@ -1688,8 +1691,6 @@ def build_grouped_l1_provider(
                 for _ in workers:
                     work_q.put(None)
 
-            if escaping_exc is not None:
-                raise escaping_exc
             totals[3] = time.monotonic() - _t0
 
         # C3 rule 2g: a grouped review never reports a response count, so
