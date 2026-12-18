@@ -16,6 +16,7 @@ Per-round flow (STATE-08 ordering):
 
 from __future__ import annotations
 
+import copy
 import hashlib
 import json
 import re
@@ -1034,6 +1035,9 @@ class StateMachine:
     # (--test-config-root / FORGE_TEST_CONFIG_ROOT); None means self.cwd.
     test_config_root: Path | None = field(default=None, kw_only=True)
     recovery_parent: Path | None = field(default=None, kw_only=True)
+    # C2-2 opt-in in-run clean-round L2 snapshot reuse (default OFF).
+    l2_clean_round_snapshot_reuse: bool = field(default=False, kw_only=True)
+    _l2_snapshot_cache: object | None = field(default=None, init=False, repr=False)
     _state: State = field(default_factory=State, init=False)
 
     @property
@@ -1084,6 +1088,7 @@ class StateMachine:
         source review/subject/guard, the written and clean receipt cycle windows, and
         `_state_of_last_run`). `_state` is not reset here; `_maybe_load_prior_state` decides it.
         """
+        self._l2_snapshot_cache = None
         # Current-run execution failure, not inferred from persisted diagnostics.
         # LOCAL credit/receipt policy does not consume this CI-only latch.
         self._l0_failed = False
@@ -3756,6 +3761,42 @@ class StateMachine:
             )
         )
 
+    def _l2_snapshot_pre_l2_clean(self) -> bool:
+        if self.mode is not Mode.LOCAL:
+            return False
+        if (
+            bool(getattr(self, "_l0_failed", False))
+            or bool(getattr(self, "_acquisition_markers", ()))
+            or bool(getattr(self, "_falsify_failed_findings", ()))
+            or bool(getattr(self, "_last_receipt_write_errors", ()))
+            or self._state.rounds_with_falsify_infra > 0
+            or self._state.rounds_with_evidence_incomplete > 0
+            or self._state.rounds_with_mutation_infra > 0
+        ):
+            return False
+        for phase_name in ("l0", "rulepack", "l1"):
+            for f in self._phase_findings.get(phase_name) or ():
+                if f.disposition in (Disposition.CONFIRMED, Disposition.UNCERTAIN):
+                    return False
+        return True
+
+    def _l2_snapshot_prior_round_settled_clean(self, origin_round: int) -> bool:
+        rh = self._state.round_history
+        if not rh or self._state.consecutive_clean_rounds < 1:
+            return False
+        for row in reversed(rh):
+            if isinstance(row, dict) and row.get("round") == origin_round:
+                if row.get("fixpoint") != "CLEAN":
+                    return False
+                if "clean_credit_action" in row:
+                    return row.get("clean_credit_action") == "earned"
+                return (
+                    not self._host_receipt_active()
+                    and isinstance(row.get("clean_rounds_after"), int)
+                    and row["clean_rounds_after"] >= 1
+                )
+        return False
+
     def _run_l2_phase(self) -> list[StateFinding]:
         """L2 mutation phase. Runs after L1.
 
@@ -3776,6 +3817,69 @@ class StateMachine:
             # reporting a clean L2 over an unmeasured scope.
             progress.emit("mutation: static INDEX review does not measure mutations")
             return []
+        snap_before = None
+        reuse_active = False
+        round_idx = int(
+            self._host_attempt_round
+            if getattr(self, "_host_attempt_round", None) is not None
+            else len(self._state.round_history)
+        )
+        if self.l2_clean_round_snapshot_reuse:
+            from .l2_snapshot_reuse import InRunL2SnapshotCache, capture_l2_snapshot_binding
+
+            if self._l2_snapshot_pre_l2_clean():
+                reuse_active = True
+                cached = self._l2_snapshot_cache
+                has_active_cache = isinstance(
+                    cached, InRunL2SnapshotCache
+                ) and self._l2_snapshot_prior_round_settled_clean(cached.origin_round)
+                if cached is not None and not has_active_cache:
+                    self._l2_snapshot_cache = None
+                    cached = None
+                snap_before = capture_l2_snapshot_binding(self)
+                if snap_before is None:
+                    # Fail-closed: cannot prove complete input binding -> real run.
+                    self._l2_snapshot_cache = None
+                elif (
+                    isinstance(cached, InRunL2SnapshotCache)
+                    and snap_before["snapshot_digest"] == cached.snapshot_digest
+                ):
+                    self._capture_mutation_review_source()
+                    source_ok = mutation_source_guard_matches(
+                        self._mutation_source_guard, source_root=self._source_root()
+                    )
+                    context = mutation_review_context(
+                        source_root=self._source_root(),
+                        base_sha=self.resolved_review.base_sha,
+                        head_sha=self.resolved_review.head_sha,
+                        git_diff=self.resolved_review.git_diff,
+                    )
+                    decoded_hit = (
+                        decode_mutation_survivor_details(
+                            cached.clone_carrier(),
+                            review_context=context,
+                            include_timeout_diagnostics=True,
+                        )
+                        if source_ok and context is not None
+                        else None
+                    )
+                    if decoded_hit is not None and not any(
+                        f.id.startswith("mutation-timeout-") for f in decoded_hit
+                    ):
+                        self._l2_last_materialization = {
+                            "reused": True,
+                            "materialized_file_count": 0,
+                            "materialize_ms": 0.0,
+                            "snapshot_digest_prefix": snap_before["snapshot_digest"][:16],
+                        }
+                        self._mutation_measurement_eligible = True
+                        return decoded_hit
+                    # Fail-closed fallback on carrier/source re-verification failure.
+                    self._l2_snapshot_cache = None
+                else:
+                    self._l2_snapshot_cache = None
+            else:
+                self._l2_snapshot_cache = None
         source_before = False
         if self.mode in (Mode.LOCAL, Mode.CI):
             self._capture_mutation_review_source()
@@ -3869,6 +3973,37 @@ class StateMachine:
             memory_limit_bytes = None
             skip_globs = include_globs = None
 
+        self._l2_last_materialization = None
+        if reuse_active and snap_before is not None and needs_baseline and native:
+            import shutil as _shutil
+            import tempfile as _tempfile
+            import time as _time
+            from .l2_snapshot_reuse import materialize_working_subset
+
+            _mat_dir = Path(_tempfile.mkdtemp(prefix="forge_l2_mat_"))
+            try:
+                _t_mat = _time.monotonic()
+                _mat_hashes = materialize_working_subset(
+                    self._source_root(),
+                    snap_before.get("admitted_paths") or [],
+                    _mat_dir,
+                )
+                self._l2_last_materialization = {
+                    "reused": False,
+                    "materialized_file_count": len(_mat_hashes),
+                    "materialize_ms": round((_time.monotonic() - _t_mat) * 1000.0, 2),
+                    "snapshot_digest_prefix": snap_before["snapshot_digest"][:16],
+                }
+            except Exception:  # noqa: BLE001 - fail-closed on materialization error
+                self._l2_snapshot_cache = None
+                self._l2_last_materialization = {
+                    "reused": False,
+                    "materialized_file_count": 0,
+                    "materialize_ms": 0.0,
+                    "error": "materialization_failed",
+                }
+            finally:
+                _shutil.rmtree(_mat_dir, ignore_errors=True)
         if needs_baseline:
             progress.emit("mutation: running baseline")
         else:
@@ -3920,6 +4055,36 @@ class StateMachine:
                     notes = [f for f in decoded if f.id.startswith("mutation-timeout-")]
                     self._mutation_timeout_objects = {id(f) for f in notes}
                     l2_findings.extend(notes)
+                    if reuse_active and snap_before is not None:
+                        from .l2_snapshot_reuse import (
+                            InRunL2SnapshotCache,
+                            capture_l2_snapshot_binding,
+                        )
+
+                        inv_values = set((carrier.get("inventory") or {}).values())
+                        snap_after = capture_l2_snapshot_binding(self)
+                        if (
+                            "timeout" not in inv_values
+                            and len(self._mutation_timeout_objects) == 0
+                            and carrier.get("status") == "done"
+                            and carrier.get("completed_measurement") is True
+                            and carrier.get("baseline_passed") is True
+                            and not l2_infra
+                            and carrier.get("infra_errors") == []
+                            and carrier.get("skipped") == []
+                            and self._l2_infra_error is None
+                            and not self._mutation_bound_failure
+                            and snap_after is not None
+                            and snap_before["snapshot_digest"] == snap_after["snapshot_digest"]
+                        ):
+                            self._l2_snapshot_cache = InRunL2SnapshotCache(
+                                origin_round=round_idx,
+                                snapshot_digest=snap_after["snapshot_digest"],
+                                components=dict(snap_after["components"]),
+                                carrier=copy.deepcopy(carrier),
+                            )
+                        else:
+                            self._l2_snapshot_cache = None
                 else:
                     kind = _clean_mutation_skip_kind(
                         l2_findings,
