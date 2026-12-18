@@ -109,6 +109,8 @@ class SemAcquisition:
     diagnostic: str = ""
     capability: Optional[SemCapability] = None
     impact_complete: Optional[bool] = None
+    skipped_deleted_count: int = 0
+    scope_note: str = ""
 
     @property
     def completed(self) -> bool:
@@ -771,11 +773,18 @@ class GraphTriageRunner:
         # index for this repo.  Skip all remaining entities instead of
         # accumulating N x 15s hangs.
         ranked: list[dict] = []
+        skipped_deleted = 0
+        queried_count = 0
         for entity in entities:
             name = entity.get("entityName", "")
             if _is_unnamed(name):
                 continue
 
+            if entity.get("changeType") == "deleted":
+                skipped_deleted += 1
+                continue
+
+            queried_count += 1
             file_path = entity.get("filePath", "")
             raw_entity_id = entity.get("entityId")
             entity_id = (
@@ -794,7 +803,11 @@ class GraphTriageRunner:
                 detail = impact.get("_error", "sem impact timed out")
                 message = "GraphTriageRunner: incomplete impact for %r: %s" % (name, detail)
                 self.acquisition_outcome = replace(
-                    outcome, status="impact_incomplete", diagnostic=message, impact_complete=False
+                    outcome,
+                    status="impact_incomplete",
+                    diagnostic=message,
+                    impact_complete=False,
+                    skipped_deleted_count=skipped_deleted,
                 )
                 self.infra_errors.append(message)
                 print(message, file=sys.stderr)
@@ -816,10 +829,39 @@ class GraphTriageRunner:
                 }
             )
 
+        scope_note = ""
+        if skipped_deleted > 0:
+            scope_note = (
+                "影响表只覆盖 HEAD 中仍存在的实体（已跳过 %d 个 deleted 实体，base 图谱另开任务）"
+                % skipped_deleted
+            )
+            print("GraphTriageRunner: %s" % scope_note, file=sys.stderr)
+
+        if skipped_deleted > 0 and queried_count == 0:
+            self.acquisition_outcome = replace(
+                outcome,
+                status="completed_empty",
+                diagnostic=scope_note,
+                impact_complete=False,
+                skipped_deleted_count=skipped_deleted,
+                scope_note=scope_note,
+            )
+            self._cached_findings = []
+            return []
+
         # Sort descending by impact total.
         ranked.sort(key=lambda e: e.get("total", 0), reverse=True)
         findings = _build_findings(ranked, "sem")
-        self.acquisition_outcome = replace(outcome, impact_complete=True)
+        if skipped_deleted > 0:
+            self.acquisition_outcome = replace(
+                outcome,
+                impact_complete=True,
+                diagnostic=scope_note,
+                skipped_deleted_count=skipped_deleted,
+                scope_note=scope_note,
+            )
+        else:
+            self.acquisition_outcome = replace(outcome, impact_complete=True)
         self._cached_findings = findings
         return findings
 
