@@ -8,11 +8,14 @@ import subprocess
 from pathlib import Path
 from unittest.mock import patch
 
+import pytest
+
 from code_forge.graph_triage import (
     GraphTriageRunner,
     SemAcquisition,
     SemCapability,
     _get_sem_impact,
+    _run_sem,
 )
 
 
@@ -32,7 +35,9 @@ def _completed_proc(payload: dict) -> subprocess.CompletedProcess[str]:
 def test_same_file_same_name_entities_resolve_via_entity_id(tmp_path: Path) -> None:
     """TS property/getter and duplicate Markdown headings query by exact entityId."""
     prop_id = "src/lib/db/adapters/bunSqliteAdapter.ts::interface::BunSqliteDatabaseLike::inTransaction"
-    getter_id = "src/lib/db/adapters/bunSqliteAdapter.ts::function::createBunSqliteAdapter::inTransaction"
+    getter_id = (
+        "src/lib/db/adapters/bunSqliteAdapter.ts::function::createBunSqliteAdapter::inTransaction"
+    )
     h1_id = "CHANGELOG.md::heading::Release by the numbers@L101"
     h2_id = "CHANGELOG.md::heading::Release by the numbers@L1441"
 
@@ -67,7 +72,10 @@ def test_same_file_same_name_entities_resolve_via_entity_id(tmp_path: Path) -> N
         },
     ]
     responses = {
-        prop_id: {"impact": {"total": 2}, "dependents": [{"entityId": "dep::a"}, {"entityId": "dep::b"}]},
+        prop_id: {
+            "impact": {"total": 2},
+            "dependents": [{"entityId": "dep::a"}, {"entityId": "dep::b"}],
+        },
         getter_id: {"impact": {"total": 5}, "dependents": [{"entityId": f"dep::{i}"} for i in range(5)]},
         h1_id: {"impact": {"total": 0}, "dependents": []},
         h2_id: {"impact": {"total": 1}, "dependents": [{"entityId": "dep::doc"}]},
@@ -181,3 +189,15 @@ def test_entity_id_timeout_does_not_fallback_or_report_zero(tmp_path: Path) -> N
     assert calls == [["sem", "impact", "--entity-id", eid, "--json"]]
     assert res.get("_timed_out") is True
     assert res.get("_status") == "timeout"
+
+
+@pytest.mark.parametrize("value", [None, 37, "", " "])
+def test_present_malformed_id_is_not_legacy_fallback(tmp_path: Path, value: object) -> None:
+    payload = {"changes": [{"filePath": "src/item.py", "entityName": "item", "entityId": value}]}
+    with (
+        patch("code_forge.graph_triage._sem_capability", return_value=_ok_cap()),
+        patch("code_forge.graph_triage.subprocess.run", return_value=_completed_proc(payload)),
+    ):
+        outcome = _run_sem("diff", tmp_path)
+    assert outcome.status == "schema_error"
+    assert "entityId" in outcome.diagnostic

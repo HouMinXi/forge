@@ -295,6 +295,14 @@ def _run_sem(diff_text: str, repo_root: Path) -> SemAcquisition:
                         diagnostic="sem entity %d has invalid %s" % (index, key),
                         capability=capability,
                     )
+            if "entityId" in entity and (
+                not isinstance(entity["entityId"], str) or not entity["entityId"].strip()
+            ):
+                return SemAcquisition(
+                    "schema_error",
+                    diagnostic="sem entity %d requires a nonempty entityId" % index,
+                    capability=capability,
+                )
             for key in ("startLine", "endLine"):
                 value = entity.get(key)
                 if value is not None and (type(value) is not int or value < 0):
@@ -787,15 +795,9 @@ class GraphTriageRunner:
             queried_count += 1
             file_path = entity.get("filePath", "")
             raw_entity_id = entity.get("entityId")
-            entity_id = (
-                raw_entity_id
-                if isinstance(raw_entity_id, str) and raw_entity_id
-                else None
-            )
+            entity_id = raw_entity_id if isinstance(raw_entity_id, str) and raw_entity_id else None
             if entity_id:
-                impact = _get_sem_impact(
-                    name, file_path, repo_root, entity_id=entity_id
-                )
+                impact = _get_sem_impact(name, file_path, repo_root, entity_id=entity_id)
             else:
                 impact = _get_sem_impact(name, file_path, repo_root)
 
@@ -832,8 +834,7 @@ class GraphTriageRunner:
         scope_note = ""
         if skipped_deleted > 0:
             scope_note = (
-                "影响表只覆盖 HEAD 中仍存在的实体（已跳过 %d 个 deleted 实体，base 图谱另开任务）"
-                % skipped_deleted
+                "Impact covers HEAD entities only (%d deleted entities skipped)." % skipped_deleted
             )
             print("GraphTriageRunner: %s" % scope_note, file=sys.stderr)
 
