@@ -1038,6 +1038,7 @@ class StateMachine:
     # C2-2 opt-in in-run clean-round L2 snapshot reuse (default OFF).
     l2_clean_round_snapshot_reuse: bool = field(default=False, kw_only=True)
     _l2_snapshot_cache: object | None = field(default=None, init=False, repr=False)
+    _l2_snapshot_events: list[dict] = field(default_factory=list, init=False, repr=False)
     _state: State = field(default_factory=State, init=False)
 
     @property
@@ -1089,6 +1090,8 @@ class StateMachine:
         `_state_of_last_run`). `_state` is not reset here; `_maybe_load_prior_state` decides it.
         """
         self._l2_snapshot_cache = None
+        self._l2_snapshot_events = []
+        self._l2_last_materialization = None
         # Current-run execution failure, not inferred from persisted diagnostics.
         # LOCAL credit/receipt policy does not consume this CI-only latch.
         self._l0_failed = False
@@ -3872,6 +3875,22 @@ class StateMachine:
                             "materialize_ms": 0.0,
                             "snapshot_digest_prefix": snap_before["snapshot_digest"][:16],
                         }
+                        self._l2_snapshot_events.append(
+                            {
+                                "round": round_idx,
+                                "reuse_active": True,
+                                "cache_hit": True,
+                                "isolated_attempted": False,
+                                "isolated_ok": False,
+                                "results_parity_ok": True,
+                                "child_cleanup_confirmed": True,
+                                "fallback_to_host": False,
+                                "native_receipt_valid": True,
+                                "cache_written": False,
+                                "dirs_alive_at_validation": False,
+                                "dirs_removed_after_validation": True,
+                            }
+                        )
                         self._mutation_measurement_eligible = True
                         return decoded_hit
                     # Fail-closed fallback on carrier/source re-verification failure.
@@ -3974,19 +3993,34 @@ class StateMachine:
             skip_globs = include_globs = None
 
         self._l2_last_materialization = None
+        _iso_mat_dir: Path | None = None
+        _iso_empty_root: Path | None = None
+        _use_bwrap_iso = False
+        _iso_attempted = False
+        _iso_proc_ok = False
+        _iso_results_parity_ok = False
+        _iso_cleanup_confirmed = True
+        _fallback_to_host = False
+        _native_receipt_valid = False
+        _cache_written = False
+        _dirs_alive_at_validation = False
         if reuse_active and snap_before is not None and needs_baseline and native:
             import shutil as _shutil
             import tempfile as _tempfile
             import time as _time
-            from .l2_snapshot_reuse import materialize_working_subset
+            from .l2_snapshot_reuse import materialize_working_subset, run_mutation_isolated_bwrap
 
-            _mat_dir = Path(_tempfile.mkdtemp(prefix="forge_l2_mat_"))
+            _admitted = snap_before.get("admitted_paths")
+            _iso_mat_dir = Path(_tempfile.mkdtemp(prefix="forge_l2_mat_"))
+            _iso_empty_root = Path(_tempfile.mkdtemp(prefix="forge_l2_root_"))
             try:
+                if not isinstance(_admitted, list) or not _admitted or not baseline_cmd:
+                    raise ValueError("admitted_paths or baseline_cmd missing for isolated L2")
                 _t_mat = _time.monotonic()
                 _mat_hashes = materialize_working_subset(
                     self._source_root(),
-                    snap_before.get("admitted_paths") or [],
-                    _mat_dir,
+                    _admitted,
+                    _iso_mat_dir,
                 )
                 self._l2_last_materialization = {
                     "reused": False,
@@ -3994,16 +4028,22 @@ class StateMachine:
                     "materialize_ms": round((_time.monotonic() - _t_mat) * 1000.0, 2),
                     "snapshot_digest_prefix": snap_before["snapshot_digest"][:16],
                 }
+                # Reuse outer `native` decision (canonical `run_mutation` or
+                # factory `partial(run_mutation, cwd=source_root)`).
+                _use_bwrap_iso = True
             except Exception:  # noqa: BLE001 - fail-closed on materialization error
                 self._l2_snapshot_cache = None
+                _fallback_to_host = True
                 self._l2_last_materialization = {
                     "reused": False,
                     "materialized_file_count": 0,
                     "materialize_ms": 0.0,
                     "error": "materialization_failed",
                 }
-            finally:
-                _shutil.rmtree(_mat_dir, ignore_errors=True)
+                _shutil.rmtree(_iso_mat_dir, ignore_errors=True)
+                _shutil.rmtree(_iso_empty_root, ignore_errors=True)
+                _iso_mat_dir = None
+                _iso_empty_root = None
         if needs_baseline:
             progress.emit("mutation: running baseline")
         else:
@@ -4014,167 +4054,283 @@ class StateMachine:
         if self.l2_runner is run_mutation:
             proof_kwargs["cwd"] = self._source_root()
         try:
-            l2_findings, l2_infra = self.l2_runner(
-                diff_files,
-                baseline_cmd,
-                baseline_timeout=baseline_timeout,
-                **({"also_copy": also_copy} if also_copy is not None else {}),
-                **({"timeout": mutation_timeout} if mutation_timeout is not None else {}),
-                **({"max_children": max_children} if max_children is not None else {}),
-                **({"memory_limit_bytes": memory_limit_bytes} if memory_limit_bytes is not None else {}),
-                **proof_kwargs,
-            )
-            self._state.infra_errors.extend(l2_infra)
-            source_after = native and mutation_source_guard_matches(
-                self._mutation_source_guard,
-                source_root=self._source_root(),
-            )
-            decoded = None
-            if native:
-                context = mutation_review_context(
-                    source_root=self._source_root(),
-                    base_sha=self.resolved_review.base_sha,
-                    head_sha=self.resolved_review.head_sha,
-                    git_diff=self.resolved_review.git_diff,
-                )
-                carrier = _mutation_outcome(l2_findings, l2_infra, evidence, review_context=context)
-                if source_before and source_after:
-                    decoded = decode_mutation_survivor_details(
-                        carrier,
-                        review_context=context,
-                        include_timeout_diagnostics=True,
-                    )
-                # Raw producer notes may precede a late cleanup failure. They
-                # grant no diagnostic authority until the whole carrier passes.
-                l2_findings = [
-                    f
-                    for f in l2_findings
-                    if not (f.source == "MUTANT" and f.id.startswith("mutation-timeout-"))
-                ]
-                if decoded is not None:
-                    notes = [f for f in decoded if f.id.startswith("mutation-timeout-")]
-                    self._mutation_timeout_objects = {id(f) for f in notes}
-                    l2_findings.extend(notes)
-                    if reuse_active and snap_before is not None:
-                        from .l2_snapshot_reuse import (
-                            InRunL2SnapshotCache,
-                            capture_l2_snapshot_binding,
-                        )
+            try:
+                _call_kwargs = {
+                    "baseline_timeout": baseline_timeout,
+                    **({"also_copy": also_copy} if also_copy is not None else {}),
+                    **({"timeout": mutation_timeout} if mutation_timeout is not None else {}),
+                    **({"max_children": max_children} if max_children is not None else {}),
+                    **({"memory_limit_bytes": memory_limit_bytes} if memory_limit_bytes is not None else {}),
+                    **proof_kwargs,
+                }
+                if _use_bwrap_iso and _iso_mat_dir is not None and _iso_empty_root is not None:
+                    import shutil as _shutil_which
 
-                        inv_values = set((carrier.get("inventory") or {}).values())
-                        snap_after = capture_l2_snapshot_binding(self)
-                        if (
-                            "timeout" not in inv_values
-                            and len(self._mutation_timeout_objects) == 0
-                            and carrier.get("status") == "done"
-                            and carrier.get("completed_measurement") is True
-                            and carrier.get("baseline_passed") is True
-                            and not l2_infra
-                            and carrier.get("infra_errors") == []
-                            and carrier.get("skipped") == []
-                            and self._l2_infra_error is None
-                            and not self._mutation_bound_failure
-                            and snap_after is not None
-                            and snap_before["snapshot_digest"] == snap_after["snapshot_digest"]
-                        ):
-                            self._l2_snapshot_cache = InRunL2SnapshotCache(
-                                origin_round=round_idx,
-                                snapshot_digest=snap_after["snapshot_digest"],
-                                components=dict(snap_after["components"]),
-                                carrier=copy.deepcopy(carrier),
+                    _iso_attempted = True
+                    _cmd0_raw = baseline_cmd[0]
+                    _cmd0_resolved = (
+                        _cmd0_raw
+                        if ("/" in _cmd0_raw or "\\" in _cmd0_raw)
+                        else (_shutil_which.which(_cmd0_raw) or _cmd0_raw)
+                    )
+                    _target_venv = Path(_cmd0_resolved).parent.resolve().parent
+                    _forge_venv = Path(sys.executable).parent.resolve().parent
+                    _forge_src = Path(__file__).resolve().parent.parent
+                    l2_findings, l2_infra, _bwrap_meta = run_mutation_isolated_bwrap(
+                        run_id=f"l2-{snap_before['snapshot_digest'][:12]}",
+                        empty_root=_iso_empty_root,
+                        workspace_host=_iso_mat_dir,
+                        target_venv_dir=_target_venv,
+                        forge_venv_dir=_forge_venv,
+                        forge_src_dir=_forge_src,
+                        diff_files=diff_files,
+                        baseline_cmd=baseline_cmd,
+                        mutation_kwargs=_call_kwargs,
+                        evidence_out=evidence,
+                    )
+                    _iso_cleanup_confirmed = bool(_bwrap_meta.get("child_cleanup_confirmed", False))
+                    _iso_proc_ok = bool(_bwrap_meta.get("isolated_ok", False))
+                    _iso_results_parity_ok = bool(_bwrap_meta.get("results_parity_ok", False))
+                    if self._l2_last_materialization is not None:
+                        self._l2_last_materialization.update(_bwrap_meta)
+                    if not _iso_proc_ok:
+                        # Isolated execution failed to launch/exit cleanly: only fall back to host
+                        # AFTER isolated process & child cleanup is confirmed; never cache fallback.
+                        self._l2_snapshot_cache = None
+                        evidence.clear()
+                        if not _iso_cleanup_confirmed:
+                            l2_findings = []
+                            l2_infra = [
+                                "L2: isolated bwrap children did not confirm exit; refusing host fallback"
+                            ]
+                        else:
+                            _fallback_to_host = True
+                            l2_findings, l2_infra = self.l2_runner(
+                                diff_files,
+                                baseline_cmd,
+                                **_call_kwargs,
                             )
+                else:
+                    if reuse_active and snap_before is not None and needs_baseline and native:
+                        _fallback_to_host = True
+                    l2_findings, l2_infra = self.l2_runner(
+                        diff_files,
+                        baseline_cmd,
+                        **_call_kwargs,
+                    )
+                self._state.infra_errors.extend(l2_infra)
+                source_after = native and mutation_source_guard_matches(
+                    self._mutation_source_guard,
+                    source_root=self._source_root(),
+                )
+                decoded = None
+                if native:
+                    context = mutation_review_context(
+                        source_root=self._source_root(),
+                        base_sha=self.resolved_review.base_sha,
+                        head_sha=self.resolved_review.head_sha,
+                        git_diff=self.resolved_review.git_diff,
+                    )
+                    carrier = _mutation_outcome(l2_findings, l2_infra, evidence, review_context=context)
+                    if source_before and source_after:
+                        decoded = decode_mutation_survivor_details(
+                            carrier,
+                            review_context=context,
+                            include_timeout_diagnostics=True,
+                        )
+                    # Process exit 0 is not measurement success: if independent
+                    # `mutmut results --all true` parity failed, revoke native receipt validity.
+                    if _iso_attempted and _iso_proc_ok and not _iso_results_parity_ok:
+                        decoded = None
+                    _native_receipt_valid = decoded is not None
+                    if _iso_mat_dir is not None and _iso_empty_root is not None:
+                        _dirs_alive_at_validation = _iso_mat_dir.is_dir() and _iso_empty_root.is_dir()
+                    # Raw producer notes may precede a late cleanup failure. They
+                    # grant no diagnostic authority until the whole carrier passes.
+                    l2_findings = [
+                        f
+                        for f in l2_findings
+                        if not (f.source == "MUTANT" and f.id.startswith("mutation-timeout-"))
+                    ]
+                    if decoded is not None:
+                        notes = [f for f in decoded if f.id.startswith("mutation-timeout-")]
+                        self._mutation_timeout_objects = {id(f) for f in notes}
+                        l2_findings.extend(notes)
+                        if (
+                            reuse_active
+                            and snap_before is not None
+                            and _iso_attempted
+                            and _iso_proc_ok
+                            and _iso_results_parity_ok
+                            and _iso_cleanup_confirmed
+                            and not _fallback_to_host
+                        ):
+                            from .l2_snapshot_reuse import (
+                                InRunL2SnapshotCache,
+                                capture_l2_snapshot_binding,
+                            )
+
+                            inv_values = set((carrier.get("inventory") or {}).values())
+                            snap_after = capture_l2_snapshot_binding(self)
+                            if (
+                                "timeout" not in inv_values
+                                and len(self._mutation_timeout_objects) == 0
+                                and carrier.get("status") == "done"
+                                and carrier.get("completed_measurement") is True
+                                and carrier.get("baseline_passed") is True
+                                and not l2_infra
+                                and carrier.get("infra_errors") == []
+                                and carrier.get("skipped") == []
+                                and self._l2_infra_error is None
+                                and not self._mutation_bound_failure
+                                and snap_after is not None
+                                and snap_before["snapshot_digest"] == snap_after["snapshot_digest"]
+                            ):
+                                self._l2_snapshot_cache = InRunL2SnapshotCache(
+                                    origin_round=round_idx,
+                                    snapshot_digest=snap_after["snapshot_digest"],
+                                    components=dict(snap_after["components"]),
+                                    carrier=copy.deepcopy(carrier),
+                                )
+                                _cache_written = True
+                            else:
+                                self._l2_snapshot_cache = None
                         else:
                             self._l2_snapshot_cache = None
-                else:
-                    kind = _clean_mutation_skip_kind(
-                        l2_findings,
-                        l2_infra,
-                        evidence,
-                        source_unchanged=_source_guard_state(
-                            self.resolved_review.target_kind, source_before, source_after
-                        ),
-                        diff_paths=self._review_diff_paths(),
-                        has_subject_tree=self.resolved_review.subject_tree is not None,
-                    )
-                    if kind is None:
-                        self._mutation_bound_failure = True
-                        linked = _symlinked_files(diff_files, self._source_root())
-                        orphan = _workspace_orphan_message(evidence, l2_infra)
-                        if orphan is not None:
-                            # #136: name the orphan and its manual recovery; the
-                            # local loop stops after this round instead of
-                            # tier-resetting until the round cap.
-                            self._mutation_workspace_blocker = orphan
-                            self._state.infra_errors.append("L2: mutation not measured: " + orphan)
-                        elif linked:
-                            # #132 P3: fail closed, but name the real cause.
-                            prefix = "CI" if self.mode == Mode.CI else "L2"
-                            self._state.infra_errors.append(
-                                f"{prefix}: mutation not measured: symlinked files are not measured: "
-                                + ", ".join(linked)
-                            )
-                        else:
-                            skips = ",".join(
-                                sorted(
-                                    {
-                                        str(f.fingerprint)
-                                        for f in l2_findings
-                                        if f.fingerprint and f.id == "MUTATION_SKIPPED"
-                                    }
+                    else:
+                        self._l2_snapshot_cache = None
+                        kind = _clean_mutation_skip_kind(
+                            l2_findings,
+                            l2_infra,
+                            evidence,
+                            source_unchanged=_source_guard_state(
+                                self.resolved_review.target_kind, source_before, source_after
+                            ),
+                            diff_paths=self._review_diff_paths(),
+                            has_subject_tree=self.resolved_review.subject_tree is not None,
+                        )
+                        if kind is None:
+                            self._mutation_bound_failure = True
+                            linked = _symlinked_files(diff_files, self._source_root())
+                            orphan = _workspace_orphan_message(evidence, l2_infra)
+                            if orphan is not None:
+                                # #136: name the orphan and its manual recovery; the
+                                # local loop stops after this round instead of
+                                # tier-resetting until the round cap.
+                                self._mutation_workspace_blocker = orphan
+                                self._state.infra_errors.append("L2: mutation not measured: " + orphan)
+                            elif linked:
+                                # #132 P3: fail closed, but name the real cause.
+                                prefix = "CI" if self.mode == Mode.CI else "L2"
+                                self._state.infra_errors.append(
+                                    f"{prefix}: mutation not measured: symlinked files are not measured: "
+                                    + ", ".join(linked)
                                 )
-                            )
-                            causes = [str(line)[:120] for line in l2_infra[:2]] or [
-                                str(f.description)[:120]
-                                for f in l2_findings[:1]
-                                if getattr(f, "description", "")
-                            ]
-                            self._state.infra_errors.append(
-                                "L2: invalid bound mutation measurement "
-                                f"(skips={skips or 'none'}; "
-                                f"detail={'; '.join(causes) or 'none'})"
-                            )
-                    elif kind == "not-applicable":
-                        self._apply_not_applicable_policy(l2_findings, diff_files)
-                    elif self.mode == Mode.CI:
-                        # User policy (#120/#122, #127): CI must not pass without
-                        # mutation evidence. Fail, naming the real cause. LOCAL
-                        # keeps the DISMISSED skip; "mutation does not apply"
-                        # is a clean skip in both modes.
-                        self._mutation_bound_failure = True
-                        self._state.infra_errors.append(_ci_skip_reason(kind, l2_findings))
-            elif self.mode == Mode.CI and type(self.l2_runner) is _MissingMutmutRunner:
-                # A missing mutation engine is not evidence of anything: the
-                # same applicability policy decides, and it needs a frozen
-                # subject for every exemption.
-                self._apply_not_applicable_policy(l2_findings, diff_files)
-            elif self.mode == Mode.CI and any(
-                f.id == "MUTATION_SKIPPED"
-                and f.fingerprint
-                in ("mutation-baseline-timeout", "mutation-flaky", "mutation-host-busy")
-                for f in l2_findings
-            ):
-                # #124/#127: the CI baseline policy is runner-independent; a
-                # custom/injected runner's baseline skip carries no evidence either.
-                self._mutation_bound_failure = True
-                fingerprints = {f.fingerprint for f in l2_findings}
-                if "mutation-baseline-timeout" in fingerprints:
-                    skip_kind = "baseline-timeout"
-                elif "mutation-host-busy" in fingerprints:
-                    skip_kind = "host-busy"
-                else:
-                    skip_kind = "baseline-failed"
-                self._state.infra_errors.append(_ci_skip_reason(skip_kind, l2_findings))
-            self._mutation_measurement_eligible = native and decoded is not None
-            if (
-                native
-                and not self._mutation_measurement_eligible
-                and any(is_mutation_survivor(f) for f in l2_findings)
-            ):
-                if not source_before or not mutation_source_guard_matches(
-                    self._mutation_source_guard, source_root=self._source_root()
+                            else:
+                                skips = ",".join(
+                                    sorted(
+                                        {
+                                            str(f.fingerprint)
+                                            for f in l2_findings
+                                            if f.fingerprint and f.id == "MUTATION_SKIPPED"
+                                        }
+                                    )
+                                )
+                                causes = [str(line)[:120] for line in l2_infra[:2]] or [
+                                    str(f.description)[:120]
+                                    for f in l2_findings[:1]
+                                    if getattr(f, "description", "")
+                                ]
+                                self._state.infra_errors.append(
+                                    "L2: invalid bound mutation measurement "
+                                    f"(skips={skips or 'none'}; "
+                                    f"detail={'; '.join(causes) or 'none'})"
+                                )
+                        elif kind == "not-applicable":
+                            self._apply_not_applicable_policy(l2_findings, diff_files)
+                        elif self.mode == Mode.CI:
+                            # User policy (#120/#122, #127): CI must not pass without
+                            # mutation evidence. Fail, naming the real cause. LOCAL
+                            # keeps the DISMISSED skip; "mutation does not apply"
+                            # is a clean skip in both modes.
+                            self._mutation_bound_failure = True
+                            self._state.infra_errors.append(_ci_skip_reason(kind, l2_findings))
+                elif self.mode == Mode.CI and type(self.l2_runner) is _MissingMutmutRunner:
+                    # A missing mutation engine is not evidence of anything: the
+                    # same applicability policy decides, and it needs a frozen
+                    # subject for every exemption.
+                    self._apply_not_applicable_policy(l2_findings, diff_files)
+                elif self.mode == Mode.CI and any(
+                    f.id == "MUTATION_SKIPPED"
+                    and f.fingerprint
+                    in ("mutation-baseline-timeout", "mutation-flaky", "mutation-host-busy")
+                    for f in l2_findings
                 ):
-                    progress.emit(
-                        "mutation: source changed or review capture unavailable; native ruling refused"
+                    # #124/#127: the CI baseline policy is runner-independent; a
+                    # custom/injected runner's baseline skip carries no evidence either.
+                    self._mutation_bound_failure = True
+                    fingerprints = {f.fingerprint for f in l2_findings}
+                    if "mutation-baseline-timeout" in fingerprints:
+                        skip_kind = "baseline-timeout"
+                    elif "mutation-host-busy" in fingerprints:
+                        skip_kind = "host-busy"
+                    else:
+                        skip_kind = "baseline-failed"
+                    self._state.infra_errors.append(_ci_skip_reason(skip_kind, l2_findings))
+                self._mutation_measurement_eligible = native and decoded is not None
+                if (
+                    native
+                    and not self._mutation_measurement_eligible
+                    and any(is_mutation_survivor(f) for f in l2_findings)
+                ):
+                    if not source_before or not mutation_source_guard_matches(
+                        self._mutation_source_guard, source_root=self._source_root()
+                    ):
+                        progress.emit(
+                            "mutation: source changed or review capture unavailable; native ruling refused"
+                        )
+            finally:
+                # Delete materialized workspace & empty_root ONLY AFTER results reading,
+                # child process termination confirmation, AND native receipt validation.
+                import shutil as _shutil_cleanup
+
+                _dirs_removed = True
+                if _iso_mat_dir is not None:
+                    if _iso_cleanup_confirmed:
+                        _shutil_cleanup.rmtree(_iso_mat_dir, ignore_errors=True)
+                        _dirs_removed = _dirs_removed and not _iso_mat_dir.exists()
+                    else:
+                        _dirs_removed = False
+                if _iso_empty_root is not None:
+                    if _iso_cleanup_confirmed:
+                        _shutil_cleanup.rmtree(_iso_empty_root, ignore_errors=True)
+                        _dirs_removed = _dirs_removed and not _iso_empty_root.exists()
+                    else:
+                        _dirs_removed = False
+                if self.l2_clean_round_snapshot_reuse:
+                    if self._l2_last_materialization is not None:
+                        self._l2_last_materialization["dirs_alive_at_validation"] = (
+                            _dirs_alive_at_validation
+                        )
+                        self._l2_last_materialization["dirs_removed_after_validation"] = (
+                            _dirs_removed
+                        )
+                    self._l2_snapshot_events.append(
+                        {
+                            "round": round_idx,
+                            "reuse_active": reuse_active,
+                            "cache_hit": False,
+                            "isolated_attempted": _iso_attempted,
+                            "isolated_ok": _iso_proc_ok and _iso_results_parity_ok,
+                            "isolated_proc_ok": _iso_proc_ok,
+                            "results_parity_ok": _iso_results_parity_ok,
+                            "child_cleanup_confirmed": _iso_cleanup_confirmed,
+                            "fallback_to_host": _fallback_to_host,
+                            "native_receipt_valid": _native_receipt_valid,
+                            "cache_written": _cache_written,
+                            "dirs_alive_at_validation": _dirs_alive_at_validation,
+                            "dirs_removed_after_validation": _dirs_removed,
+                        }
                     )
             return l2_findings
         except Exception as exc:  # noqa: BLE001

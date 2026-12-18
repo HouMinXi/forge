@@ -520,3 +520,345 @@ class InRunL2SnapshotCache:
 
     def clone_carrier(self) -> dict[str, Any]:
         return copy.deepcopy(self.carrier)
+
+
+_INNER_MUTATION_SCRIPT = r"""
+import dataclasses
+import enum
+import hashlib
+import json
+import os
+import subprocess
+import sys
+from pathlib import Path
+
+sys.path.insert(0, "/opt/forge_src")
+
+in_path = Path(sys.argv[1])
+out_path = Path(sys.argv[2])
+payload = json.loads(in_path.read_text(encoding="utf-8"))
+
+from code_forge.mutation import _resolve_mutmut_invocation, _result_records, run_mutation
+
+ws_path = Path("/workspace")
+baseline_cmd = list(payload["baseline_cmd"])
+evidence = {}
+kwargs = dict(payload.get("kwargs") or {})
+kwargs["cwd"] = ws_path
+kwargs["_evidence"] = evidence
+
+audit = {
+    "inner_cwd": os.getcwd(),
+    "workspace_resolved": str(ws_path.resolve()),
+    "baseline_cmd_rewritten": list(baseline_cmd),
+    "results_cmd": None,
+    "results_cwd": None,
+    "results_rc": None,
+    "results_sha256": None,
+    "results_records": None,
+    "results_parse_warnings": [],
+    "mutants_dir_existed_at_results": False,
+}
+
+# Wrap _result_records in-process so we capture the exact mutmut results --all true
+# output produced inside /workspace BEFORE _workspace.cleanup() deletes mutants/.
+import code_forge.mutation as _mut_mod
+_orig_result_records = _mut_mod._result_records
+
+def _audited_result_records(stdout):
+    records, warnings = _orig_result_records(stdout)
+    audit["results_cwd"] = os.getcwd()
+    audit["mutants_dir_existed_at_results"] = (ws_path / "mutants").is_dir()
+    audit["results_sha256"] = hashlib.sha256(stdout.encode("utf-8")).hexdigest()
+    audit["results_records"] = dict(records)
+    audit["results_parse_warnings"] = list(warnings)
+    audit["results_rc"] = 0
+    return records, warnings
+
+_mut_mod._result_records = _audited_result_records
+try:
+    inv = _resolve_mutmut_invocation(baseline_cmd, cwd=str(ws_path), env=dict(os.environ))
+    if inv is not None:
+        audit["results_cmd"] = list(inv) + ["results", "--all", "true"]
+    findings, infra = run_mutation(
+        payload["diff_files"],
+        baseline_cmd,
+        **kwargs,
+    )
+finally:
+    _mut_mod._result_records = _orig_result_records
+
+def _ser(obj):
+    if isinstance(obj, enum.Enum):
+        return {"__enum__": f"{obj.__class__.__module__}.{obj.__class__.__qualname__}", "value": obj.value}
+    if dataclasses.is_dataclass(obj) and not isinstance(obj, type):
+        return {
+            "__dc__": f"{obj.__class__.__module__}.{obj.__class__.__qualname__}",
+            "fields": {f.name: _ser(getattr(obj, f.name)) for f in dataclasses.fields(obj)},
+        }
+    if isinstance(obj, Path):
+        return str(obj)
+    if isinstance(obj, list):
+        return [_ser(x) for x in obj]
+    if isinstance(obj, tuple):
+        return [_ser(x) for x in obj]
+    if isinstance(obj, dict):
+        return {str(k): _ser(v) for k, v in obj.items()}
+    return obj
+
+out_path.write_text(
+    json.dumps({
+        "findings": _ser(list(findings)),
+        "infra": list(infra),
+        "evidence": _ser(evidence),
+        "audit": _ser(audit),
+    }),
+    encoding="utf-8",
+)
+"""
+
+
+def _deser_obj(val):
+    import importlib
+
+    if isinstance(val, dict) and "__enum__" in val:
+        mod_name, qual = val["__enum__"].rsplit(".", 1)
+        cls = importlib.import_module(mod_name)
+        for part in qual.split("."):
+            cls = getattr(cls, part)
+        return cls(val["value"])
+    if isinstance(val, dict) and "__dc__" in val:
+        mod_name, qual = val["__dc__"].rsplit(".", 1)
+        cls = importlib.import_module(mod_name)
+        for part in qual.split("."):
+            cls = getattr(cls, part)
+        return cls(**{k: _deser_obj(v) for k, v in val["fields"].items()})
+    if isinstance(val, list):
+        return [_deser_obj(x) for x in val]
+    if isinstance(val, dict):
+        return {k: _deser_obj(v) for k, v in val.items()}
+    return val
+
+
+def verify_isolated_results_parity(
+    evidence: dict[str, Any],
+    audit: dict[str, Any] | None,
+) -> tuple[bool, str | None]:
+    """Independently cross-check ``mutmut results --all true`` records & sha256 against native inventory."""
+    if not isinstance(audit, dict):
+        return False, "missing_isolated_audit"
+    if audit.get("inner_cwd") != "/workspace" or audit.get("results_cwd") != "/workspace":
+        return False, "results_cwd_not_workspace"
+    if audit.get("mutants_dir_existed_at_results") is not True:
+        return False, "mutants_dir_missing_at_results"
+    if audit.get("results_rc") != 0:
+        return False, "results_rc_nonzero"
+    if audit.get("results_parse_warnings"):
+        return False, "results_parse_warnings_present"
+    inv = evidence.get("inventory")
+    rec = audit.get("results_records")
+    if not isinstance(inv, dict) or not inv or not isinstance(rec, dict):
+        return False, "empty_or_invalid_inventory_or_results"
+    if rec != inv:
+        return False, "results_records_mismatch_inventory"
+    ev_sha = evidence.get("results_sha256")
+    au_sha = audit.get("results_sha256")
+    if not isinstance(ev_sha, str) or not ev_sha or ev_sha != au_sha:
+        return False, "results_sha256_mismatch"
+    return True, None
+
+
+def _terminate_isolated_process_group(proc: Any) -> bool:
+    """Ensure the isolated process group and all children have exited before returning."""
+    import signal
+    import subprocess as _sp
+
+    if proc is None:
+        return True
+    if proc.poll() is not None:
+        return True
+    pgid = proc.pid
+    for sig in (signal.SIGTERM, signal.SIGKILL):
+        try:
+            os.killpg(pgid, sig)
+        except ProcessLookupError:
+            break
+        except OSError:
+            try:
+                proc.kill()
+            except OSError:
+                pass
+        try:
+            proc.wait(timeout=5.0)
+            if proc.poll() is not None:
+                return True
+        except _sp.TimeoutExpired:
+            continue
+    return proc.poll() is not None
+
+
+def run_mutation_isolated_bwrap(
+    *,
+    run_id: str,
+    empty_root: Path,
+    workspace_host: Path,
+    target_venv_dir: Path,
+    forge_venv_dir: Path,
+    forge_src_dir: Path,
+    diff_files: list[str],
+    baseline_cmd: list[str],
+    mutation_kwargs: dict[str, Any],
+    evidence_out: dict[str, Any] | None = None,
+    timeout_s: float = 360.0,
+) -> tuple[list[Any], list[str], dict[str, Any]]:
+    """Run ``code_forge.mutation.run_mutation`` inside an isolated ``bwrap`` sandbox.
+
+    Guarantees:
+    - Launches in a dedicated host process group (`start_new_session=True`) alongside
+      bwrap `--die-with-parent --unshare-pid`.
+    - Waits for the isolated process and all sandboxed children to terminate before
+      returning (`child_cleanup_confirmed`), even on timeout or error.
+    - Reads output and verifies `mutmut results --all true` parity against `inventory`
+      before returning (`results_parity_ok`).
+    """
+    import json as _json
+    import subprocess as _sp
+    import time as _time
+
+    prepare_empty_root(empty_root)
+    for rel in ("opt/venv", "opt/forge_venv", "opt/forge_src"):
+        (empty_root / rel).mkdir(parents=True, exist_ok=True)
+
+    target_venv_resolved = target_venv_dir.resolve()
+    rewritten_cmd = list(baseline_cmd)
+    if rewritten_cmd:
+        try:
+            cmd0_p = Path(rewritten_cmd[0])
+            cmd0_norm = cmd0_p.parent.resolve() / cmd0_p.name
+            cmd0_rel = cmd0_norm.relative_to(target_venv_resolved)
+            rewritten_cmd[0] = str(Path("/opt/venv") / cmd0_rel)
+        except ValueError:
+            rewritten_cmd[0] = baseline_cmd[0]
+
+    in_file = workspace_host / ".forge_l2_iso_in.json"
+    out_file = workspace_host / ".forge_l2_iso_out.json"
+    clean_kwargs = {k: v for k, v in mutation_kwargs.items() if k not in ("cwd", "_evidence")}
+    in_file.write_text(
+        _json.dumps(
+            {
+                "diff_files": list(diff_files),
+                "baseline_cmd": rewritten_cmd,
+                "kwargs": clean_kwargs,
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    inner_cmd = (
+        "/opt/forge_venv/bin/python",
+        "-c",
+        _INNER_MUTATION_SCRIPT,
+        "/workspace/.forge_l2_iso_in.json",
+        "/workspace/.forge_l2_iso_out.json",
+    )
+    extra_ro_binds = (
+        ("/usr", "/usr"),
+        ("/lib", "/lib"),
+        ("/lib64", "/lib64"),
+        ("/bin", "/bin"),
+        ("/sbin", "/sbin"),
+        (str(target_venv_resolved), "/opt/venv"),
+        (str(forge_venv_dir.resolve()), "/opt/forge_venv"),
+        (str(forge_src_dir.resolve()), "/opt/forge_src"),
+    )
+    env_allowlist = (
+        ("HOME", "/tmp"),  # noqa: S108 - sandbox-internal mount
+        ("TMPDIR", "/tmp"),  # noqa: S108 - sandbox-internal mount
+        ("PYTHONDONTWRITEBYTECODE", "1"),
+        ("PATH", "/opt/venv/bin:/opt/forge_venv/bin:/usr/bin:/bin"),
+    )
+    spec = SandboxSpec(
+        run_id=run_id,
+        command=inner_cmd,
+        cwd="/workspace",
+        memory_mb=2048,
+        pids=256,
+        workspace_mb=512,
+        env=env_allowlist,
+        workspace_host=str(workspace_host.resolve()),
+        runtime_root=str(empty_root.resolve()),
+        extra_ro_binds=extra_ro_binds,
+    )
+    bwrap_argv = Supervisor(spec, cgroup_root="/nonexistent-cgroup-not-used")._bwrap_argv()
+    t0 = _time.monotonic()
+    proc = None
+    stdout_str = ""
+    stderr_str = ""
+    launch_err: str | None = None
+    timed_out = False
+    try:
+        proc = _sp.Popen(
+            bwrap_argv,
+            stdout=_sp.PIPE,
+            stderr=_sp.PIPE,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            start_new_session=True,
+        )
+        try:
+            stdout_str, stderr_str = proc.communicate(timeout=timeout_s)
+        except _sp.TimeoutExpired:
+            timed_out = True
+            _terminate_isolated_process_group(proc)
+            if proc.stdout:
+                stdout_str = proc.stdout.read() or ""
+            if proc.stderr:
+                stderr_str = proc.stderr.read() or ""
+    except (OSError, _sp.SubprocessError) as exc:
+        launch_err = f"{type(exc).__name__}: {exc}"
+    finally:
+        cleanup_confirmed = _terminate_isolated_process_group(proc)
+
+    bwrap_ms = round((_time.monotonic() - t0) * 1000.0, 2)
+    rc = proc.returncode if proc is not None else -1
+    meta: dict[str, Any] = {
+        "isolated": True,
+        "isolated_ok": False,
+        "child_cleanup_confirmed": cleanup_confirmed,
+        "timed_out": timed_out,
+        "launch_error": launch_err,
+        "bwrap_rc": rc,
+        "bwrap_wall_ms": bwrap_ms,
+        "bwrap_argv": bwrap_argv[:-2] + ["<python-c-inner>"],
+        "unshare_net": "--unshare-net" in bwrap_argv,
+        "stderr_tail": (stderr_str or "").strip()[-600:],
+        "stdout_tail": (stdout_str or "").strip()[-300:],
+    }
+    if launch_err is not None or timed_out or not cleanup_confirmed or rc != 0 or not out_file.exists():
+        reason = launch_err or ("timeout" if timed_out else f"rc={rc}")
+        meta["failure_reason"] = reason
+        return [], [f"bwrap isolated mutation failed ({reason}): {meta['stderr_tail']}"], meta
+
+    try:
+        raw = _json.loads(out_file.read_text(encoding="utf-8"))
+        raw_ev = raw.get("evidence")
+        if not isinstance(raw_ev, dict):
+            meta["failure_reason"] = "missing_evidence_dict"
+            return [], ["bwrap isolated mutation output missing evidence dict"], meta
+        raw_audit = raw.get("audit") if isinstance(raw.get("audit"), dict) else None
+        parity_ok, parity_reason = verify_isolated_results_parity(raw_ev, raw_audit)
+        meta["audit"] = raw_audit
+        meta["results_parity_ok"] = parity_ok
+        meta["results_parity_error"] = parity_reason
+        if isinstance(evidence_out, dict):
+            evidence_out.update(raw_ev)
+        findings = _deser_obj(raw.get("findings") or [])
+        infra = list(raw.get("infra") or [])
+    except (OSError, ValueError, TypeError, KeyError) as exc:
+        meta["failure_reason"] = f"output_decode_error:{type(exc).__name__}"
+        return [], [f"bwrap isolated mutation output decode failed: {exc}"], meta
+
+    meta["isolated_proc_ok"] = True
+    meta["isolated_ok"] = True
+    return findings, infra, meta

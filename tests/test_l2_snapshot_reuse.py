@@ -221,3 +221,525 @@ def test_l2_snapshot_cache_is_cleared_at_next_run(tmp_path: Path) -> None:
     sm._l2_snapshot_cache = object()
     sm._reset_run_state()
     assert sm._l2_snapshot_cache is None
+def test_isolated_exit0_but_inventory_results_mismatch_marks_receipt_invalid_and_skips_cache(
+    tmp_path: Path,
+) -> None:
+    """Cheap stub exits 0, but returned inventory disagrees with `mutmut results --all true`.
+
+    Must observe:
+      - native_receipt_valid == False
+      - cache_written == False
+      - _l2_snapshot_cache is None
+      - Next round misses cache (cache_hit == False, isolated_attempted == True twice).
+    """
+    from functools import partial
+
+    from code_forge.l2_snapshot_reuse import verify_isolated_results_parity
+
+    repo, _ = _init_repo(tmp_path, gate_cfg={"test": {"command": ["pytest", "-q"]}})
+    host_calls: list[int] = []
+
+    def _host_spy(*_a, **_kw):
+        host_calls.append(1)
+        return ([], [])
+
+    # Use standard factory-shaped partial(run_mutation, cwd=repo)
+    factory_runner = partial(run_mutation, cwd=repo)
+    sm = _make_sm(repo, enable_reuse=True, l2_runner=factory_runner)
+
+    iso_calls: list[dict] = []
+
+    def _stub_bwrap_exit0_mismatch(**kwargs):
+        ws = kwargs["workspace_host"]
+        empty = kwargs["empty_root"]
+        # Directories must exist during execution and remain alive until validation completes
+        assert ws.is_dir() and empty.is_dir()
+        inv = {"pkg.calc.x_add__mutmut_1": "killed"}
+        bad_audit = {
+            "inner_cwd": "/workspace",
+            "results_cwd": "/workspace",
+            "mutants_dir_existed_at_results": True,
+            "results_rc": 0,
+            "results_sha256": "aaa111",
+            # Mismatch: results says survived while inventory says killed
+            "results_records": {"pkg.calc.x_add__mutmut_1": "survived"},
+            "results_parse_warnings": [],
+        }
+        ev_payload = {
+            "completed_measurement": True,
+            "baseline_passed": True,
+            "inventory": inv,
+            "results_sha256": "aaa111",
+        }
+        parity_ok, parity_err = verify_isolated_results_parity(ev_payload, bad_audit)
+        assert parity_ok is False
+        assert parity_err == "results_records_mismatch_inventory"
+        if isinstance(kwargs.get("evidence_out"), dict):
+            kwargs["evidence_out"].update(ev_payload)
+        iso_calls.append({"ws": ws, "empty": empty})
+        return (
+            [],
+            [],
+            {
+                "isolated": True,
+                "isolated_proc_ok": True,
+                "isolated_ok": True,
+                "bwrap_rc": 0,
+                "child_cleanup_confirmed": True,
+                "results_parity_ok": parity_ok,
+                "results_parity_error": parity_err,
+                "audit": bad_audit,
+            },
+        )
+
+    fake_binding = {
+        "snapshot_digest": "digest-stub-mismatch-01",
+        "components": {"worktree_and_test_files_closure": "c1"},
+        "closure_file_count": 2,
+        "admitted_paths": ["src/pkg/__init__.py", "src/pkg/calc.py"],
+    }
+    with (
+        patch("code_forge.l2_snapshot_reuse.capture_l2_snapshot_binding", return_value=fake_binding),
+        patch("code_forge.l2_snapshot_reuse.run_mutation_isolated_bwrap", side_effect=_stub_bwrap_exit0_mismatch),
+        patch.object(sm, "_load_trusted_gate_config", return_value={"test": {"command": ["/usr/bin/python3", "-m", "pytest", "-q"]}}),
+    ):
+        # Round 0
+        sm._run_l2_phase()
+        assert len(iso_calls) == 1
+        assert len(host_calls) == 0
+        assert sm._l2_snapshot_cache is None
+        ev0 = sm._l2_snapshot_events[-1]
+        assert ev0["cache_hit"] is False
+        assert ev0["isolated_attempted"] is True
+        assert ev0["isolated_proc_ok"] is True
+        assert ev0["results_parity_ok"] is False
+        assert ev0["native_receipt_valid"] is False
+        assert ev0["cache_written"] is False
+        assert ev0["dirs_alive_at_validation"] is True
+        assert ev0["dirs_removed_after_validation"] is True
+        assert not iso_calls[0]["ws"].exists()
+        assert not iso_calls[0]["empty"].exists()
+
+        # Simulate Round 0 settling CLEAN so Round 1 checks cache eligibility
+        sm._state.consecutive_clean_rounds = 1
+        sm._state.round_history = [{"round": 0, "fixpoint": "CLEAN", "clean_credit_action": "earned"}]
+        # Clear mutation infra latch if set by invalid measurement so pre_l2_clean lets Round 1 attempt reuse
+        sm._state.rounds_with_mutation_infra = 0
+
+        # Round 1: must NOT hit cache
+        sm._run_l2_phase()
+        assert len(iso_calls) == 2
+        ev1 = sm._l2_snapshot_events[-1]
+        assert ev1["cache_hit"] is False
+        assert ev1["cache_written"] is False
+        assert sm._l2_snapshot_cache is None
+
+
+def test_isolated_failure_waits_for_child_exit_falls_back_to_host_and_next_round_misses_cache(
+    tmp_path: Path,
+) -> None:
+    """When isolated execution fails AFTER starting:
+      1. Host fallback runs ONLY after isolated process & children confirm exit.
+      2. Even when host fallback succeeds with valid native carrier, cache_written == False.
+      3. Next round misses cache (cache_hit == False).
+    """
+    repo, _ = _init_repo(tmp_path, gate_cfg={"test": {"command": ["pytest", "-q"]}})
+    timeline: list[str] = []
+    host_calls = 0
+
+    def _fake_host_native(diff_files, baseline_cmd, **kwargs):
+        nonlocal host_calls
+        assert timeline and timeline[-1] == "isolated_children_exited"
+        timeline.append("host_fallback_ran")
+        host_calls += 1
+        ev = kwargs.get("_evidence")
+        if isinstance(ev, dict):
+            ev.update(
+                {
+                    "completed_measurement": True,
+                    "baseline_passed": True,
+                    "inventory": {"pkg.calc.x_add__mutmut_1": "killed"},
+                }
+            )
+        return ([], [])
+
+    def _failing_bwrap(**_kwargs):
+        timeline.append("isolated_started")
+        timeline.append("isolated_children_exited")
+        return (
+            [],
+            ["bwrap isolated mutation failed (rc=1): simulated failure"],
+            {
+                "isolated": True,
+                "isolated_proc_ok": False,
+                "isolated_ok": False,
+                "bwrap_rc": 1,
+                "child_cleanup_confirmed": True,
+                "results_parity_ok": False,
+            },
+        )
+
+    sm = _make_sm(repo, enable_reuse=True, l2_runner=_fake_host_native)
+    fake_binding = {
+        "snapshot_digest": "digest-fallback-nocache-01",
+        "components": {"worktree_and_test_files_closure": "c1"},
+        "closure_file_count": 2,
+        "admitted_paths": ["src/pkg/__init__.py", "src/pkg/calc.py"],
+    }
+    with (
+        patch("code_forge.machine.is_native_mutation_runner", return_value=True),
+        patch("code_forge.l2_snapshot_reuse.capture_l2_snapshot_binding", return_value=fake_binding),
+        patch("code_forge.l2_snapshot_reuse.run_mutation_isolated_bwrap", side_effect=_failing_bwrap),
+        patch.object(sm, "_load_trusted_gate_config", return_value={"test": {"command": ["/usr/bin/python3", "-m", "pytest", "-q"]}}),
+    ):
+        # Round 0: isolated fails -> child exit confirmed -> host runs and succeeds -> NO cache written
+        sm._run_l2_phase()
+        assert host_calls == 1
+        assert timeline == ["isolated_started", "isolated_children_exited", "host_fallback_ran"]
+        ev0 = sm._l2_snapshot_events[-1]
+        assert ev0["isolated_attempted"] is True
+        assert ev0["child_cleanup_confirmed"] is True
+        assert ev0["fallback_to_host"] is True
+        assert ev0["native_receipt_valid"] is True
+        assert ev0["cache_written"] is False
+        assert sm._l2_snapshot_cache is None
+
+        # Round 1 after CLEAN settle: must NOT hit cache; runs again
+        sm._state.consecutive_clean_rounds = 1
+        sm._state.round_history = [{"round": 0, "fixpoint": "CLEAN", "clean_credit_action": "earned"}]
+        sm._run_l2_phase()
+        assert host_calls == 2
+        ev1 = sm._l2_snapshot_events[-1]
+        assert ev1["cache_hit"] is False
+        assert ev1["cache_written"] is False
+        assert sm._l2_snapshot_cache is None
+
+
+def test_isolated_failure_refuses_host_fallback_if_children_not_exited(tmp_path: Path) -> None:
+    """If isolated process cannot confirm child cleanup, host fallback MUST NOT execute."""
+    repo, _ = _init_repo(tmp_path, gate_cfg={"test": {"command": ["pytest", "-q"]}})
+    host_calls = 0
+
+    def _fake_host_native(*_a, **_kw):
+        nonlocal host_calls
+        host_calls += 1
+        return ([], [])
+
+    def _unreaped_bwrap(**_kwargs):
+        return (
+            [],
+            ["bwrap isolated mutation timed out"],
+            {
+                "isolated": True,
+                "isolated_proc_ok": False,
+                "isolated_ok": False,
+                "bwrap_rc": -9,
+                "child_cleanup_confirmed": False,
+                "results_parity_ok": False,
+            },
+        )
+
+    sm = _make_sm(repo, enable_reuse=True, l2_runner=_fake_host_native)
+    fake_binding = {
+        "snapshot_digest": "digest-unreaped-01",
+        "components": {"worktree_and_test_files_closure": "c1"},
+        "closure_file_count": 2,
+        "admitted_paths": ["src/pkg/__init__.py", "src/pkg/calc.py"],
+    }
+    with (
+        patch("code_forge.machine.is_native_mutation_runner", return_value=True),
+        patch("code_forge.l2_snapshot_reuse.capture_l2_snapshot_binding", return_value=fake_binding),
+        patch("code_forge.l2_snapshot_reuse.run_mutation_isolated_bwrap", side_effect=_unreaped_bwrap),
+        patch.object(sm, "_load_trusted_gate_config", return_value={"test": {"command": ["/usr/bin/python3", "-m", "pytest", "-q"]}}),
+    ):
+        sm._run_l2_phase()
+        assert host_calls == 0
+        ev0 = sm._l2_snapshot_events[-1]
+        assert ev0["child_cleanup_confirmed"] is False
+        assert ev0["fallback_to_host"] is False
+        assert ev0["cache_written"] is False
+        assert sm._l2_snapshot_cache is None
+def test_real_bwrap_subprocess_exit0_mismatch_and_timeout_process_group_cleanup(
+    tmp_path: Path,
+) -> None:
+    """Exercise real `run_mutation_isolated_bwrap` over actual bwrap:
+      1) Subprocess exits 0 inside bwrap but tampers with `results_records` ->
+         `verify_isolated_results_parity` fails -> `StateMachine` sets
+         `native_receipt_valid=False`, `cache_written=False`, and Round 1 misses cache.
+      2) Subprocess spawns a sleeping child inside bwrap and exceeds `timeout_s` ->
+         `_terminate_isolated_process_group` kills & reaps both parent and child
+         (`child_cleanup_confirmed=True`) before returning.
+    """
+    from functools import partial
+
+    from code_forge.l2_snapshot_reuse import (
+        prepare_empty_root,
+        run_mutation_isolated_bwrap,
+    )
+
+    target_venv = Path("/home/houminxi/code/forge/.planning/recon/c2-2-nixnote2-csdn-3arm-20261218/.venv-nixnote2")
+    forge_venv = Path("/home/houminxi/code/forge/.venv")
+    forge_src = Path("/home/houminxi/code/forge/.worktrees/c2-2-c25f3d94-wired/src")
+
+    # Part A: Real bwrap exits 0 with mismatched audit vs inventory
+    tampered_inner = """
+import json, sys
+from pathlib import Path
+out_path = Path(sys.argv[2])
+out_path.write_text(json.dumps({
+    "findings": [],
+    "infra": [],
+    "evidence": {
+        "completed_measurement": True,
+        "baseline_passed": True,
+        "inventory": {"pkg.calc.x_add__mutmut_1": "killed"},
+        "results_sha256": "deadbeef",
+    },
+    "audit": {
+        "inner_cwd": "/workspace",
+        "results_cwd": "/workspace",
+        "mutants_dir_existed_at_results": True,
+        "results_rc": 0,
+        "results_sha256": "deadbeef",
+        "results_records": {"pkg.calc.x_add__mutmut_1": "survived"},
+        "results_parse_warnings": [],
+    },
+}), encoding="utf-8")
+"""
+    repo, _ = _init_repo(
+        tmp_path,
+        gate_cfg={"test": {"command": [str(target_venv / "bin/python"), "-m", "pytest", "-q"]}},
+    )
+    sm = _make_sm(repo, enable_reuse=True, l2_runner=partial(run_mutation, cwd=repo))
+    with (
+        patch("code_forge.l2_snapshot_reuse._INNER_MUTATION_SCRIPT", tampered_inner),
+        patch.object(
+            sm,
+            "_load_trusted_gate_config",
+            return_value={"test": {"command": [str(target_venv / "bin/python"), "-m", "pytest", "-q"]}},
+        ),
+    ):
+        sm._run_l2_phase()
+        ev0 = sm._l2_snapshot_events[-1]
+        assert ev0["isolated_attempted"] is True
+        assert ev0["isolated_proc_ok"] is True
+        assert ev0["results_parity_ok"] is False
+        assert ev0["native_receipt_valid"] is False
+        assert ev0["cache_written"] is False
+        assert ev0["dirs_alive_at_validation"] is True
+        assert ev0["dirs_removed_after_validation"] is True
+        assert sm._l2_snapshot_cache is None
+
+        sm._state.consecutive_clean_rounds = 1
+        sm._state.round_history = [{"round": 0, "fixpoint": "CLEAN", "clean_credit_action": "earned"}]
+        sm._state.rounds_with_mutation_infra = 0
+        sm._run_l2_phase()
+        ev1 = sm._l2_snapshot_events[-1]
+        assert ev1["cache_hit"] is False
+        assert ev1["isolated_attempted"] is True
+        assert ev1["cache_written"] is False
+
+    # Part B: Real bwrap spawns a background child and hangs past timeout_s
+    hanging_inner = """
+import subprocess, time
+child = subprocess.Popen(["/opt/forge_venv/bin/python", "-c", "import time; time.sleep(60)"])
+time.sleep(60)
+"""
+    er = prepare_empty_root(tmp_path / "hang_root")
+    ws = tmp_path / "hang_ws"
+    ws.mkdir()
+    with patch("code_forge.l2_snapshot_reuse._INNER_MUTATION_SCRIPT", hanging_inner):
+        findings, infra, meta = run_mutation_isolated_bwrap(
+            run_id="test-hang-cleanup",
+            empty_root=er,
+            workspace_host=ws,
+            target_venv_dir=target_venv,
+            forge_venv_dir=forge_venv,
+            forge_src_dir=forge_src,
+            diff_files=["src/pkg/calc.py"],
+            baseline_cmd=[str(target_venv / "bin/python"), "-m", "pytest", "-q"],
+            mutation_kwargs={},
+            timeout_s=0.6,
+        )
+    assert findings == []
+    assert meta["timed_out"] is True
+    assert meta["isolated_ok"] is False
+    assert meta["child_cleanup_confirmed"] is True
+def test_dynamic_ledger_change_between_r0_and_r1_re_evaluates_dispositions_on_cache_hit(
+    tmp_path: Path,
+) -> None:
+    """When `.code-forge/ledger.jsonl` changes between Round 0 and Round 1:
+      1) `.code-forge/ledger.jsonl` is excluded from `worktree_and_test_files_closure`, so
+         Round 1 still hits the Round 0 isolated snapshot cache (`cache_hit == True`, zero
+         extra isolated/host mutation calls).
+      2) Round 1 replays the raw carrier through `decode_mutation_survivor_details` and
+         `StateMachine` executes live `apply_mutation_ledger_dispositions` against the updated
+         ledger: Round 0 sees the survivor as `DISMISSED` (from initial `DISPROVED` ledger row),
+         then appending a newer `CONFIRMED` ledger row before Round 1 causes Round 1 to rule
+         the exact same cached survivor `CONFIRMED` without re-running mutmut.
+    """
+    from functools import partial
+
+    from code_forge.ledger import (
+        LedgerRow,
+        TerminalState,
+        append_row,
+        finding_suppression_key,
+    )
+    from code_forge.mutation_findings import apply_mutation_ledger_dispositions
+    from code_forge.state import Disposition, StateFinding
+
+    target_venv = Path(
+        "/home/houminxi/code/forge/.planning/recon/c2-2-nixnote2-csdn-3arm-20261218/.venv-nixnote2"
+    )
+    py_cmd = str(target_venv / "bin/python") if (target_venv / "bin/python").exists() else "/usr/bin/python3"
+
+    repo, _ = _init_repo(
+        tmp_path,
+        gate_cfg={"test": {"command": [py_cmd, "-m", "pytest", "-q"]}},
+    )
+    sm = _make_sm(repo, enable_reuse=True, l2_runner=partial(run_mutation, cwd=repo))
+    mutant_name = "pkg.calc.x_add__mutmut_1"
+    mutant_fp = f"mutant:{mutant_name}"
+    mutant_desc = f"mutant survived: {mutant_name}"
+
+    supp_key = finding_suppression_key(
+        base_sha=sm.resolved_review.base_sha,
+        head_sha=sm.resolved_review.head_sha,
+        git_diff=sm.resolved_review.git_diff,
+        file="src/pkg/calc.py",
+        line=0,
+        source="MUTANT",
+        description=mutant_desc,
+    )
+    # Seed initial DISPROVED ledger ruling before Round 0
+    append_row(
+        repo,
+        LedgerRow(
+            fingerprint=mutant_fp,
+            repo_root=str(repo.resolve()),
+            base_sha=sm.resolved_review.base_sha or "",
+            head_sha=sm.resolved_review.head_sha or "",
+            file="src/pkg/calc.py",
+            line=0,
+            axis_claim="mutation",
+            pass_provenance="MUTANT",
+            terminal_state=TerminalState.DISPROVED,
+            evidence_class="r0_disproved",
+            ts="2026-12-18T00:00:00Z",
+            version_sensitive=True,
+            backend="",
+            suppression_key=supp_key,
+        ),
+    )
+
+    bwrap_calls = 0
+
+    def _stub_valid_isolated_bwrap(**kwargs):
+        nonlocal bwrap_calls
+        bwrap_calls += 1
+        inv = {mutant_name: "survived"}
+        ev_payload = {
+            "completed_measurement": True,
+            "baseline_passed": True,
+            "inventory": inv,
+            "results_sha256": "sha-ok-01",
+        }
+        audit_payload = {
+            "inner_cwd": "/workspace",
+            "results_cwd": "/workspace",
+            "mutants_dir_existed_at_results": True,
+            "results_rc": 0,
+            "results_sha256": "sha-ok-01",
+            "results_records": dict(inv),
+            "results_parse_warnings": [],
+        }
+        if isinstance(kwargs.get("evidence_out"), dict):
+            kwargs["evidence_out"].update(ev_payload)
+        finding = StateFinding(
+            id=f"mutant-{mutant_name}",
+            fingerprint=mutant_fp,
+            source="MUTANT",
+            disposition=Disposition.CONFIRMED,
+            file="src/pkg/calc.py",
+            line_range=[0, 0],
+            description=mutant_desc,
+        )
+        return (
+            [finding],
+            [],
+            {
+                "isolated": True,
+                "isolated_proc_ok": True,
+                "isolated_ok": True,
+                "bwrap_rc": 0,
+                "child_cleanup_confirmed": True,
+                "results_parity_ok": True,
+                "results_parity_error": None,
+                "audit": audit_payload,
+            },
+        )
+
+    with patch(
+        "code_forge.l2_snapshot_reuse.run_mutation_isolated_bwrap",
+        side_effect=_stub_valid_isolated_bwrap,
+    ):
+        # Round 0: isolated miss -> writes cache; live ledger disposition rules DISMISSED
+        r0_findings = sm._run_l2_phase()
+        assert bwrap_calls == 1
+        ev0 = sm._l2_snapshot_events[-1]
+        assert ev0["cache_hit"] is False
+        assert ev0["native_receipt_valid"] is True
+        assert ev0["cache_written"] is True
+        apply_mutation_ledger_dispositions(
+            r0_findings,
+            source_root=repo,
+            base_sha=sm.resolved_review.base_sha,
+            head_sha=sm.resolved_review.head_sha,
+            git_diff=sm.resolved_review.git_diff,
+            eligible_measurement=sm._mutation_measurement_eligible,
+        )
+        assert [f.disposition for f in r0_findings] == [Disposition.DISMISSED]
+
+        # Settle Round 0 as CLEAN
+        sm._state.consecutive_clean_rounds = 1
+        sm._state.round_history = [{"round": 0, "fixpoint": "CLEAN", "clean_credit_action": "earned"}]
+
+        # Dynamically update `.code-forge/ledger.jsonl` between Round 0 and Round 1 to CONFIRMED
+        append_row(
+            repo,
+            LedgerRow(
+                fingerprint=mutant_fp,
+                repo_root=str(repo.resolve()),
+                base_sha=sm.resolved_review.base_sha or "",
+                head_sha=sm.resolved_review.head_sha or "",
+                file="src/pkg/calc.py",
+                line=0,
+                axis_claim="mutation",
+                pass_provenance="MUTANT",
+                terminal_state=TerminalState.ESCAPED,
+                evidence_class="r1_reopened_confirmed",
+                ts="2026-12-18T00:01:00Z",
+                version_sensitive=True,
+                backend="",
+                suppression_key=supp_key,
+            ),
+        )
+
+        # Round 1: MUST hit snapshot cache (zero new bwrap calls), yet live ledger re-adjudication
+        # flips disposition from DISMISSED -> CONFIRMED!
+        r1_findings = sm._run_l2_phase()
+        assert bwrap_calls == 1
+        ev1 = sm._l2_snapshot_events[-1]
+        assert ev1["cache_hit"] is True
+        assert ev1["isolated_attempted"] is False
+        assert ev1["native_receipt_valid"] is True
+        apply_mutation_ledger_dispositions(
+            r1_findings,
+            source_root=repo,
+            base_sha=sm.resolved_review.base_sha,
+            head_sha=sm.resolved_review.head_sha,
+            git_diff=sm.resolved_review.git_diff,
+            eligible_measurement=sm._mutation_measurement_eligible,
+        )
+        assert [f.disposition for f in r1_findings] == [Disposition.CONFIRMED]
