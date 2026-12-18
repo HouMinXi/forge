@@ -325,6 +325,8 @@ def _get_sem_impact(
     entity_name: str,
     file_path: str,
     repo_root: Path,
+    *,
+    entity_id: Optional[str] = None,
 ) -> dict:
     """Run sem impact for a single entity.
 
@@ -338,8 +340,13 @@ def _get_sem_impact(
     """
     fallback = {"impact": {"total": 0}, "dependents": []}
     try:
+        cmd = (
+            ["sem", "impact", "--entity-id", entity_id, "--json"]
+            if entity_id
+            else ["sem", "impact", entity_name, "--file", file_path, "--json"]
+        )
         result = subprocess.run(
-            ["sem", "impact", entity_name, "--file", file_path, "--json"],
+            cmd,
             capture_output=True,
             text=True,
             encoding="utf-8",
@@ -770,7 +777,18 @@ class GraphTriageRunner:
                 continue
 
             file_path = entity.get("filePath", "")
-            impact = _get_sem_impact(name, file_path, repo_root)
+            raw_entity_id = entity.get("entityId")
+            entity_id = (
+                raw_entity_id
+                if isinstance(raw_entity_id, str) and raw_entity_id
+                else None
+            )
+            if entity_id:
+                impact = _get_sem_impact(
+                    name, file_path, repo_root, entity_id=entity_id
+                )
+            else:
+                impact = _get_sem_impact(name, file_path, repo_root)
 
             if impact.get("_status") or impact.get("_timed_out"):
                 detail = impact.get("_error", "sem impact timed out")
