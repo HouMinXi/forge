@@ -229,6 +229,22 @@ they do not change the shared 1.0 contract:
 
 [Report schema](docs/forge-change-analysis.schema.json) · [Partial example](docs/examples/change-analysis-partial.json)
 
+## Opt in to parallel semantic impact queries
+
+Semantic graph impact queries run serially by default. To try up to four
+in-flight `sem impact` queries for one review, set
+`FORGE_SEM_PARALLEL_IMPACT=1` in the environment that launches Forge:
+
+```sh
+FORGE_SEM_PARALLEL_IMPACT=1 code-forge review
+```
+
+This only applies when semantic graph triage uses the `sem` backend. The limit
+is per review, not shared across Forge processes. Concurrent reviews can use
+more memory. A failed lookup still withholds the impact table: once Forge
+observes the failure, it stops submitting queries and waits for work already
+started. Unset the variable to restore serial operation.
+
 ## Backend configuration
 
 Configure backends for all projects in `~/.config/code-forge/config.yaml`.

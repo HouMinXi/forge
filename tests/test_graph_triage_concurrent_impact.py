@@ -10,6 +10,8 @@ from concurrent.futures import wait as wait_for_futures
 from pathlib import Path
 from unittest.mock import patch
 
+import pytest
+
 from code_forge.graph_triage import (
     GraphTriageRunner,
     SemAcquisition,
@@ -23,9 +25,10 @@ def _ok_cap() -> SemCapability:
 
 
 def test_concurrent_impact_preserves_deterministic_order_and_bounds_workers(
-    tmp_path: Path,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Out-of-order completions still yield deterministic input order for ties."""
+    monkeypatch.setenv("FORGE_SEM_PARALLEL_IMPACT", "1")
     assert _SEM_IMPACT_WORKERS == 4
 
     entities = [
@@ -85,9 +88,10 @@ def test_concurrent_impact_preserves_deterministic_order_and_bounds_workers(
 
 
 def test_concurrent_impact_any_failure_reports_impact_incomplete_deterministically(
-    tmp_path: Path,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Any non-deleted entity failure reports impact_incomplete for first failing entity."""
+    monkeypatch.setenv("FORGE_SEM_PARALLEL_IMPACT", "1")
     entities = [
         {
             "entityId": "src/del.ts::function::gone",
@@ -159,7 +163,10 @@ def test_concurrent_impact_any_failure_reports_impact_incomplete_deterministical
     assert len(runner.infra_errors) == 1
 
 
-def test_later_failure_stops_refill_while_first_query_is_blocked(tmp_path: Path) -> None:
+def test_later_failure_stops_refill_while_first_query_is_blocked(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("FORGE_SEM_PARALLEL_IMPACT", "1")
     entities = [
         {
             "entityName": f"fn{i}",
@@ -208,3 +215,34 @@ def test_later_failure_stops_refill_while_first_query_is_blocked(tmp_path: Path)
     assert runner.acquisition_outcome.status == "impact_incomplete"
     assert runner.acquisition_outcome.impact_complete is False
     assert "fn1" in runner.acquisition_outcome.diagnostic
+
+
+@pytest.mark.parametrize("flag", [None, "0", "yes"], ids=["unset", "zero", "invalid"])
+def test_impact_without_explicit_opt_in_stops_at_first_failure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, flag: str | None
+) -> None:
+    if flag is None:
+        monkeypatch.delenv("FORGE_SEM_PARALLEL_IMPACT", raising=False)
+    else:
+        monkeypatch.setenv("FORGE_SEM_PARALLEL_IMPACT", flag)
+
+    entities = [
+        {"filePath": "src/a.ts", "entityName": f"fn{i}", "changeType": "modified"} for i in range(6)
+    ]
+    runner = GraphTriageRunner()
+    outcome = SemAcquisition("completed", entities, capability=_ok_cap())
+    with (
+        patch("code_forge.graph_triage._run_sem", return_value=outcome),
+        patch("code_forge.graph_triage.ThreadPoolExecutor") as executor,
+        patch(
+            "code_forge.graph_triage._get_sem_impact",
+            side_effect=[{"impact": {"total": 3}}, {"_status": "timeout"}],
+        ) as impact,
+    ):
+        assert runner._run_with_sem("diff", tmp_path) == []
+
+    executor.assert_not_called()
+    assert [call.args[0] for call in impact.call_args_list] == ["fn0", "fn1"]
+    assert runner.acquisition_outcome is not None
+    assert runner.acquisition_outcome.status == "impact_incomplete"
+    assert runner.acquisition_outcome.impact_complete is False

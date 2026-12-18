@@ -22,6 +22,7 @@ import sqlite3
 import subprocess
 import sys
 import tempfile
+from collections.abc import Iterable
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from contextlib import closing
 from dataclasses import dataclass, field, replace
@@ -814,11 +815,13 @@ class GraphTriageRunner:
             return _get_sem_impact(name, file_path, repo_root)
 
         ranked: list[dict] = []
-        if queried_count == 1:
-            impacts: list[tuple[tuple[str, str, Optional[str], int, int], dict]] = [
-                (targets[0], _query_target(targets[0]))
-            ]
-        elif queried_count > 1:
+        parallel = os.environ.get("FORGE_SEM_PARALLEL_IMPACT") == "1"
+        impacts: Iterable[tuple[tuple[str, str, Optional[str], int, int], dict]]
+        if not parallel or queried_count <= 1:
+            # Keep the serial path lazy: the first failed lookup must prevent
+            # any later sem query from starting.
+            impacts = ((target, _query_target(target)) for target in targets)
+        else:
             limit = min(_SEM_IMPACT_WORKERS, queried_count)
             queued = iter(enumerate(targets))
             results: dict[int, dict] = {}
@@ -856,8 +859,6 @@ class GraphTriageRunner:
                 impacts = [(targets[index], failures[index])]
             else:
                 impacts = [(target, results[index]) for index, target in enumerate(targets)]
-        else:
-            impacts = []
 
         for target, impact in impacts:
             name, file_path, _entity_id, start_line, end_line = target
