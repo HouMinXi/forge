@@ -109,6 +109,8 @@ class SemAcquisition:
     diagnostic: str = ""
     capability: Optional[SemCapability] = None
     impact_complete: Optional[bool] = None
+    skipped_deleted_count: int = 0
+    scope_note: str = ""
 
     @property
     def completed(self) -> bool:
@@ -293,6 +295,14 @@ def _run_sem(diff_text: str, repo_root: Path) -> SemAcquisition:
                         diagnostic="sem entity %d has invalid %s" % (index, key),
                         capability=capability,
                     )
+            if "entityId" in entity and (
+                not isinstance(entity["entityId"], str) or not entity["entityId"].strip()
+            ):
+                return SemAcquisition(
+                    "schema_error",
+                    diagnostic="sem entity %d requires a nonempty entityId" % index,
+                    capability=capability,
+                )
             for key in ("startLine", "endLine"):
                 value = entity.get(key)
                 if value is not None and (type(value) is not int or value < 0):
@@ -325,6 +335,8 @@ def _get_sem_impact(
     entity_name: str,
     file_path: str,
     repo_root: Path,
+    *,
+    entity_id: Optional[str] = None,
 ) -> dict:
     """Run sem impact for a single entity.
 
@@ -338,8 +350,13 @@ def _get_sem_impact(
     """
     fallback = {"impact": {"total": 0}, "dependents": []}
     try:
+        cmd = (
+            ["sem", "impact", "--entity-id", entity_id, "--json"]
+            if entity_id
+            else ["sem", "impact", entity_name, "--file", file_path, "--json"]
+        )
         result = subprocess.run(
-            ["sem", "impact", entity_name, "--file", file_path, "--json"],
+            cmd,
             capture_output=True,
             text=True,
             encoding="utf-8",
@@ -764,19 +781,35 @@ class GraphTriageRunner:
         # index for this repo.  Skip all remaining entities instead of
         # accumulating N x 15s hangs.
         ranked: list[dict] = []
+        targets = []
+        skipped_deleted = 0
         for entity in entities:
-            name = entity.get("entityName", "")
-            if _is_unnamed(name):
+            if _is_unnamed(entity.get("entityName", "")):
                 continue
+            if entity.get("changeType") == "deleted":
+                skipped_deleted += 1
+            else:
+                targets.append(entity)
 
+        for entity in targets:
+            name = entity.get("entityName", "")
             file_path = entity.get("filePath", "")
-            impact = _get_sem_impact(name, file_path, repo_root)
+            raw_entity_id = entity.get("entityId")
+            entity_id = raw_entity_id if isinstance(raw_entity_id, str) and raw_entity_id else None
+            if entity_id:
+                impact = _get_sem_impact(name, file_path, repo_root, entity_id=entity_id)
+            else:
+                impact = _get_sem_impact(name, file_path, repo_root)
 
             if impact.get("_status") or impact.get("_timed_out"):
                 detail = impact.get("_error", "sem impact timed out")
                 message = "GraphTriageRunner: incomplete impact for %r: %s" % (name, detail)
                 self.acquisition_outcome = replace(
-                    outcome, status="impact_incomplete", diagnostic=message, impact_complete=False
+                    outcome,
+                    status="impact_incomplete",
+                    diagnostic=message,
+                    impact_complete=False,
+                    skipped_deleted_count=skipped_deleted,
                 )
                 self.infra_errors.append(message)
                 print(message, file=sys.stderr)
@@ -798,10 +831,38 @@ class GraphTriageRunner:
                 }
             )
 
+        scope_note = ""
+        if skipped_deleted > 0:
+            scope_note = (
+                "Impact covers HEAD entities only (%d deleted entities skipped)." % skipped_deleted
+            )
+            print("GraphTriageRunner: %s" % scope_note, file=sys.stderr)
+
+        if skipped_deleted > 0 and not targets:
+            self.acquisition_outcome = replace(
+                outcome,
+                status="completed_empty",
+                diagnostic=scope_note,
+                impact_complete=False,
+                skipped_deleted_count=skipped_deleted,
+                scope_note=scope_note,
+            )
+            self._cached_findings = []
+            return []
+
         # Sort descending by impact total.
         ranked.sort(key=lambda e: e.get("total", 0), reverse=True)
         findings = _build_findings(ranked, "sem")
-        self.acquisition_outcome = replace(outcome, impact_complete=True)
+        if skipped_deleted > 0:
+            self.acquisition_outcome = replace(
+                outcome,
+                impact_complete=True,
+                diagnostic=scope_note,
+                skipped_deleted_count=skipped_deleted,
+                scope_note=scope_note,
+            )
+        else:
+            self.acquisition_outcome = replace(outcome, impact_complete=True)
         self._cached_findings = findings
         return findings
 

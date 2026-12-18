@@ -414,7 +414,7 @@ class TestSemBackend:
         ]
         mock_sem.return_value = SemAcquisition("completed", entities)
 
-        def impact_side_effect(name, fpath, root):
+        def impact_side_effect(name, fpath, root, entity_id=None):
             if name == "slow_func":
                 # _get_sem_impact now marks timeout with _timed_out key,
                 # which trips the circuit breaker in _run_with_sem.
@@ -959,7 +959,7 @@ class TestGraphSourceAndConfigRoots:
             observed.append(("diff", repo_root))
             return SemAcquisition("completed", [_make_entity("foo", "src/foo.py")])
 
-        def impact(name, file, repo_root):
+        def impact(name, file, repo_root, entity_id=None):
             observed.append(("impact", repo_root))
             return {"impact": {"total": 1}, "dependents": []}
 
