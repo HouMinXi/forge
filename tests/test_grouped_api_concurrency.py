@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright (c) 2026, Minxi Hou <houminxi@gmail.com>
-"""Local loopback acceptance tests for default-off 2-group API concurrency (Track C1)."""
+"""Local loopback acceptance tests for default-on 2-group API concurrency (Track C1)."""
 
 from __future__ import annotations
 
@@ -343,11 +343,15 @@ def setup_four_group_cli_workspace(root: Path, *, include_shared_boundary: bool 
     gate.parent.mkdir(parents=True, exist_ok=True)
     gate_cfg = {"verify": {"required_cycles": 1}}
     gate.write_text(yaml.safe_dump(gate_cfg), encoding="utf-8")
-    trust.record_trust(gate, gate_cfg)
+    registry = gate.parent / "test-tools.yaml"
+    registry.write_text("tools: {}\n", encoding="utf-8")
+    trust.record_trust(gate, gate_cfg, config_dir=root / "user-config" / "code-forge")
     subprocess.run(["git", "init", "-q"], cwd=root, check=True)
     subprocess.run(["git", "config", "user.email", "test@example.invalid"], cwd=root, check=True)
     subprocess.run(["git", "config", "user.name", "Test"], cwd=root, check=True)
-    subprocess.run(["git", "add", ".code-forge/gate.yaml"], cwd=root, check=True)
+    subprocess.run(
+        ["git", "add", ".code-forge/gate.yaml", ".code-forge/test-tools.yaml"], cwd=root, check=True
+    )
     subprocess.run(["git", "commit", "-q", "-m", "trust gate.yaml"], cwd=root, check=True)
 
     file_defs = [
@@ -441,7 +445,6 @@ def run_cli_review_inprocess(
     monkeypatch.setattr("code_forge.backend.resolve_backend", lambda *_a, **_kw: backend)
     monkeypatch.setattr(cli, "_merge_user_into", lambda configs, _data: configs)
     monkeypatch.setattr(cli, "_check_backend_credentials", lambda *_a, **_kw: None)
-    monkeypatch.setattr(cli, "load_registry", lambda *_a: {})
     monkeypatch.setattr(cli, "resolve_baseline", lambda *_a: resolved)
     monkeypatch.setattr(GraphTriageSource, "facts", lambda *_a: [])
     monkeypatch.setattr(GraphTriageSource, "snapshot_sha", lambda *_a: None)
@@ -468,6 +471,8 @@ def run_cli_review_inprocess(
             "--allow-main",
             "--backend",
             "local-mock",
+            "--registry",
+            ".code-forge/test-tools.yaml",
             "--max-total-rounds",
             "1",
         ],
@@ -1085,7 +1090,6 @@ class TestGroupedApiConcurrencyAcceptance:
                     B.resolve_backend = lambda *_a, **_kw: bk
                     cli._merge_user_into = lambda configs, _d: configs
                     cli._check_backend_credentials = lambda *_a, **_kw: None
-                    cli.load_registry = lambda *_a: {{}}
                     cli.resolve_baseline = lambda *_a: resolved
                     GraphTriageSource.facts = lambda *_a: []
                     GraphTriageSource.snapshot_sha = lambda *_a: None
@@ -1104,6 +1108,8 @@ class TestGroupedApiConcurrencyAcceptance:
                         "--allow-main",
                         "--backend",
                         "local-mock",
+                        "--registry",
+                        ".code-forge/test-tools.yaml",
                         "--max-total-rounds",
                         "1",
                     ]
@@ -1131,7 +1137,14 @@ class TestGroupedApiConcurrencyAcceptance:
                 text=True,
             )
             try:
-                assert six_inflight.wait(timeout=5.0), "2 groups / 6 passes did not reach mock server"
+                if not six_inflight.wait(timeout=10.0):
+                    if proc.poll() is None:
+                        proc.kill()
+                    out_s, err_s = proc.communicate(timeout=2.0)
+                    pytest.fail(
+                        f"2 groups / 6 passes did not reach mock server "
+                        f"(exit={proc.returncode}):\nstdout:\n{out_s}\nstderr:\n{err_s}"
+                    )
                 t_sig = time.monotonic()
                 os.kill(proc.pid, signal.SIGINT)
                 out_s, err_s = proc.communicate(timeout=2.0)

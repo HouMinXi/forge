@@ -11,6 +11,7 @@ import subprocess
 import sys
 from collections import Counter
 from pathlib import Path
+from threading import Event, Lock
 from unittest.mock import Mock
 
 import pytest
@@ -355,20 +356,34 @@ def _publish(
     combined_diff = "".join(item.git_diff for item in slices)
     resolved = ResolvedReview([Path(file) for file in files], None, combined_diff, "git")
     prompts = []
+    file_role_counts = Counter()
+    transport_lock = Lock()
+    # Exercise the ordering that exposed the CI failure: the healthy sibling
+    # reaches the same role before the first broken response is served.
+    concurrent_first_recovery = grouped and api and first_only
+    healthy_sibling_entered = Event()
+    if concurrent_first_recovery:
+        monkeypatch.delenv("FORGE_L1_SERIAL", raising=False)
+        monkeypatch.delenv("FORGE_L1_GROUP_CONCURRENCY", raising=False)
 
     def transport(prompt, *args, **kwargs):
         name = _role(prompt)
         file = "other.txt" if "other.txt" in prompt else "control.txt"
-        counts[name] += 1
-        prompts.append(prompt)
-        bad = name == failed_pass and file == "control.txt"
-        if first_only and counts[name] > 1:
-            bad = False
+        if concurrent_first_recovery and name == failed_pass and file == "control.txt":
+            assert healthy_sibling_entered.wait(timeout=10), "healthy sibling did not reach transport"
+        with transport_lock:
+            counts[name] += 1
+            prompts.append(prompt)
+            file_role_counts[file, name] += 1
+            attempt = file_role_counts[file, name]
+            if concurrent_first_recovery and name == failed_pass and file == "other.txt":
+                healthy_sibling_entered.set()
+        bad = name == failed_pass and file == "control.txt" and (not first_only or attempt == 1)
         response = value if bad else _healthy(file)
         if isinstance(response, Exception):
             raise response
         if api:
-            if bad and recovered and counts[name] > 1:
+            if bad and recovered and attempt > 1:
                 response = _healthy(file)
             if isinstance(response, Exception):
                 raise response
