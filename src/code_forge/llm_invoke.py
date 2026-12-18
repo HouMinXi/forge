@@ -158,6 +158,117 @@ class SendDeadlineError(LLMInvokeError):
         )
 
 
+class InvocationCancelledError(LLMInvokeError):
+    """Local control stop raised when an invocation's send gate is closed.
+
+    Never marked as a timeout or retryable failure (`is_timeout=False`,
+    `retryable=False`, `kind="cancelled"`) so coordinator unwind never trips or
+    mutates run-level circuit breakers.
+    """
+
+    def __init__(self) -> None:
+        super().__init__(
+            "invocation cancelled after coordinator unwind; further dispatch denied",
+            duration_s=0.0,
+            is_timeout=False,
+            retryable=False,
+            kind="cancelled",
+        )
+
+
+class _InvocationSendGate:
+    """Orders HTTP send admission against coordinator cancellation under one short lock.
+
+    Never held across socket/network I/O:
+    - `admit()` acquires `_lock`, rejects with `InvocationCancelledError` if
+      `_cancelled` is True, otherwise increments `_admitted_count` and releases
+      `_lock` before any socket work begins.
+    - `cancel()` acquires the same `_lock`, latches `_cancelled = True`, records
+      `_admitted_at_cancel = _admitted_count`, sets `_event` to wake any retry
+      backoff wait, and releases `_lock`.
+    """
+
+    __slots__ = (
+        "_admitted_at_cancel",
+        "_admitted_count",
+        "_cancelled",
+        "_event",
+        "_lock",
+        "_post_cancel_rejections",
+    )
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._cancelled = False
+        self._admitted_count = 0
+        self._admitted_at_cancel: int | None = None
+        self._post_cancel_rejections = 0
+        self._event = threading.Event()
+
+    def admit(self) -> int:
+        with self._lock:
+            if self._cancelled:
+                self._post_cancel_rejections += 1
+                raise InvocationCancelledError()
+            self._admitted_count += 1
+            return self._admitted_count
+
+    def check_open(self) -> None:
+        with self._lock:
+            if self._cancelled:
+                raise InvocationCancelledError()
+
+    def cancel(self) -> int:
+        with self._lock:
+            if not self._cancelled:
+                self._cancelled = True
+                self._admitted_at_cancel = self._admitted_count
+                self._event.set()
+            return (
+                self._admitted_at_cancel
+                if self._admitted_at_cancel is not None
+                else self._admitted_count
+            )
+
+    def sleep_or_cancel(self, delay_s: float) -> None:
+        if self._event.wait(timeout=max(0.0, float(delay_s))):
+            raise InvocationCancelledError()
+        self.check_open()
+
+    def snapshot(self) -> dict[str, int | bool | None]:
+        with self._lock:
+            return {
+                "cancelled": self._cancelled,
+                "admitted_count": self._admitted_count,
+                "admitted_at_cancel": self._admitted_at_cancel,
+                "post_cancel_admissions": (
+                    0
+                    if self._admitted_at_cancel is None
+                    else self._admitted_count - self._admitted_at_cancel
+                ),
+                "post_cancel_rejections": self._post_cancel_rejections,
+            }
+
+
+_ACTIVE_INVOCATION_SEND_GATE: contextvars.ContextVar[_InvocationSendGate | None] = (
+    contextvars.ContextVar("_ACTIVE_INVOCATION_SEND_GATE", default=None)
+)
+
+
+def _check_invocation_send_gate() -> None:
+    gate = _ACTIVE_INVOCATION_SEND_GATE.get()
+    if gate is not None:
+        gate.check_open()
+
+
+def _sleep_with_invocation_send_gate(delay_s: float) -> None:
+    gate = _ACTIVE_INVOCATION_SEND_GATE.get()
+    if gate is not None:
+        gate.sleep_or_cancel(delay_s)
+    else:
+        time.sleep(delay_s)
+
+
 class InvalidJSONResponseError(LLMInvokeError):
     """A final parse rejection that retains the acquired response text."""
 
@@ -703,6 +814,9 @@ def _open_url(req, timeout_s):
     bypass the per-response bound and the send budget both. Ordinary calls keep
     urllib's default redirect behavior untouched.
     """
+    send_gate = _ACTIVE_INVOCATION_SEND_GATE.get()
+    if send_gate is not None:
+        send_gate.admit()
     policy = _CORRECTION_READ_POLICY.get()
     budget = _OPENAI_POST_BUDGET.get()
     if policy is not None or budget is not None:
@@ -3195,6 +3309,7 @@ def _maybe_correct_literal_excerpts(
     remaining = entry_deadline - time.monotonic()
     if remaining < 1:
         return result
+    _check_invocation_send_gate()
     if not owner.reserve():
         return result
     budget = int(min(_EXCERPT_CORRECTION_TIMEOUT_CAP, remaining))
@@ -3265,7 +3380,7 @@ def _maybe_correct_literal_excerpts(
             _audit_cause="excerpt_repair",
             **({"_audit_scope": audit_scope} if audit_scope is not None else {}),
         )
-    except (MemoryError, KeyboardInterrupt, SystemExit):
+    except (MemoryError, KeyboardInterrupt, SystemExit, InvocationCancelledError):
         raise
     except (AuditPersistenceError, SendDeadlineError) as control:
         # These carry control, not just failure: an audit that could not be
@@ -3583,6 +3698,7 @@ def llm_invoke(
     if not strict_response and _needs_excerpt_repair(
         result.content, expected_keys, l1_evidence_required=l1_evidence_required
     ):
+        _check_invocation_send_gate()
         repaired, extra, extra_s = _repair_missing_excerpts(
             result.content,
             prompt,
@@ -3609,6 +3725,7 @@ def llm_invoke(
         and expected_keys is None
         and result.raw_response is not None
     ):
+        _check_invocation_send_gate()
         result = _maybe_correct_literal_excerpts(
             result,
             prompt=prompt,
@@ -4019,7 +4136,7 @@ def _repair_missing_excerpts(
                     else {}
                 ),
             )
-    except (AuditPersistenceError, SendDeadlineError):
+    except (AuditPersistenceError, SendDeadlineError, InvocationCancelledError):
         raise
     except LLMInvokeError as exc:
         if _blocking_send_audit_failed(_audit_scope):
@@ -4215,7 +4332,7 @@ def _continue_truncated(
                 if ledger is None:
                     exc._add_prior_usage(observed)
                 raise
-            except (AuditPersistenceError, SendDeadlineError):
+            except (AuditPersistenceError, SendDeadlineError, InvocationCancelledError):
                 raise
             except LLMInvokeError as exc:
                 if _blocking_send_audit_failed(_audit_scope):
@@ -4447,7 +4564,7 @@ def _retry_with_more_headroom(
             )
         else:
             content, usage_data = _invoke_vertex(prompt, widened, timeout_s)
-    except TruncationBreakerError:
+    except (TruncationBreakerError, InvocationCancelledError):
         raise
     except LLMInvokeError as exc:
         if isinstance(exc, (AuditPersistenceError, SendDeadlineError)) or _blocking_send_audit_failed(
@@ -4580,6 +4697,7 @@ def _invoke_api(
     # the converted TimeoutError, applying retry logic.
     ledger = _CallLedger()
     for attempt in range(max_attempts):
+        _check_invocation_send_gate()
         # Fail fast before any network call once the run-level breaker
         # has tripped: further passes would only repeat the same
         # truncation-and-recover cycle against a capped backend.
@@ -4699,6 +4817,7 @@ def _invoke_api(
                                 retryable=False,
                             ) from exc
                         if not correction_active and attempt + 1 < max_attempts:
+                            _check_invocation_send_gate()
                             corrected_prompt = _json_correction_prompt(
                                 prompt,
                                 content,
@@ -4737,7 +4856,9 @@ def _invoke_api(
                     retryable=retry_timeout,
                 ) from exc
         except LLMInvokeError as exc:
-            if isinstance(exc, SendDeadlineError) or _blocking_send_audit_failed(_audit_scope):
+            if isinstance(
+                exc, (SendDeadlineError, InvocationCancelledError)
+            ) or _blocking_send_audit_failed(_audit_scope):
                 raise
             # Ordinary syntax-correction failures include the first response
             # once. Strict/control exits above retain the raw primary fields.
@@ -4776,6 +4897,7 @@ def _invoke_api(
                 # `exc` there would be undone on the way out and the
                 # exhaustion diagnosis would be lost.
                 spent_error = None
+                _check_invocation_send_gate()
                 try:
                     recovered = _continue_truncated(
                         prompt,
@@ -4801,7 +4923,7 @@ def _invoke_api(
                         refused._add_prior_usage(ledger.usage)
                     refused.duration_s = time.monotonic() - start
                     raise
-                except (AuditPersistenceError, SendDeadlineError):
+                except (AuditPersistenceError, SendDeadlineError, InvocationCancelledError):
                     raise
                 except LLMInvokeError as spent:
                     if _blocking_send_audit_failed(_audit_scope):
@@ -4853,6 +4975,7 @@ def _invoke_api(
 
                 wider = None
                 if partial.strip() and "{" in partial:
+                    _check_invocation_send_gate()
                     try:
                         wider = _retry_with_more_headroom(
                             prompt,
@@ -4942,8 +5065,9 @@ def _invoke_api(
             # delay is printed BEFORE the sleep, so the gap between two lines
             # is the sleep plus the NEXT attempt's duration. The line does not
             # say how long an attempt took.
+            _check_invocation_send_gate()
             _emit_retrying(backend.name, attempt, max_attempts, delay, cause)
-            time.sleep(delay)
+            _sleep_with_invocation_send_gate(delay)
             continue
         break  # success
 

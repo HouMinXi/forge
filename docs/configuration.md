@@ -113,6 +113,20 @@ config-file default or session default -- it does not cause an error.
 
 ---
 
+### FORGE_L1_GROUP_CONCURRENCY
+
+Grouped API reviews run up to two groups at once by default, with up to
+three L1 passes per group. Results are collected in declared group order.
+Set `FORGE_L1_GROUP_CONCURRENCY=0` to run groups serially without changing
+parallel dispatch of passes within each group. An explicit value enables
+group concurrency only if it is `1`, `true`, `yes`, or `on` (case-insensitive).
+
+`FORGE_L1_SERIAL=1` takes precedence and serializes both groups and passes.
+CLI backends and single-group reviews do not use cross-group concurrency.
+With parallel groups, an already admitted request cannot be recalled if an
+earlier group trips a breaker; contending groups may also spend their shared
+excerpt-correction allowance in a different order.
+
 ### FORGE_L1_SERIAL
 
 Runs the L1 review passes one at a time instead of in parallel. Only `1`,
