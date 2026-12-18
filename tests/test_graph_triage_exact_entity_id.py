@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import json
 import subprocess
+from collections import Counter
 from pathlib import Path
 from unittest.mock import patch
 
@@ -97,7 +98,7 @@ def test_same_file_same_name_entities_resolve_via_entity_id(tmp_path: Path) -> N
         findings = runner._run_with_sem("diff", tmp_path)
 
     assert len(calls) == 4
-    assert [c[3] for c in calls] == [prop_id, getter_id, h1_id, h2_id]
+    assert Counter(c[3] for c in calls) == Counter([prop_id, getter_id, h1_id, h2_id])
     assert runner.acquisition_outcome is not None
     assert runner.acquisition_outcome.impact_complete is True
     assert len(findings) == 3

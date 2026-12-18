@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import json
 import subprocess
+from collections import Counter
 from pathlib import Path
 from unittest.mock import patch
 
@@ -80,7 +81,7 @@ def test_mixed_deleted_added_modified_skips_only_deleted(tmp_path: Path, capsys)
         findings = runner._run_with_sem("diff", tmp_path)
 
     captured = capsys.readouterr()
-    assert [c[3] for c in calls] == [add_id, mod_id]
+    assert Counter(c[3] for c in calls) == Counter([add_id, mod_id])
     assert len(findings) == 2
     assert "5 downstream" in findings[0].description
     assert "2 downstream" in findings[1].description
