@@ -6255,6 +6255,7 @@
     "tests/test_cli_phase_progress.py::test_advisory_failure_preserves_main_verdict[subagent-PASS-failure-failed: error]",
     "tests/test_cli_phase_progress.py::test_advisory_failure_preserves_main_verdict[subprocess-FAIL-timeout-failed: timeout]",
     "tests/test_cli_phase_progress.py::test_advisory_output_precedes_phase_end",
+    "tests/test_cli_phase_progress.py::test_assertion_metrics_preserve_sub_millisecond_timing",
     "tests/test_cli_phase_progress.py::test_assertion_phase_reports_actual_outcome[failure-test-assertion phase failed: error]",
     "tests/test_cli_phase_progress.py::test_assertion_phase_reports_actual_outcome[no-tests-test-assertion phase skipped: no test files]",
     "tests/test_cli_phase_progress.py::test_assertion_phase_reports_actual_outcome[success-test-assertion phase done: findings=0]",
