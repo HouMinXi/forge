@@ -119,55 +119,77 @@ def enumerate_worktree_closure_paths(
     return sorted(rel for rel in rel_set if not _is_excluded_runtime_artifact(rel))
 
 
+def _read_worktree_file(root: Path, rel: str) -> tuple[int, bytes] | None:
+    """Read an admitted file without following symlinks at any path component."""
+    parts = _validate_rel_parts(rel)
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    fd = os.open(root, flags)
+    try:
+        try:
+            for part in parts[:-1]:
+                successor = os.open(part, flags, dir_fd=fd)
+                os.close(fd)
+                fd = successor
+            file_fd = os.open(parts[-1], os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=fd)
+        except FileNotFoundError:
+            return None
+        with os.fdopen(file_fd, "rb") as handle:
+            info = os.fstat(handle.fileno())
+            if not stat.S_ISREG(info.st_mode) or info.st_mode & 0o7000:
+                raise ValueError("unsupported working tree entry")
+            data = handle.read()
+            if _file_generation(os.fstat(handle.fileno())) != _file_generation(info):
+                raise ValueError("working tree file changed while reading")
+        return stat.S_IMODE(info.st_mode), data
+    finally:
+        os.close(fd)
+
+
+def _worktree_manifest_digest(root: Path, rel_paths: list[str]) -> tuple[str, int] | None:
+    """Canonical digest shared by the live closure and its materialized copy."""
+    records = []
+    try:
+        for rel in sorted(set(rel_paths)):
+            entry = _read_worktree_file(root, rel)
+            if entry is None:
+                records.append(("missing", rel))
+            else:
+                mode, data = entry
+                records.append(("file", rel, mode, len(data), hashlib.sha256(data).hexdigest()))
+    except (OSError, ValueError):
+        return None
+    serialized = json.dumps(records, separators=(",", ":"), ensure_ascii=True)
+    return hashlib.sha256(serialized.encode()).hexdigest(), len(records)
+
+
 def hash_worktree_closure(
     source_root: Path,
     extra_paths: list[str] | None = None,
 ) -> tuple[str, int] | None:
-    """Hash tracked and untracked files, including Git-ignored test inputs.
+    """Hash tracked, untracked and ignored inputs; refuse ambiguous entries."""
+    paths = enumerate_worktree_closure_paths(source_root, extra_paths)
+    return _worktree_manifest_digest(source_root, paths) if paths is not None else None
 
-    Returns ``None`` (fail-closed) if the closure cannot be completely enumerated
-    and read, including symlinks, other non-regular entries, unreadable files, or
-    git enumeration failures.
-    """
-    rel_paths = enumerate_worktree_closure_paths(source_root, extra_paths)
-    if rel_paths is None:
+
+def materialized_worktree_digest(dest: Path, admitted_paths: list[str]) -> str | None:
+    """Re-read the tree that will be mounted and refuse unexpected entries."""
+    admitted = set(admitted_paths)
+    parents = {p.as_posix() for rel in admitted for p in Path(rel).parents}
+    try:
+        pending = [dest]
+        while pending:
+            for entry in pending.pop().iterdir():
+                rel = entry.relative_to(dest).as_posix()
+                if stat.S_ISDIR(entry.lstat().st_mode):
+                    if rel not in parents:
+                        return None
+                    pending.append(entry)
+                elif rel not in admitted:
+                    return None
+        result = _worktree_manifest_digest(dest, admitted_paths)
+        return result[0] if result is not None else None
+    except OSError:
         return None
-
-    records: list[list[object]] = []
-    for rel_posix in rel_paths:
-        full = source_root / rel_posix
-        try:
-            st = os.lstat(full)
-        except FileNotFoundError:
-            records.append(["missing", rel_posix])
-            continue
-        except OSError:
-            return None
-        if stat.S_ISLNK(st.st_mode):
-            # A link's text is not a binding of what a test reads.
-            return None
-        if stat.S_ISREG(st.st_mode):
-            try:
-                data = full.read_bytes()
-            except OSError:
-                return None
-            records.append(
-                [
-                    "file",
-                    rel_posix,
-                    int(st.st_mode & 0o7777),
-                    len(data),
-                    hashlib.sha256(data).hexdigest(),
-                ]
-            )
-        else:
-            # Fail-closed on sockets, FIFOs, device nodes, or unexpected directories.
-            return None
-
-    digest = hashlib.sha256(
-        json.dumps(records, separators=(",", ":"), sort_keys=False).encode("utf-8")
-    ).hexdigest()
-    return digest, len(records)
 
 
 _MOUNTPOINT_SKELETON = (
@@ -422,6 +444,8 @@ def capture_runtime_env_binding(
 
 
 def _validate_rel_parts(rel_posix: str) -> list[str]:
+    if rel_posix in {".forge_l2_iso_in.json", ".forge_l2_iso_out.json"}:
+        raise ValueError("working tree contains an isolated runner protocol path")
     parts = rel_posix.split("/")
     if any(part.lower() in {"", ".", "..", ".git"} or "\\" in part for part in parts):
         raise ValueError(f"unsupported working tree entry: {rel_posix!r}")
@@ -432,52 +456,21 @@ def materialize_working_subset(
     source_root: Path,
     admitted_rel_paths: list[str],
     dest: Path,
-) -> dict[str, str]:
-    """Materialize admitted WORKING-tree bytes into ``dest`` (1:1 with hashed set).
-
-    Preserves working-tree bytes, uses exclusive ``"xb"`` writes, preserves
-    executable bit (``0o755``), and rejects absolute/escaping symlinks or
-    unsupported entry types.
-    """
-    source_root = source_root.resolve()
-    dest = dest.resolve()
-    file_hashes: dict[str, str] = {}
-    links: list[tuple[Path, str]] = []
-
+) -> int:
+    """Copy admitted files, preserving permissions and refusing symbolic links."""
+    count = 0
     for rel in sorted(set(admitted_rel_paths)):
-        parts = _validate_rel_parts(rel)
-        src = source_root.joinpath(*parts)
-        dst = dest.joinpath(*parts)
-        try:
-            st = os.lstat(src)
-        except FileNotFoundError:
+        entry = _read_worktree_file(source_root, rel)
+        if entry is None:
             continue
+        mode, data = entry
+        dst = dest.joinpath(*_validate_rel_parts(rel))
         dst.parent.mkdir(parents=True, exist_ok=True)
-        if stat.S_ISLNK(st.st_mode):
-            target = os.readlink(src)
-            if len(target.encode("utf-8", "surrogateescape")) > 4096:
-                raise ValueError(f"unsupported link target: {rel}")
-            links.append((dst, target))
-            file_hashes[rel] = "symlink:" + hashlib.sha256(target.encode("utf-8")).hexdigest()
-        elif stat.S_ISREG(st.st_mode):
-            raw = src.read_bytes()
-            with dst.open("xb") as handle:
-                handle.write(raw)
-            mode_tag = "100755" if (st.st_mode & 0o111) else "100644"
-            if mode_tag == "100755":
-                dst.chmod(0o755)
-            file_hashes[rel] = f"{mode_tag}:{hashlib.sha256(raw).hexdigest()}"
-        else:
-            raise ValueError(f"unsupported working tree entry type: {rel}")
-
-    for path, target in links:
-        if Path(target).is_absolute():
-            raise ValueError(f"absolute working link: {path.relative_to(dest)!s}")
-        path.symlink_to(target)
-    for path, _ in links:
-        if not path.resolve().is_relative_to(dest):
-            raise ValueError(f"working link leaves the snapshot: {path.relative_to(dest)!s}")
-    return file_hashes
+        with dst.open("xb") as handle:
+            handle.write(data)
+            os.fchmod(handle.fileno(), mode)
+        count += 1
+    return count
 
 
 def prepare_empty_root(root: Path) -> Path:
@@ -571,7 +564,7 @@ def capture_l2_snapshot_binding(sm: Any) -> dict[str, Any] | None:
     admitted_paths = enumerate_worktree_closure_paths(source_root, also_copy)
     if admitted_paths is None:
         return None
-    closure = hash_worktree_closure(source_root, also_copy)
+    closure = _worktree_manifest_digest(source_root, admitted_paths)
     if closure is None:
         return None
     worktree_digest, file_count = closure

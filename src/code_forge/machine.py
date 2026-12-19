@@ -3996,6 +3996,7 @@ class StateMachine:
         _iso_mat_dir: Path | None = None
         _iso_empty_root: Path | None = None
         _use_bwrap_iso = False
+        _materialized_input_mismatch = False
         _iso_attempted = False
         _iso_proc_ok = False
         _iso_results_parity_ok = False
@@ -4008,7 +4009,11 @@ class StateMachine:
             import shutil as _shutil
             import tempfile as _tempfile
             import time as _time
-            from .l2_snapshot_reuse import materialize_working_subset, run_mutation_isolated_bwrap
+            from .l2_snapshot_reuse import (
+                materialize_working_subset,
+                materialized_worktree_digest,
+                run_mutation_isolated_bwrap,
+            )
 
             _admitted = snap_before.get("admitted_paths")
             _iso_mat_dir = Path(_tempfile.mkdtemp(prefix="forge_l2_mat_"))
@@ -4017,20 +4022,26 @@ class StateMachine:
                 if not isinstance(_admitted, list) or not _admitted or not baseline_cmd:
                     raise ValueError("admitted_paths or baseline_cmd missing for isolated L2")
                 _t_mat = _time.monotonic()
-                _mat_hashes = materialize_working_subset(
+                _materialized_count = materialize_working_subset(
                     self._source_root(),
                     _admitted,
                     _iso_mat_dir,
                 )
+                actual = materialized_worktree_digest(_iso_mat_dir, _admitted)
+                expected = snap_before["components"].get("worktree_and_test_files_closure")
+                _materialized_input_mismatch = actual is None or actual != expected
                 self._l2_last_materialization = {
                     "reused": False,
-                    "materialized_file_count": len(_mat_hashes),
+                    "materialized_file_count": _materialized_count,
+                    "materialized_input_verified": not _materialized_input_mismatch,
                     "materialize_ms": round((_time.monotonic() - _t_mat) * 1000.0, 2),
                     "snapshot_digest_prefix": snap_before["snapshot_digest"][:16],
                 }
                 # Reuse outer `native` decision (canonical `run_mutation` or
                 # factory `partial(run_mutation, cwd=source_root)`).
-                _use_bwrap_iso = True
+                _use_bwrap_iso = not _materialized_input_mismatch
+                if _materialized_input_mismatch:
+                    self._l2_snapshot_cache = None
             except Exception:  # noqa: BLE001 - fail-closed on materialization error
                 self._l2_snapshot_cache = None
                 _fallback_to_host = True
@@ -4067,7 +4078,10 @@ class StateMachine:
                     ),
                     **proof_kwargs,
                 }
-                if _use_bwrap_iso and _iso_mat_dir is not None and _iso_empty_root is not None:
+                if _materialized_input_mismatch:
+                    l2_findings = []
+                    l2_infra = ["L2: materialized working tree does not match the bound input"]
+                elif _use_bwrap_iso and _iso_mat_dir is not None and _iso_empty_root is not None:
                     from .l2_snapshot_reuse import isolated_target_venv
 
                     _iso_attempted = True

@@ -142,7 +142,9 @@ the duration of the review.
 The isolated runner mounts only those directories from the prepared root,
 plus the bound Python runtimes and reviewed worktree. It does not mount the
 live system `/usr`. Forge hashes the admitted runtime file contents and
-checks them before reuse. If the root is unset, is unreadable, or cannot be
+checks them before reuse. It also re-reads the materialized worktree before
+launch and refuses to measure it if its files do not match the bound manifest.
+If the root is unset, is unreadable, or cannot be
 bound completely, Forge runs normal L2 without writing or using a reuse
 entry. A change to the root, a test dependency, or the admitted worktree
 invalidates an earlier entry. A cached native measurement is still subject

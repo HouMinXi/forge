@@ -20,6 +20,7 @@ from code_forge.falsify import StubFalsifier
 from code_forge.l2_snapshot_reuse import (
     InRunL2SnapshotCache,
     capture_l2_snapshot_binding,
+    enumerate_worktree_closure_paths,
     hash_worktree_closure,
 )
 from code_forge.machine import StateMachine
@@ -372,9 +373,8 @@ def test_isolated_exit0_but_inventory_results_mismatch_marks_receipt_invalid_and
 
     fake_binding = {
         "snapshot_digest": "digest-stub-mismatch-01",
-        "components": {"worktree_and_test_files_closure": "c1"},
-        "closure_file_count": 2,
-        "admitted_paths": ["src/pkg/__init__.py", "src/pkg/calc.py"],
+        "components": {"worktree_and_test_files_closure": hash_worktree_closure(repo)[0]},
+        "admitted_paths": enumerate_worktree_closure_paths(repo),
     }
     with (
         patch("code_forge.l2_snapshot_reuse.capture_l2_snapshot_binding", return_value=fake_binding),
@@ -467,9 +467,8 @@ def test_isolated_failure_waits_for_child_exit_falls_back_to_host_and_next_round
     sm = _make_sm(repo, enable_reuse=True, l2_runner=_fake_host_native)
     fake_binding = {
         "snapshot_digest": "digest-fallback-nocache-01",
-        "components": {"worktree_and_test_files_closure": "c1"},
-        "closure_file_count": 2,
-        "admitted_paths": ["src/pkg/__init__.py", "src/pkg/calc.py"],
+        "components": {"worktree_and_test_files_closure": hash_worktree_closure(repo)[0]},
+        "admitted_paths": enumerate_worktree_closure_paths(repo),
     }
     with (
         patch("code_forge.machine.is_native_mutation_runner", return_value=True),
@@ -531,9 +530,8 @@ def test_isolated_failure_refuses_host_fallback_if_children_not_exited(tmp_path:
     sm = _make_sm(repo, enable_reuse=True, l2_runner=_fake_host_native)
     fake_binding = {
         "snapshot_digest": "digest-unreaped-01",
-        "components": {"worktree_and_test_files_closure": "c1"},
-        "closure_file_count": 2,
-        "admitted_paths": ["src/pkg/__init__.py", "src/pkg/calc.py"],
+        "components": {"worktree_and_test_files_closure": hash_worktree_closure(repo)[0]},
+        "admitted_paths": enumerate_worktree_closure_paths(repo),
     }
     with (
         patch("code_forge.machine.is_native_mutation_runner", return_value=True),
@@ -1308,6 +1306,7 @@ def test_real_native_runtime_dependency_bytes_invalidate_without_version_change(
         assert before is not None
         sm._run_l2_phase()
         assert sm._l2_snapshot_events[-1]["cache_written"] is True
+        assert sm._l2_last_materialization["materialized_input_verified"] is True
         sm._state.consecutive_clean_rounds = 1
         sm._state.round_history = [prior_round]
         sm._run_l2_phase()
@@ -1362,3 +1361,81 @@ def test_system_runtime_binding_fails_closed_and_checks_actual_bytes(tmp_path, m
     assert changed is not None and changed != before
     os.mkfifo(usr / "not_a_regular_input")
     assert _fingerprint_system_runtime(_system_runtime_binds()) is None
+
+
+def test_worktree_aba_rejects_wrong_materialization_before_measurement(
+    tmp_path: Path, enable_bound_system_runtime
+) -> None:
+    import code_forge.l2_snapshot_reuse as l2
+
+    repo, ext_cfg = _init_real_mutmut_repo(tmp_path)
+    sm = _make_real_isolated_sm(repo, ext_cfg)
+    # Change a test outside the reviewed source, leaving the normal mutation
+    # source guard unchanged at every observation.
+    fixture = repo / "tests" / "test_calc.py"
+    initial = fixture.read_bytes()
+    alternate = initial.replace(b"== 5", b"== 6")
+    assert alternate != initial
+    before = capture_l2_snapshot_binding(sm)
+    assert before is not None
+    original_copy = l2.materialize_working_subset
+    copied = []
+
+    def copy_between_changes(source, paths, dest):
+        fixture.write_bytes(alternate)
+        try:
+            count = original_copy(source, paths, dest)
+            copied.append((dest / fixture.relative_to(repo)).read_bytes())
+            return count
+        finally:
+            fixture.write_bytes(initial)
+
+    with (
+        patch.object(l2, "materialize_working_subset", side_effect=copy_between_changes),
+        patch.object(l2, "run_mutation_isolated_bwrap") as spawn,
+    ):
+        assert sm._run_l2_phase() == []
+        spawn.assert_not_called()
+
+    assert copied == [alternate]
+    assert capture_l2_snapshot_binding(sm) == before
+    assert sm._l2_last_materialization["materialized_input_verified"] is False
+    event = sm._l2_snapshot_events[-1]
+    assert not event["isolated_attempted"]
+    assert not event["fallback_to_host"]
+    assert not event["native_receipt_valid"]
+    assert not event["cache_written"]
+    assert event["dirs_removed_after_validation"] is True
+    assert sm._l2_snapshot_cache is None
+    assert sm._mutation_bound_failure is True
+    assert any("materialized working tree does not match" in msg for msg in sm._state.infra_errors)
+
+
+def test_worktree_materialization_checks_modes_missing_entries_and_extras(tmp_path: Path) -> None:
+    from code_forge.l2_snapshot_reuse import materialize_working_subset, materialized_worktree_digest
+
+    repo, _ = _init_repo(tmp_path)
+    source = repo / "src/pkg/calc.py"
+    source.chmod(0o750)
+    # The absent tracked file must be recorded as absent, not silently dropped
+    # from the comparable path set.
+    (repo / "src/pkg/__init__.py").unlink()
+    paths = enumerate_worktree_closure_paths(repo)
+    bound = hash_worktree_closure(repo)
+    assert paths is not None and bound is not None
+    dest = tmp_path / "copy"
+    dest.mkdir()
+    materialize_working_subset(repo, paths, dest)
+    assert materialized_worktree_digest(dest, paths) == bound[0]
+    copy = dest / "src/pkg/calc.py"
+    assert (copy.stat().st_mode & 0o777) == 0o750
+    copy.chmod(0o755)
+    assert materialized_worktree_digest(dest, paths) != bound[0]
+    copy.chmod(0o750)
+    (dest / "src/pkg/__init__.py").write_bytes(b"")
+    assert materialized_worktree_digest(dest, paths) != bound[0]
+    (dest / "src/pkg/__init__.py").unlink()
+    (dest / "unexpected-test-input").write_bytes(b"x")
+    assert materialized_worktree_digest(dest, paths) is None
+    (repo / ".forge_l2_iso_out.json").write_bytes(b"")
+    assert hash_worktree_closure(repo) is None
