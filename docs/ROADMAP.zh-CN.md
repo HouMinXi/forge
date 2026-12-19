@@ -2,6 +2,8 @@
 
 [English](ROADMAP.md)
 
+审查证据、抓虫和性能进展见[审查流水线路线图](review-pipeline-roadmap.zh-CN.md)；性能实验详见[英文性能路线图](review-performance-roadmap.md)。
+
 已经发布的、正在测的、接下来要做的。日期是里程碑在 `main` 上收口的那一天。每一条都能在代码树或 `git log` 里找到对应物，没有把计划写成功能的情况。
 
 ## 已发布的里程碑
