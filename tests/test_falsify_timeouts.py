@@ -702,3 +702,72 @@ def test_vertex_shared_timeout_rejected_before_api_or_auth(monkeypatch):
     assert calls == []
     assert RealFalsifier(backend=backend).falsify(_finding()) == Disposition.DISMISSED
     assert calls == ["vertex"]
+
+
+def test_json_correction_loopback_read_timeout_keeps_only_observed_usage(monkeypatch):
+    monkeypatch.setenv("NO_PROXY", "127.0.0.1")
+    monkeypatch.setenv("LOCAL_C23_TIMEOUT_KEY", "dummy-key")
+    prompts = []
+    correction_headers_sent = threading.Event()
+    release_response = threading.Event()
+
+    class CorrectionsHandler(BaseHTTPRequestHandler):
+        def do_POST(self):  # noqa: N802
+            request = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            prompts.append(request["messages"][0]["content"])
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            if len(prompts) == 1:
+                payload = json.dumps(
+                    {
+                        "choices": [
+                            {
+                                "message": {"content": '{"verdict": invalid}'},
+                                "finish_reason": "stop",
+                            }
+                        ],
+                        "usage": {"prompt_tokens": 23, "completion_tokens": 7},
+                    }
+                ).encode()
+                self.send_header("Content-Length", str(len(payload)))
+                self.end_headers()
+                self.wfile.write(payload)
+                return
+            self.send_header("Content-Length", "20")
+            self.end_headers()
+            self.wfile.flush()
+            correction_headers_sent.set()
+            release_response.wait(timeout=10)
+
+        def log_message(self, *args):
+            pass
+
+    observations = []
+    finding = _finding()
+    with ThreadingHTTPServer(("127.0.0.1", 0), CorrectionsHandler) as server:
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            falsifier = RealFalsifier(
+                backend=_api_backend(server.server_port),
+                observer=observations.append,
+                falsify_timeout_s=2,
+            )
+            with pytest.raises(invoke.LLMInvokeError) as caught:
+                falsifier.falsify(finding)
+        finally:
+            release_response.set()
+            server.shutdown()
+            thread.join()
+
+    assert len(prompts) == 2
+    assert prompts[1].startswith(prompts[0] + "\n\nYour previous response ")
+    assert correction_headers_sent.is_set()
+    error = caught.value
+    assert error.is_timeout and not error.retryable
+    assert not isinstance(error, invoke.SendDeadlineError)
+    assert error.observed_usage is not None
+    assert (error.observed_usage.input_tokens, error.observed_usage.output_tokens) == (23, 7)
+    assert error.usage is None
+    assert observations == []
+    assert finding.disposition == Disposition.CONFIRMED
