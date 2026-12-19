@@ -2,6 +2,8 @@
 
 [中文版](ROADMAP.zh-CN.md)
 
+See the [review performance roadmap](review-performance-roadmap.md) and the [review evidence and evaluation roadmap (Chinese)](review-pipeline-roadmap.zh-CN.md).
+
 What has shipped, what is being measured now, and what comes next. Dates are
 the day a milestone closed on `main`. Each line names something you can find
 in the tree or in `git log`; nothing here is a plan dressed up as a feature.
