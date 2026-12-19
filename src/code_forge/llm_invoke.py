@@ -741,6 +741,31 @@ def _require_http_scheme(url: str) -> None:
 # deadline) and the round records the failure -- cheaper than a
 # 40-minute stall, and a fresh round retries the whole pass anyway.
 _IDLE_READ_TIMEOUT_S = 900
+_IDLE_READ_TIMEOUT_OVERRIDE: contextvars.ContextVar[int | None] = contextvars.ContextVar(
+    "_IDLE_READ_TIMEOUT_OVERRIDE", default=None
+)
+_INVOKE_SHARED_DEADLINE: contextvars.ContextVar[float | None] = contextvars.ContextVar(
+    "_INVOKE_SHARED_DEADLINE", default=None
+)
+
+
+def _effective_idle_read_timeout_s() -> int:
+    override = _IDLE_READ_TIMEOUT_OVERRIDE.get()
+    return override if (type(override) is int and override > 0) else _IDLE_READ_TIMEOUT_S
+
+
+def _sleep_bounded_by_shared_deadline(delay_s: float, *, started_at: float) -> None:
+    shared = _INVOKE_SHARED_DEADLINE.get()
+    if shared is None:
+        _sleep_with_invocation_send_gate(delay_s)
+        return
+    remaining = shared - time.monotonic()
+    if remaining <= 0:
+        raise SendDeadlineError(duration_s=max(0.0, time.monotonic() - started_at))
+    if delay_s >= remaining:
+        _sleep_with_invocation_send_gate(max(0.0, remaining))
+        raise SendDeadlineError(duration_s=max(0.0, time.monotonic() - started_at))
+    _sleep_with_invocation_send_gate(delay_s)
 
 
 @dataclass
@@ -817,6 +842,12 @@ def _open_url(req, timeout_s):
     send_gate = _ACTIVE_INVOCATION_SEND_GATE.get()
     if send_gate is not None:
         send_gate.admit()
+    shared_deadline = _INVOKE_SHARED_DEADLINE.get()
+    if shared_deadline is not None:
+        remaining_shared = shared_deadline - time.monotonic()
+        if remaining_shared <= 0:
+            raise SendDeadlineError()
+        timeout_s = min(timeout_s, remaining_shared)
     policy = _CORRECTION_READ_POLICY.get()
     budget = _OPENAI_POST_BUDGET.get()
     if policy is not None or budget is not None:
@@ -954,7 +985,7 @@ def _read_with_deadline(response, deadline, backend_name, *, read=None, close_on
     # The bound actually installed: the idle window clamped to the
     # remaining deadline, so a path whose budget is tighter than the
     # idle window reports the number that fired, not the constant.
-    idle_installed = min(_IDLE_READ_TIMEOUT_S, remaining)
+    idle_installed = min(_effective_idle_read_timeout_s(), remaining)
 
     def _worker():
         try:
@@ -1141,7 +1172,7 @@ def _read_sse(response, deadline=None, backend_name="", *, wire_capture=None) ->
                 deadline,
                 backend_name,
                 LLMInvokeError,
-                _IDLE_READ_TIMEOUT_S,
+                _effective_idle_read_timeout_s(),
                 policy=capture_policy,
             )
         else:
@@ -3004,11 +3035,14 @@ class _ExcerptCorrectionAllowance:
 
 
 def _correction_transport_deadline(timeout_s: float) -> float:
-    """Keep every correction send/read inside its original absolute window."""
+    """Clamp send/read socket deadlines to active correction or shared budget (does not preempt sync OS DNS)."""
     deadline = time.monotonic() + timeout_s
     policy = _CORRECTION_READ_POLICY.get()
     if policy is not None and policy.deadline is not None:
         deadline = min(deadline, policy.deadline)
+    shared = _INVOKE_SHARED_DEADLINE.get()
+    if shared is not None:
+        deadline = min(deadline, shared)
     return deadline
 
 
@@ -3560,6 +3594,8 @@ def llm_invoke(
     review_diff: str | None = None,
     _excerpt_allowance=None,
     _audit_scope=None,
+    idle_timeout_s: Optional[int] = None,
+    shared_deadline_s: Optional[float] = None,
     _no_continuation: bool = False,
     _audit_cause: str = "initial",
 ) -> LLMResult:
@@ -3612,6 +3648,15 @@ def llm_invoke(
     """
     if type(strict_response) is not bool:
         raise ValueError("strict_response must be a bool")
+    if idle_timeout_s is not None and (type(idle_timeout_s) is not int or idle_timeout_s < 0):
+        raise ValueError("idle_timeout_s must be a non-negative int or None")
+    if shared_deadline_s is not None and (
+        isinstance(shared_deadline_s, bool)
+        or not isinstance(shared_deadline_s, (int, float))
+        or not math.isfinite(shared_deadline_s)
+        or shared_deadline_s <= 0
+    ):
+        raise ValueError("shared_deadline_s must be a positive number or None")
     if type(l1_evidence_required) is not bool:
         raise ValueError("l1_evidence_required must be a bool")
     if strict_response and l1_evidence_required:
@@ -3673,25 +3718,42 @@ def llm_invoke(
                     "applied. Remove them, or make this an api backend." % (backend.name, field),
                     retryable=False,
                 )
+        _cli_timeout = max(1, int(shared_deadline_s)) if shared_deadline_s is not None else timeout_s
         result = _invoke_cli(
-            prompt, backend, timeout_s, reply_keys=reply_keys, strict_response=strict_response
+            prompt, backend, _cli_timeout, reply_keys=reply_keys, strict_response=strict_response
         )
     elif backend.type == "api":
-        result = _invoke_api(
-            prompt,
-            backend,
-            timeout_s,
-            expected_keys=expected_keys,
-            max_attempts=max_attempts,
-            initial_delay_s=initial_delay_s,
-            continuation_breaker=continuation_breaker,
-            retry_timeout=retry_timeout,
-            reply_keys=reply_keys,
-            strict_response=strict_response,
-            _no_continuation=_no_continuation,
-            _audit_scope=audit_scope,
-            _audit_cause=_audit_cause,
+        _idle_tok = (
+            _IDLE_READ_TIMEOUT_OVERRIDE.set(idle_timeout_s)
+            if (type(idle_timeout_s) is int and idle_timeout_s > 0)
+            else None
         )
+        _shared_tok = (
+            _INVOKE_SHARED_DEADLINE.set(time.monotonic() + float(shared_deadline_s))
+            if shared_deadline_s is not None
+            else None
+        )
+        try:
+            result = _invoke_api(
+                prompt,
+                backend,
+                timeout_s,
+                expected_keys=expected_keys,
+                max_attempts=max_attempts,
+                initial_delay_s=initial_delay_s,
+                continuation_breaker=continuation_breaker,
+                retry_timeout=retry_timeout,
+                reply_keys=reply_keys,
+                strict_response=strict_response,
+                _no_continuation=_no_continuation,
+                _audit_scope=audit_scope,
+                _audit_cause=_audit_cause,
+            )
+        finally:
+            if _shared_tok is not None:
+                _INVOKE_SHARED_DEADLINE.reset(_shared_tok)
+            if _idle_tok is not None:
+                _IDLE_READ_TIMEOUT_OVERRIDE.reset(_idle_tok)
     else:
         raise LLMInvokeError("unsupported backend type: %r" % backend.type)
 
@@ -4284,6 +4346,7 @@ def _continue_truncated(
             "",
         ).replace("<partial>", "")[-2000:]
         prompt_c = CONTINUE_PROMPT % tail
+        _cont_started_at = time.monotonic()
         _attempt = 0
         while _attempt < budget:
             # A trip recorded by another worker between attempts stops
@@ -4291,7 +4354,10 @@ def _continue_truncated(
             if breaker is not None:
                 breaker.check_tripped()
             if _attempt > 0:
-                time.sleep(_CONTINUE_DELAY_S)
+                if _INVOKE_SHARED_DEADLINE.get() is None:
+                    time.sleep(_CONTINUE_DELAY_S)
+                else:
+                    _sleep_bounded_by_shared_deadline(_CONTINUE_DELAY_S, started_at=_cont_started_at)
             try:
                 if backend.format == "openai":
                     cont, usage_c = _invoke_openai(
@@ -4856,6 +4922,9 @@ def _invoke_api(
                     retryable=retry_timeout,
                 ) from exc
         except LLMInvokeError as exc:
+            if isinstance(exc, SendDeadlineError) and _INVOKE_SHARED_DEADLINE.get() is not None:
+                _with_recorded_usage(exc, ledger.usage)
+                raise
             if isinstance(
                 exc, (SendDeadlineError, InvocationCancelledError)
             ) or _blocking_send_audit_failed(_audit_scope):
@@ -4923,7 +4992,11 @@ def _invoke_api(
                         refused._add_prior_usage(ledger.usage)
                     refused.duration_s = time.monotonic() - start
                     raise
-                except (AuditPersistenceError, SendDeadlineError, InvocationCancelledError):
+                except SendDeadlineError as deadline_error:
+                    if _INVOKE_SHARED_DEADLINE.get() is not None:
+                        _with_recorded_usage(deadline_error, ledger.usage)
+                    raise
+                except (AuditPersistenceError, InvocationCancelledError):
                     raise
                 except LLMInvokeError as spent:
                     if _blocking_send_audit_failed(_audit_scope):
@@ -4989,6 +5062,10 @@ def _invoke_api(
                             **({"_audit_scope": _audit_scope} if _audit_scope is not None else {}),
                             ledger=ledger,
                         )
+                    except SendDeadlineError as deadline_error:
+                        if _INVOKE_SHARED_DEADLINE.get() is not None:
+                            _with_recorded_usage(deadline_error, ledger.usage)
+                        raise
                     except ProviderRefusalError as refused:
                         if _blocking_send_audit_failed(_audit_scope):
                             raise
@@ -5066,8 +5143,19 @@ def _invoke_api(
             # is the sleep plus the NEXT attempt's duration. The line does not
             # say how long an attempt took.
             _check_invocation_send_gate()
+            _shared_now = _INVOKE_SHARED_DEADLINE.get()
+            if _shared_now is not None and (_shared_now - time.monotonic() <= 0):
+                _dl_err = SendDeadlineError(duration_s=max(0.0, time.monotonic() - start))
+                if ledger.usage is not None:
+                    _dl_err = ledger.finish(_dl_err, final=False)
+                raise _dl_err from None
             _emit_retrying(backend.name, attempt, max_attempts, delay, cause)
-            _sleep_with_invocation_send_gate(delay)
+            try:
+                _sleep_bounded_by_shared_deadline(delay, started_at=start)
+            except SendDeadlineError as _dl_err:
+                if ledger.usage is not None:
+                    _dl_err = ledger.finish(_dl_err, final=False)
+                raise
             continue
         break  # success
 

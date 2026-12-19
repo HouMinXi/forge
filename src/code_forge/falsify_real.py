@@ -7,7 +7,7 @@ verify each L1 candidate.  Maps the verdict to a Disposition value.
 from __future__ import annotations
 
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from io import StringIO
 from typing import Optional
 
@@ -230,11 +230,21 @@ class RealFalsifier(Falsifier):
         context_rows=None,
         *,
         observer: Callable[[FalsificationObservation], object] | None = None,
+        falsify_timeout_s: int = 0,
+        falsify_idle_timeout_s: int = 0,
     ):
+        for _name, _val in (
+            ("falsify_timeout_s", falsify_timeout_s),
+            ("falsify_idle_timeout_s", falsify_idle_timeout_s),
+        ):
+            if type(_val) is not int or _val < 0:
+                raise ValueError(f"{_name} must be a non-negative int")
         # Trusted in-process callers only. No config, model, or CLI input can
         # enable this internal observer; it must be safe to call concurrently.
         self._observer = observer
         self._backend = backend
+        self._falsify_timeout_s = falsify_timeout_s
+        self._falsify_idle_timeout_s = falsify_idle_timeout_s
         # FactRows from context sources (RemovedSymbolReaders today). The
         # A4-0 misses that remained were refactor-shaped changes whose
         # wrongness lives in a reader the hunk does not show; this hands
@@ -247,6 +257,12 @@ class RealFalsifier(Falsifier):
         # described the upstream fix as a defect. None keeps the old
         # prompt byte-for-byte so that number can be re-run.
         self._diff_text = diff_text
+
+    def _effective_backend(self) -> Optional[BackendConfig]:
+        be = self._backend
+        if be is None or self._falsify_timeout_s <= 0:
+            return be
+        return replace(be, timeout_s=self._falsify_timeout_s)
 
     def falsify(self, finding: StateFinding, *, host_audit=None) -> Disposition:
         result = self._falsify(finding, host_audit=host_audit)
@@ -303,12 +319,21 @@ class RealFalsifier(Falsifier):
         # grind to max_total_rounds learning nothing. llm_invoke already
         # owns the retry budget; exhausting it is an infrastructure
         # outcome, and the caller routes it as one.
+        effective_be = self._effective_backend()
+        invoke_extra: dict = {}
+        if self._falsify_timeout_s > 0:
+            invoke_extra["timeout_s"] = self._falsify_timeout_s
+            invoke_extra["shared_deadline_s"] = float(self._falsify_timeout_s)
+        if self._falsify_idle_timeout_s > 0:
+            invoke_extra["idle_timeout_s"] = self._falsify_idle_timeout_s
+        if host_audit is not None:
+            invoke_extra["host_audit"] = host_audit
         result = llm_invoke(
             prompt,
-            backend=self._backend,
+            backend=effective_be,
             expected_keys=frozenset({"verdict", "reasoning"}),
             reply_keys=_FALSIFY_REPLY_KEYS,
-            **({"host_audit": host_audit} if host_audit is not None else {}),
+            **invoke_extra,
         )
         response = result.content
 
