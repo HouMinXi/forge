@@ -723,6 +723,7 @@ time.sleep(60)
 
 def test_dynamic_ledger_change_between_r0_and_r1_re_evaluates_dispositions_on_cache_hit(
     tmp_path: Path,
+    enable_bound_system_runtime,
 ) -> None:
     """When `.code-forge/ledger.jsonl` changes between Round 0 and Round 1:
     1) `.code-forge/ledger.jsonl` is excluded from `worktree_and_test_files_closure`, so

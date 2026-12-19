@@ -247,7 +247,7 @@
     "tests/test_l2_baseline_timeout.py": 1.309,
     "tests/test_l2_infra_credit.py": 0.31,
     "tests/test_l2_infra_host_rounds.py": 2.075,
-    "tests/test_l2_snapshot_reuse.py": 290.0,
+    "tests/test_l2_snapshot_reuse.py": 310.0,
     "tests/test_launcher_source_loading.py": 68.062,
     "tests/test_ledger.py": 0.061,
     "tests/test_ledger_findings.py": 0.078,

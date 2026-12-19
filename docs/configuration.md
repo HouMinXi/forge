@@ -148,7 +148,6 @@ entry. A change to the root, a test dependency, or the admitted worktree
 invalidates an earlier entry. A cached native measurement is still subject
 to the current ledger dispositions on every replay.
 
-
 ### FORGE_L1_SERIAL
 
 Runs the L1 review passes one at a time instead of in parallel. Only `1`,
