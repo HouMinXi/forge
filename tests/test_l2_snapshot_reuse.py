@@ -49,10 +49,14 @@ def _init_repo(tmp_path: Path, *, gate_cfg: dict | None = None) -> tuple[Path, P
     )
     subprocess.run(["git", "init", "-q"], cwd=repo, env=env, check=True)
     subprocess.run(["git", "config", "user.name", "Test"], cwd=repo, env=env, check=True)
-    subprocess.run(["git", "config", "user.email", "test@example.invalid"], cwd=repo, env=env, check=True)
+    subprocess.run(
+        ["git", "config", "user.email", "test@example.invalid"], cwd=repo, env=env, check=True
+    )
     subprocess.run(["git", "add", *to_add], cwd=repo, env=env, check=True)
     subprocess.run(["git", "commit", "-qm", "init"], cwd=repo, env=env, check=True)
-    (pkg / "calc.py").write_text("def add(a: int, b: int) -> int:\n    return a + b + 0\n", encoding="utf-8")
+    (pkg / "calc.py").write_text(
+        "def add(a: int, b: int) -> int:\n    return a + b + 0\n", encoding="utf-8"
+    )
     return repo, cfg_dir
 
 
@@ -114,7 +118,9 @@ def test_capture_binding_fails_closed_non_native_runner(tmp_path: Path) -> None:
 def test_capture_binding_fails_closed_non_working_target(tmp_path: Path) -> None:
     repo, _ = _init_repo(tmp_path, gate_cfg={"test": {"command": ["pytest", "-q"]}})
     sm = _make_sm(repo, enable_reuse=True)
-    sm.resolved_review = type(sm.resolved_review)(**{**sm.resolved_review.__dict__, "target_kind": "COMMIT"})
+    sm.resolved_review = type(sm.resolved_review)(
+        **{**sm.resolved_review.__dict__, "target_kind": "COMMIT"}
+    )
     assert capture_l2_snapshot_binding(sm) is None
 
 
@@ -124,7 +130,11 @@ def test_capture_binding_fails_closed_missing_also_copy(tmp_path: Path) -> None:
         gate_cfg={"test": {"command": ["pytest", "-q"], "also_copy": ["missing_dir/"]}},
     )
     sm = _make_sm(repo, enable_reuse=True)
-    with patch.object(sm, "_load_trusted_gate_config", return_value={"test": {"command": ["pytest", "-q"], "also_copy": ["missing_dir/"]}}):
+    with patch.object(
+        sm,
+        "_load_trusted_gate_config",
+        return_value={"test": {"command": ["pytest", "-q"], "also_copy": ["missing_dir/"]}},
+    ):
         assert capture_l2_snapshot_binding(sm) is None
 
 
@@ -152,7 +162,9 @@ def test_run_l2_phase_fail_closed_falls_back_when_binding_none(tmp_path: Path) -
     with (
         patch("code_forge.machine.is_native_mutation_runner", return_value=True),
         patch("code_forge.l2_snapshot_reuse.capture_l2_snapshot_binding", return_value=None),
-        patch.object(sm, "_load_trusted_gate_config", return_value={"test": {"command": ["pytest", "-q"]}}),
+        patch.object(
+            sm, "_load_trusted_gate_config", return_value={"test": {"command": ["pytest", "-q"]}}
+        ),
     ):
         sm._run_l2_phase()
 
@@ -190,7 +202,9 @@ def test_run_l2_phase_fail_closed_falls_back_when_decode_fails_on_hit(tmp_path: 
         patch("code_forge.l2_snapshot_reuse.capture_l2_snapshot_binding", return_value=fake_binding),
         patch("code_forge.machine.mutation_source_guard_matches", return_value=True),
         patch("code_forge.machine.decode_mutation_survivor_details", side_effect=[None, []]),
-        patch.object(sm, "_load_trusted_gate_config", return_value={"test": {"command": ["pytest", "-q"]}}),
+        patch.object(
+            sm, "_load_trusted_gate_config", return_value={"test": {"command": ["pytest", "-q"]}}
+        ),
     ):
         sm._run_l2_phase()
 
@@ -224,6 +238,8 @@ def test_l2_snapshot_cache_is_cleared_at_next_run(tmp_path: Path) -> None:
     sm._l2_snapshot_cache = object()
     sm._reset_run_state()
     assert sm._l2_snapshot_cache is None
+
+
 def test_isolated_exit0_but_inventory_results_mismatch_marks_receipt_invalid_and_skips_cache(
     tmp_path: Path,
 ) -> None:
@@ -303,8 +319,15 @@ def test_isolated_exit0_but_inventory_results_mismatch_marks_receipt_invalid_and
     }
     with (
         patch("code_forge.l2_snapshot_reuse.capture_l2_snapshot_binding", return_value=fake_binding),
-        patch("code_forge.l2_snapshot_reuse.run_mutation_isolated_bwrap", side_effect=_stub_bwrap_exit0_mismatch),
-        patch.object(sm, "_load_trusted_gate_config", return_value={"test": {"command": ["/usr/bin/python3", "-m", "pytest", "-q"]}}),
+        patch(
+            "code_forge.l2_snapshot_reuse.run_mutation_isolated_bwrap",
+            side_effect=_stub_bwrap_exit0_mismatch,
+        ),
+        patch.object(
+            sm,
+            "_load_trusted_gate_config",
+            return_value={"test": {"command": ["/usr/bin/python3", "-m", "pytest", "-q"]}},
+        ),
     ):
         # Round 0
         sm._run_l2_phase()
@@ -342,9 +365,9 @@ def test_isolated_failure_waits_for_child_exit_falls_back_to_host_and_next_round
     tmp_path: Path,
 ) -> None:
     """When isolated execution fails AFTER starting:
-      1. Host fallback runs ONLY after isolated process & children confirm exit.
-      2. Even when host fallback succeeds with valid native carrier, cache_written == False.
-      3. Next round misses cache (cache_hit == False).
+    1. Host fallback runs ONLY after isolated process & children confirm exit.
+    2. Even when host fallback succeeds with valid native carrier, cache_written == False.
+    3. Next round misses cache (cache_hit == False).
     """
     repo, _ = _init_repo(tmp_path, gate_cfg={"test": {"command": ["pytest", "-q"]}})
     timeline: list[str] = []
@@ -393,7 +416,11 @@ def test_isolated_failure_waits_for_child_exit_falls_back_to_host_and_next_round
         patch("code_forge.machine.is_native_mutation_runner", return_value=True),
         patch("code_forge.l2_snapshot_reuse.capture_l2_snapshot_binding", return_value=fake_binding),
         patch("code_forge.l2_snapshot_reuse.run_mutation_isolated_bwrap", side_effect=_failing_bwrap),
-        patch.object(sm, "_load_trusted_gate_config", return_value={"test": {"command": ["/usr/bin/python3", "-m", "pytest", "-q"]}}),
+        patch.object(
+            sm,
+            "_load_trusted_gate_config",
+            return_value={"test": {"command": ["/usr/bin/python3", "-m", "pytest", "-q"]}},
+        ),
     ):
         # Round 0: isolated fails -> child exit confirmed -> host runs and succeeds -> NO cache written
         sm._run_l2_phase()
@@ -453,7 +480,11 @@ def test_isolated_failure_refuses_host_fallback_if_children_not_exited(tmp_path:
         patch("code_forge.machine.is_native_mutation_runner", return_value=True),
         patch("code_forge.l2_snapshot_reuse.capture_l2_snapshot_binding", return_value=fake_binding),
         patch("code_forge.l2_snapshot_reuse.run_mutation_isolated_bwrap", side_effect=_unreaped_bwrap),
-        patch.object(sm, "_load_trusted_gate_config", return_value={"test": {"command": ["/usr/bin/python3", "-m", "pytest", "-q"]}}),
+        patch.object(
+            sm,
+            "_load_trusted_gate_config",
+            return_value={"test": {"command": ["/usr/bin/python3", "-m", "pytest", "-q"]}},
+        ),
     ):
         sm._run_l2_phase()
         assert host_calls == 0
@@ -462,16 +493,18 @@ def test_isolated_failure_refuses_host_fallback_if_children_not_exited(tmp_path:
         assert ev0["fallback_to_host"] is False
         assert ev0["cache_written"] is False
         assert sm._l2_snapshot_cache is None
+
+
 def test_real_bwrap_subprocess_exit0_mismatch_and_timeout_process_group_cleanup(
     tmp_path: Path,
 ) -> None:
     """Exercise real `run_mutation_isolated_bwrap` over actual bwrap:
-      1) Subprocess exits 0 inside bwrap but tampers with `results_records` ->
-         `verify_isolated_results_parity` fails -> `StateMachine` sets
-         `native_receipt_valid=False`, `cache_written=False`, and Round 1 misses cache.
-      2) Subprocess spawns a sleeping child inside bwrap and exceeds `timeout_s` ->
-         `_terminate_isolated_process_group` kills & reaps both parent and child
-         (`child_cleanup_confirmed=True`) before returning.
+    1) Subprocess exits 0 inside bwrap but tampers with `results_records` ->
+       `verify_isolated_results_parity` fails -> `StateMachine` sets
+       `native_receipt_valid=False`, `cache_written=False`, and Round 1 misses cache.
+    2) Subprocess spawns a sleeping child inside bwrap and exceeds `timeout_s` ->
+       `_terminate_isolated_process_group` kills & reaps both parent and child
+       (`child_cleanup_confirmed=True`) before returning.
     """
     from functools import partial
 
@@ -516,6 +549,7 @@ target_deps = json.loads(subprocess.check_output(
     [target_cmd[0], "-c", dependency_probe, "/opt/venv"], text=True, encoding="utf-8"
 ))
 out_path.write_text(json.dumps({
+    "schema": 1,
     "findings": [],
     "infra": [],
     "evidence": {
@@ -576,6 +610,29 @@ out_path.write_text(json.dumps({
         assert ev1["isolated_attempted"] is True
         assert ev1["cache_written"] is False
 
+    # Successful process and matching inventory are necessary but cannot
+    # transfer authority to an unsupported finding shape.
+    invalid_finding = tampered_inner.replace(
+        '"pkg.calc.x_add__mutmut_1": "survived"', '"pkg.calc.x_add__mutmut_1": "killed"'
+    ).replace('"findings": []', '"findings": [{"__dc__": "not-an-allowed-type", "fields": {}}]')
+    fresh_sm = _make_sm(repo, enable_reuse=True, l2_runner=partial(run_mutation, cwd=repo))
+    with (
+        patch("code_forge.l2_snapshot_reuse._INNER_MUTATION_SCRIPT", invalid_finding),
+        patch.object(
+            fresh_sm,
+            "_load_trusted_gate_config",
+            return_value={"test": {"command": [python, "-m", "pytest", "-q"]}},
+        ),
+    ):
+        assert not [f for f in fresh_sm._run_l2_phase() if f.source == "MUTANT"]
+        meta = fresh_sm._l2_last_materialization
+        assert meta["bwrap_rc"] == 0
+        assert meta["results_parity_ok"] is True
+        assert meta["output_schema_valid"] is False
+        assert fresh_sm._l2_snapshot_events[-1]["fallback_to_host"] is False
+        assert fresh_sm._l2_snapshot_events[-1]["cache_written"] is False
+        assert fresh_sm._l2_snapshot_cache is None
+
     # Part B: Real bwrap spawns a background child and hangs past timeout_s
     hanging_inner = """
 import subprocess, time
@@ -602,18 +659,20 @@ time.sleep(60)
     assert meta["timed_out"] is True
     assert meta["isolated_ok"] is False
     assert meta["child_cleanup_confirmed"] is True
+
+
 def test_dynamic_ledger_change_between_r0_and_r1_re_evaluates_dispositions_on_cache_hit(
     tmp_path: Path,
 ) -> None:
     """When `.code-forge/ledger.jsonl` changes between Round 0 and Round 1:
-      1) `.code-forge/ledger.jsonl` is excluded from `worktree_and_test_files_closure`, so
-         Round 1 still hits the Round 0 isolated snapshot cache (`cache_hit == True`, zero
-         extra isolated/host mutation calls).
-      2) Round 1 replays the raw carrier through `decode_mutation_survivor_details` and
-         `StateMachine` executes live `apply_mutation_ledger_dispositions` against the updated
-         ledger: Round 0 sees the survivor as `DISMISSED` (from initial `DISPROVED` ledger row),
-         then appending a newer `CONFIRMED` ledger row before Round 1 causes Round 1 to rule
-         the exact same cached survivor `CONFIRMED` without re-running mutmut.
+    1) `.code-forge/ledger.jsonl` is excluded from `worktree_and_test_files_closure`, so
+       Round 1 still hits the Round 0 isolated snapshot cache (`cache_hit == True`, zero
+       extra isolated/host mutation calls).
+    2) Round 1 replays the raw carrier through `decode_mutation_survivor_details` and
+       `StateMachine` executes live `apply_mutation_ledger_dispositions` against the updated
+       ledger: Round 0 sees the survivor as `DISMISSED` (from initial `DISPROVED` ledger row),
+       then appending a newer `CONFIRMED` ledger row before Round 1 causes Round 1 to rule
+       the exact same cached survivor `CONFIRMED` without re-running mutmut.
     """
     from functools import partial
 
@@ -777,6 +836,8 @@ def test_dynamic_ledger_change_between_r0_and_r1_re_evaluates_dispositions_on_ca
             eligible_measurement=sm._mutation_measurement_eligible,
         )
         assert [f.disposition for f in r1_findings] == [Disposition.CONFIRMED]
+
+
 def _init_real_mutmut_repo(
     tmp_path: Path,
     *,
@@ -928,7 +989,9 @@ def test_real_native_invalidation_tracked_and_untracked_test_file_1byte_change(
         assert digest_r1 != digest_r0
 
         sm._state.consecutive_clean_rounds = 2
-        sm._state.round_history.append({"round": 1, "fixpoint": "CLEAN", "clean_credit_action": "earned"})
+        sm._state.round_history.append(
+            {"round": 1, "fixpoint": "CLEAN", "clean_credit_action": "earned"}
+        )
 
         # (1b) Replace exactly 1 byte in UNTRACKED test file outside reviewed path (same byte length)
         raw_untracked = untracked_test.read_bytes()
@@ -1056,22 +1119,12 @@ def test_real_native_mutant_timeout_carrier_never_cached_and_reruns_next_round(
     import code_forge.l2_snapshot_reuse as l2_mod
 
     calc_loop_code = (
-        "def countdown(n: int) -> int:\n"
-        "    i = 0\n"
-        "    while i < n:\n"
-        "        i += 1\n"
-        "    return i\n"
+        "def countdown(n: int) -> int:\n    i = 0\n    while i < n:\n        i += 1\n    return i\n"
     )
     test_loop_code = (
-        "from pkg.calc import countdown\n\n"
-        "def test_countdown():\n"
-        "    assert countdown(3) == 3\n"
+        "from pkg.calc import countdown\n\ndef test_countdown():\n    assert countdown(3) == 3\n"
     )
-    mutmut_fast_timeout = (
-        "\n[tool.mutmut]\n"
-        "timeout_multiplier = 0.05\n"
-        "timeout_constant = 0.05\n"
-    )
+    mutmut_fast_timeout = "\n[tool.mutmut]\ntimeout_multiplier = 0.05\ntimeout_constant = 0.05\n"
     repo, ext_cfg = _init_real_mutmut_repo(
         tmp_path,
         calc_body=calc_loop_code,
@@ -1139,3 +1192,63 @@ def test_real_native_mutant_timeout_carrier_never_cached_and_reruns_next_round(
         assert ev1["isolated_attempted"] is True
         assert ev1["cache_written"] is False
         assert sm._l2_snapshot_cache is None
+
+
+def test_real_native_runtime_dependency_bytes_invalidate_without_version_change(tmp_path: Path) -> None:
+    import shutil
+    import sysconfig
+
+    import code_forge.l2_snapshot_reuse as l2_mod
+
+    repo, ext_cfg = _init_real_mutmut_repo(tmp_path)
+    prefix = Path(sys.prefix).resolve()
+    target = tmp_path / "isolated-target"
+    shutil.copytree(prefix, target, symlinks=True)
+    # CI's setup-python prefix is not itself a venv. Make its copy an
+    # explicitly closed environment without depending on a workstation path.
+    cfg = target / "pyvenv.cfg"
+    if not cfg.exists():
+        cfg.write_text(
+            f"home = {Path(sys._base_executable).parent}\ninclude-system-site-packages = false\n",
+            encoding="utf-8",
+        )
+    target_site = target / Path(sysconfig.get_path("purelib")).resolve().relative_to(prefix)
+    dependency = target_site / "forge_l2_fixture_dep.py"
+    dependency.write_text('MARKER = "old"\n', encoding="utf-8")
+    test_path = repo / "tests" / "test_calc.py"
+    test_path.write_text(
+        test_path.read_text(encoding="utf-8")
+        + "\nimport forge_l2_fixture_dep\ndef test_runtime_dep():\n"
+        + '    assert forge_l2_fixture_dep.MARKER in {"old", "new"}\n',
+        encoding="utf-8",
+    )
+    gate = ext_cfg / ".code-forge" / "gate.yaml"
+    gate.write_text(
+        f'test:\n  command: ["{target / "bin/python"}", "-m", "pytest", "tests/", "-q"]\n'
+        "  timeout_seconds: 60\n  mutation_timeout_seconds: 60\n",
+        encoding="utf-8",
+    )
+    sm = _make_real_isolated_sm(repo, ext_cfg)
+    prior_round = {"round": 0, "fixpoint": "CLEAN", "clean_credit_action": "earned"}
+    original = l2_mod.run_mutation_isolated_bwrap
+    with patch.object(l2_mod, "run_mutation_isolated_bwrap", wraps=original) as isolated:
+        before = capture_l2_snapshot_binding(sm)
+        assert before is not None
+        sm._run_l2_phase()
+        assert sm._l2_snapshot_events[-1]["cache_written"] is True
+        sm._state.consecutive_clean_rounds = 1
+        sm._state.round_history = [prior_round]
+        sm._run_l2_phase()
+        assert sm._l2_snapshot_events[-1]["cache_hit"] is True
+        assert isolated.call_count == 1
+
+        dependency.write_text('MARKER = "new"\n', encoding="utf-8")
+        after = capture_l2_snapshot_binding(sm)
+        assert after is not None
+        assert {
+            key for key in after["components"] if before["components"][key] != after["components"][key]
+        } == {"runtime_env_and_deps"}
+        sm._run_l2_phase()
+        assert sm._l2_snapshot_events[-1]["cache_hit"] is False
+        assert sm._l2_snapshot_events[-1]["cache_written"] is True
+        assert isolated.call_count == 2

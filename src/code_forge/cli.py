@@ -5977,7 +5977,9 @@ def _run(args, env, cwd: Path, *, audit_diagnostics=None) -> Verdict:
                 clear_local_assertion_report(state_path)
             verdict = _run_hold_loop(
                 test_config_root=test_config_root,
-                l2_clean_round_snapshot_reuse=bool(getattr(args, "l2_clean_round_snapshot_reuse", False)),
+                l2_clean_round_snapshot_reuse=bool(
+                    getattr(args, "l2_clean_round_snapshot_reuse", False)
+                ),
                 mode=mode,
                 falsifier=falsifier,
                 autofixer=autofixer,

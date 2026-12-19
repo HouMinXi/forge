@@ -23,9 +23,9 @@ from __future__ import annotations
 
 import copy
 import hashlib
-import importlib.metadata
 import json
 import os
+import shutil
 import stat
 import subprocess
 import sys
@@ -33,12 +33,14 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from .disposition import Disposition
 from .gate_check import config_root_is_outside_review
 from .git import resolve_git_ref, write_tree
 from .mutation import is_native_mutation_runner
 from .mutation_dispatch import adapter_for_path
 from .mutation_engines.isolate import SandboxSpec, Supervisor
 from .mutation_findings import mutation_review_context
+from .state import StateFinding
 
 _EXCLUDED_RUNTIME_FILES = {
     ".code-forge/state.json",
@@ -203,76 +205,108 @@ def _sha256_file(path: Path) -> str | None:
         return None
 
 
-def capture_runtime_env_binding(
-    *,
-    python_executable: str | Path | None = None,
-    venv_dir: Path | None = None,
-    key_packages: tuple[str, ...] = ("pytest", "mutmut", "pyyaml"),
-) -> dict[str, Any] | None:
-    """Bind host interpreter (/usr), venv metadata, and key dependency versions.
+def _isolated_launcher(command: list[str]) -> Path | None:
+    if not command or not isinstance(command[0], str):
+        return None
+    exe = command[0]
+    if not Path(exe).is_absolute():
+        if "/" in exe or chr(92) in exe:
+            return None
+        exe = shutil.which(exe) or ""
+    if not exe:
+        return None
+    launcher = Path(exe)
+    if not launcher.is_file() or launcher.parent.name != "bin":
+        return None
+    return launcher
 
-    Returns ``None`` (fail-closed) whenever any required runtime signal cannot
-    be read or verified.
+
+def isolated_target_venv(command: list[str]) -> Path | None:
+    """Find the exact prefix the isolated launcher will mount."""
+    launcher = _isolated_launcher(command)
+    return launcher.parent.resolve().parent if launcher is not None else None
+
+
+def _runtime_tree_digest(roots: tuple[Path, ...]) -> str | None:
+    """Bind file bytes, paths, modes and link identities of mounted Python inputs."""
+    digest = hashlib.sha256()
+    for root in roots:
+        pending = [root]
+        while pending:
+            path = pending.pop()
+            before = path.lstat()
+            rel = str(path.relative_to(root))
+            mode = before.st_mode
+            if stat.S_ISDIR(mode):
+                pending.extend(sorted(path.iterdir(), reverse=True))
+                content = ""
+            elif stat.S_ISREG(mode):
+                content = _sha256_file(path)
+                after = path.lstat()
+                if content is None or any(
+                    getattr(before, key) != getattr(after, key)
+                    for key in ("st_dev", "st_ino", "st_mode", "st_size", "st_mtime_ns", "st_ctime_ns")
+                ):
+                    return None
+            elif stat.S_ISLNK(mode):
+                target = path.resolve(strict=True)
+                if not any(target.is_relative_to(r) for r in roots):
+                    return None
+                # The target is encountered in its own mounted tree.
+                content = (os.readlink(path), str(target))
+            else:
+                return None
+            digest.update(json.dumps((str(root), rel, mode, content), ensure_ascii=True).encode())
+            digest.update(b"\n")
+    return digest.hexdigest()
+
+
+def capture_runtime_env_binding(
+    *, target_venv_dir: Path, forge_venv_dir: Path, forge_src_dir: Path
+) -> dict[str, Any] | None:
+    """Bind the mounted Python environments and Forge implementation by content.
+
+    This is a Python runtime fingerprint, not a snapshot of arbitrary system
+    executables or data accessible via the sandbox's system mounts.
     """
     try:
-        exe = Path(python_executable if python_executable is not None else sys.executable)
-        exe_real = exe.resolve(strict=True)
-        exe_stat = os.stat(exe_real)
-        exe_sha = _sha256_file(exe_real)
-        if exe_sha is None:
-            return None
-
-        resolved_venv = Path(venv_dir if venv_dir is not None else sys.prefix).resolve(strict=True)
-        pyvenv_cfg = resolved_venv / "pyvenv.cfg"
-        pyvenv_sha = _sha256_file(pyvenv_cfg) if pyvenv_cfg.exists() else None
-        if resolved_venv != Path(sys.base_prefix).resolve() and pyvenv_sha is None:
-            return None
-
-        dist_records = sorted(
-            {
-                (
-                    (dist.metadata.get("Name") or "").lower(),
-                    str(dist.version or ""),
-                )
-                for dist in importlib.metadata.distributions()
-                if dist.metadata.get("Name")
-            }
-        )
-        if not dist_records:
-            return None
-
-        key_pkg_map: dict[str, str] = {}
-        for pkg in key_packages:
-            try:
-                ver = importlib.metadata.version(pkg)
-            except importlib.metadata.PackageNotFoundError:
-                return None
-            key_pkg_map[pkg] = ver
-
-        os_rel = Path("/usr/lib/os-release")
-        os_rel_sha = _sha256_file(os_rel) if os_rel.is_file() else None
-
-        payload = {
-            "python_executable": str(exe),
-            "python_realpath": str(exe_real),
-            "python_size": int(exe_stat.st_size),
-            "python_sha256": exe_sha,
-            "python_version": sys.version,
-            "prefix": str(resolved_venv),
-            "base_prefix": str(Path(sys.base_prefix).resolve()),
-            "pyvenv_cfg_sha256": pyvenv_sha,
-            "os_release_sha256": os_rel_sha,
-            "key_packages": key_pkg_map,
-            "distributions_sha256": hashlib.sha256(
-                json.dumps(dist_records, separators=(",", ":")).encode("utf-8")
-            ).hexdigest(),
-            "distribution_count": len(dist_records),
+        base = Path(sys.base_prefix).resolve(strict=True)
+        roots = {
+            target_venv_dir.resolve(strict=True),
+            forge_venv_dir.resolve(strict=True),
+            forge_src_dir.resolve(strict=True),
         }
-        digest = hashlib.sha256(
-            json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
-        ).hexdigest()
-        return {"digest": digest, "details": payload}
-    except Exception:  # noqa: BLE001 - fail-closed on any runtime probe error
+        for prefix in (target_venv_dir, forge_venv_dir):
+            resolved = prefix.resolve(strict=True)
+            if resolved == base:
+                if base.is_relative_to("/usr"):
+                    # Do not mistake the system prefix for an isolated venv.
+                    return None
+                continue
+            lines = (resolved / "pyvenv.cfg").read_text(encoding="utf-8").splitlines()
+            if not any(
+                key.strip().lower() == "include-system-site-packages"
+                and value.strip().lower() == "false"
+                for line in lines
+                for key, sep, value in (line.partition("="),)
+                if sep
+            ):
+                return None
+        if base.is_relative_to("/usr"):
+            # The system interpreter's stdlib and executable are outside the
+            # venv. Include its actual Python tree and launcher.
+            import sysconfig
+
+            roots.add(Path(sysconfig.get_path("stdlib")).resolve(strict=True))
+            roots.add(Path(sys._base_executable).resolve(strict=True))
+        else:
+            for name in ("bin", "lib", "lib64"):
+                directory = base / name
+                if directory.is_dir():
+                    roots.add(directory.resolve(strict=True))
+        digest = _runtime_tree_digest(tuple(sorted(roots)))
+        return {"digest": digest} if digest is not None else None
+    except (OSError, ValueError, RuntimeError):
         return None
 
 
@@ -485,7 +519,14 @@ def capture_l2_snapshot_binding(sm: Any) -> dict[str, Any] | None:
         ).encode("utf-8")
     ).hexdigest()
 
-    runtime_binding = capture_runtime_env_binding()
+    command = test_section.get("command")
+    if not isinstance(command, list) or not (target_venv := isolated_target_venv(command)):
+        return None
+    runtime_binding = capture_runtime_env_binding(
+        target_venv_dir=target_venv,
+        forge_venv_dir=Path(sys.prefix),
+        forge_src_dir=Path(__file__).resolve().parent.parent,
+    )
     if runtime_binding is None:
         return None
 
@@ -497,9 +538,7 @@ def capture_l2_snapshot_binding(sm: Any) -> dict[str, Any] | None:
         "worktree_and_test_files_closure": worktree_digest,
         "runtime_env_and_deps": runtime_binding["digest"],
     }
-    full_digest = hashlib.sha256(
-        json.dumps(components, sort_keys=True).encode("utf-8")
-    ).hexdigest()
+    full_digest = hashlib.sha256(json.dumps(components, sort_keys=True).encode("utf-8")).hexdigest()
     return {
         "snapshot_digest": full_digest,
         "components": components,
@@ -524,8 +563,6 @@ class InRunL2SnapshotCache:
 
 
 _INNER_MUTATION_SCRIPT = r"""
-import dataclasses
-import enum
 import hashlib
 import json
 import os
@@ -589,56 +626,90 @@ try:
 finally:
     _mut_mod._result_records = _orig_result_records
 
-def _ser(obj):
-    if isinstance(obj, enum.Enum):
-        return {"__enum__": f"{obj.__class__.__module__}.{obj.__class__.__qualname__}", "value": obj.value}
-    if dataclasses.is_dataclass(obj) and not isinstance(obj, type):
-        return {
-            "__dc__": f"{obj.__class__.__module__}.{obj.__class__.__qualname__}",
-            "fields": {f.name: _ser(getattr(obj, f.name)) for f in dataclasses.fields(obj)},
-        }
-    if isinstance(obj, Path):
-        return str(obj)
-    if isinstance(obj, list):
-        return [_ser(x) for x in obj]
-    if isinstance(obj, tuple):
-        return [_ser(x) for x in obj]
-    if isinstance(obj, dict):
-        return {str(k): _ser(v) for k, v in obj.items()}
-    return obj
-
 out_path.write_text(
     json.dumps({
-        "findings": _ser(list(findings)),
+        "schema": 1,
+        "findings": [{
+            "id": f.id,
+            "fingerprint": f.fingerprint,
+            "source": f.source,
+            "disposition": f.disposition.value,
+            "file": f.file,
+            "line_range": f.line_range,
+            "description": f.description,
+        } for f in findings],
         "infra": list(infra),
-        "evidence": _ser(evidence),
-        "audit": _ser(audit),
-    }),
+        "evidence": evidence,
+        "audit": audit,
+    }, allow_nan=False),
     encoding="utf-8",
 )
 """
 
+_MAX_ISOLATED_OUTPUT_BYTES = 16 * 1024 * 1024
+_MUTATION_FINDING_TEXT_FIELDS = ("id", "fingerprint", "source", "disposition", "file", "description")
 
-def _deser_obj(val):
-    import importlib
 
-    if isinstance(val, dict) and "__enum__" in val:
-        mod_name, qual = val["__enum__"].rsplit(".", 1)
-        cls = importlib.import_module(mod_name)
-        for part in qual.split("."):
-            cls = getattr(cls, part)
-        return cls(val["value"])
-    if isinstance(val, dict) and "__dc__" in val:
-        mod_name, qual = val["__dc__"].rsplit(".", 1)
-        cls = importlib.import_module(mod_name)
-        for part in qual.split("."):
-            cls = getattr(cls, part)
-        return cls(**{k: _deser_obj(v) for k, v in val["fields"].items()})
-    if isinstance(val, list):
-        return [_deser_obj(x) for x in val]
-    if isinstance(val, dict):
-        return {k: _deser_obj(v) for k, v in val.items()}
-    return val
+def _unique_object(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    obj: dict[str, Any] = {}
+    for key, val in pairs:
+        if key in obj:
+            raise ValueError("duplicate isolated output field")
+        obj[key] = val
+    return obj
+
+
+def _reject_json_constant(value: str) -> Any:
+    raise ValueError("unsupported isolated output constant")
+
+
+def _read_isolated_output(path: Path) -> dict[str, Any]:
+    # Workspace files belong to the sandbox. Never follow links or block
+    # opening a FIFO, even after the subprocess has exited successfully.
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    with os.fdopen(fd, "rb") as fh:
+        st = os.fstat(fh.fileno())
+        if not stat.S_ISREG(st.st_mode) or st.st_size > _MAX_ISOLATED_OUTPUT_BYTES:
+            raise ValueError("unsupported isolated output file")
+        data = fh.read(_MAX_ISOLATED_OUTPUT_BYTES + 1)
+    if len(data) > _MAX_ISOLATED_OUTPUT_BYTES:
+        raise ValueError("oversized isolated output")
+    raw = json.loads(
+        data.decode("utf-8"), object_pairs_hook=_unique_object, parse_constant=_reject_json_constant
+    )
+    if (
+        type(raw) is not dict
+        or raw.keys() != {"schema", "findings", "infra", "evidence", "audit"}
+        or type(raw["schema"]) is not int
+        or raw["schema"] != 1
+        or type(raw["evidence"]) is not dict
+        or type(raw["audit"]) is not dict
+    ):
+        raise ValueError("invalid isolated output envelope")
+    return raw
+
+
+def _decode_isolated_findings(rows: Any) -> list[StateFinding]:
+    if type(rows) is not list or len(rows) > 100_000:
+        raise ValueError("invalid isolated findings list")
+    result = []
+    for row in rows:
+        if (
+            type(row) is not dict
+            or row.keys() != {*_MUTATION_FINDING_TEXT_FIELDS, "line_range"}
+            or any(
+                type(row[k]) is not str or len(row[k]) > 65_536 for k in _MUTATION_FINDING_TEXT_FIELDS
+            )
+            or row["source"] not in ("MUTANT", "INFRA")
+            or row["file"] != ""
+            or row["disposition"] not in ("CONFIRMED", "DISMISSED")
+            or type(row["line_range"]) is not list
+            or len(row["line_range"]) not in (0, 2)
+            or any(type(n) is not int or n < 0 for n in row["line_range"])
+        ):
+            raise ValueError("invalid isolated finding")
+        result.append(StateFinding(**{**row, "disposition": Disposition(row["disposition"])}))
+    return result
 
 
 def verify_isolated_results_parity(
@@ -716,7 +787,9 @@ def _python_runtime_binds(
         raise ValueError("unrecognized isolated Python runtime prefix")
     reserved = tuple(Path("/") / p for p in (*_MOUNTPOINT_SKELETON, "opt/forge_venv", "opt/forge_src"))
     for protected in (*reserved, *(p.resolve() for p in protected_roots)):
-        if any(root.is_relative_to(protected) or protected.is_relative_to(root) for root in (base, alias)):
+        if any(
+            root.is_relative_to(protected) or protected.is_relative_to(root) for root in (base, alias)
+        ):
             raise ValueError("isolated Python runtime overlaps protected paths")
     if alias != base:
         if alias.is_relative_to(base) or base.is_relative_to(alias):
@@ -778,22 +851,30 @@ def run_mutation_isolated_bwrap(
     try:
         runtime_binds = _python_runtime_binds(empty_root, protected_roots)
     except (OSError, ValueError):
-        return [], ["bwrap isolated mutation: unsupported Python runtime layout"], {
-            "isolated_ok": False,
-            "child_cleanup_confirmed": True,
-            "failure_reason": "unsupported_python_runtime",
-        }
+        return (
+            [],
+            ["bwrap isolated mutation: unsupported Python runtime layout"],
+            {
+                "isolated_ok": False,
+                "child_cleanup_confirmed": True,
+                "failure_reason": "unsupported_python_runtime",
+            },
+        )
 
     target_venv_resolved = target_venv_dir.resolve()
     rewritten_cmd = list(baseline_cmd)
-    if rewritten_cmd:
-        try:
-            cmd0_p = Path(rewritten_cmd[0])
-            cmd0_norm = cmd0_p.parent.resolve() / cmd0_p.name
-            cmd0_rel = cmd0_norm.relative_to(target_venv_resolved)
-            rewritten_cmd[0] = str(Path("/opt/venv") / cmd0_rel)
-        except ValueError:
-            rewritten_cmd[0] = baseline_cmd[0]
+    launcher = _isolated_launcher(rewritten_cmd)
+    if launcher is None or launcher.parent.resolve().parent != target_venv_resolved:
+        return (
+            [],
+            ["bwrap isolated mutation: unsupported baseline launcher"],
+            {
+                "isolated_ok": False,
+                "child_cleanup_confirmed": True,
+                "failure_reason": "unsupported_baseline_launcher",
+            },
+        )
+    rewritten_cmd[0] = str(Path("/opt/venv/bin") / launcher.name)
 
     in_file = workspace_host / ".forge_l2_iso_in.json"
     out_file = workspace_host / ".forge_l2_iso_out.json"
@@ -887,30 +968,35 @@ def run_mutation_isolated_bwrap(
         "stderr_tail": (stderr_str or "").strip()[-600:],
         "stdout_tail": (stdout_str or "").strip()[-300:],
     }
-    if launch_err is not None or timed_out or not cleanup_confirmed or rc != 0 or not out_file.exists():
+    if launch_err is not None or timed_out or not cleanup_confirmed or rc != 0:
         reason = launch_err or ("timeout" if timed_out else f"rc={rc}")
         meta["failure_reason"] = reason
         return [], [f"bwrap isolated mutation failed ({reason}): {meta['stderr_tail']}"], meta
 
+    meta["isolated_proc_ok"] = True
+    # Invalid result data is not a launch failure. Do not re-execute the
+    # reviewed code on the host in response to a rejected sandbox receipt.
+    meta["isolated_ok"] = True
     try:
-        raw = _json.loads(out_file.read_text(encoding="utf-8"))
-        raw_ev = raw.get("evidence")
-        if not isinstance(raw_ev, dict):
-            meta["failure_reason"] = "missing_evidence_dict"
-            return [], ["bwrap isolated mutation output missing evidence dict"], meta
-        raw_audit = raw.get("audit") if isinstance(raw.get("audit"), dict) else None
+        raw = _read_isolated_output(out_file)
+        raw_ev = raw["evidence"]
+        raw_audit = raw["audit"]
         parity_ok, parity_reason = verify_isolated_results_parity(raw_ev, raw_audit)
         meta["audit"] = raw_audit
         meta["results_parity_ok"] = parity_ok
         meta["results_parity_error"] = parity_reason
-        if isinstance(evidence_out, dict):
-            evidence_out.update(raw_ev)
-        findings = _deser_obj(raw.get("findings") or [])
-        infra = list(raw.get("infra") or [])
-    except (OSError, ValueError, TypeError, KeyError) as exc:
+        if not parity_ok:
+            return [], ["bwrap isolated mutation output failed results parity"], meta
+        infra = raw["infra"]
+        if type(infra) is not list or any(type(msg) is not str or len(msg) > 65_536 for msg in infra):
+            raise ValueError("invalid isolated infrastructure messages")
+        findings = _decode_isolated_findings(raw["findings"])
+    except (OSError, ValueError, TypeError, KeyError, RecursionError) as exc:
         meta["failure_reason"] = f"output_decode_error:{type(exc).__name__}"
-        return [], [f"bwrap isolated mutation output decode failed: {exc}"], meta
+        meta["output_schema_valid"] = False
+        return [], ["bwrap isolated mutation output rejected"], meta
 
-    meta["isolated_proc_ok"] = True
-    meta["isolated_ok"] = True
+    meta["output_schema_valid"] = True
+    if isinstance(evidence_out, dict):
+        evidence_out.update(raw_ev)
     return findings, infra, meta

@@ -4060,20 +4060,20 @@ class StateMachine:
                     **({"also_copy": also_copy} if also_copy is not None else {}),
                     **({"timeout": mutation_timeout} if mutation_timeout is not None else {}),
                     **({"max_children": max_children} if max_children is not None else {}),
-                    **({"memory_limit_bytes": memory_limit_bytes} if memory_limit_bytes is not None else {}),
+                    **(
+                        {"memory_limit_bytes": memory_limit_bytes}
+                        if memory_limit_bytes is not None
+                        else {}
+                    ),
                     **proof_kwargs,
                 }
                 if _use_bwrap_iso and _iso_mat_dir is not None and _iso_empty_root is not None:
-                    import shutil as _shutil_which
+                    from .l2_snapshot_reuse import isolated_target_venv
 
                     _iso_attempted = True
-                    _cmd0_raw = baseline_cmd[0]
-                    _cmd0_resolved = (
-                        _cmd0_raw
-                        if ("/" in _cmd0_raw or "\\" in _cmd0_raw)
-                        else (_shutil_which.which(_cmd0_raw) or _cmd0_raw)
-                    )
-                    _target_venv = Path(_cmd0_resolved).parent.resolve().parent
+                    _target_venv = isolated_target_venv(baseline_cmd)
+                    if _target_venv is None:
+                        raise ValueError("isolated Python target disappeared")
                     _forge_venv = Path(sys.prefix)
                     _forge_src = Path(__file__).resolve().parent.parent
                     l2_findings, l2_infra, _bwrap_meta = run_mutation_isolated_bwrap(
@@ -4092,6 +4092,9 @@ class StateMachine:
                     _iso_cleanup_confirmed = bool(_bwrap_meta.get("child_cleanup_confirmed", False))
                     _iso_proc_ok = bool(_bwrap_meta.get("isolated_ok", False))
                     _iso_results_parity_ok = bool(_bwrap_meta.get("results_parity_ok", False))
+                    if _bwrap_meta.get("output_schema_valid") is False:
+                        evidence.clear()
+
                     if self._l2_last_materialization is not None:
                         self._l2_last_materialization.update(_bwrap_meta)
                     if not _iso_proc_ok:
@@ -4313,9 +4316,7 @@ class StateMachine:
                         self._l2_last_materialization["dirs_alive_at_validation"] = (
                             _dirs_alive_at_validation
                         )
-                        self._l2_last_materialization["dirs_removed_after_validation"] = (
-                            _dirs_removed
-                        )
+                        self._l2_last_materialization["dirs_removed_after_validation"] = _dirs_removed
                     self._l2_snapshot_events.append(
                         {
                             "round": round_idx,
