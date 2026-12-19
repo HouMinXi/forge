@@ -743,3 +743,367 @@ def test_dynamic_ledger_change_between_r0_and_r1_re_evaluates_dispositions_on_ca
             eligible_measurement=sm._mutation_measurement_eligible,
         )
         assert [f.disposition for f in r1_findings] == [Disposition.CONFIRMED]
+def _init_real_mutmut_repo(
+    tmp_path: Path,
+    *,
+    calc_body: str = "def add(a: int, b: int) -> int:\n    return a + b\n",
+    test_body: str = "from pkg.calc import add\n\ndef test_add():\n    assert add(2, 3) == 5\n",
+    pyproject_extra: str = "",
+) -> tuple[Path, Path]:
+    """Create a real git repo + external `test_config_root` ready for real isolated bwrap + mutmut."""
+    import sys
+
+    repo = tmp_path / "repo"
+    ext_cfg = tmp_path / "ext_cfg"
+    (repo / "src" / "pkg").mkdir(parents=True, exist_ok=True)
+    (repo / "tests").mkdir(parents=True, exist_ok=True)
+    (ext_cfg / ".code-forge").mkdir(parents=True, exist_ok=True)
+
+    (repo / ".gitignore").write_text(".code-forge/*\n!.code-forge/gate.yaml\n", encoding="utf-8")
+    (repo / "pyproject.toml").write_text(
+        '[build-system]\nrequires = []\n[tool.pytest.ini_options]\npythonpath = ["src"]\n'
+        + pyproject_extra,
+        encoding="utf-8",
+    )
+    (repo / "src" / "pkg" / "__init__.py").write_text("", encoding="utf-8")
+    (repo / "src" / "pkg" / "calc.py").write_text(calc_body, encoding="utf-8")
+    (repo / "tests" / "test_calc.py").write_text(test_body, encoding="utf-8")
+    (repo / ".code-forge").mkdir(parents=True, exist_ok=True)
+    (repo / ".code-forge" / "gate.yaml").write_text(
+        f'test:\n  command: ["{sys.executable}", "-m", "pytest", "tests/", "-q"]\n  timeout_seconds: 60\n',
+        encoding="utf-8",
+    )
+    (ext_cfg / ".code-forge" / "gate.yaml").write_text(
+        f'test:\n  command: ["{sys.executable}", "-m", "pytest", "tests/", "-q"]\n'
+        "  timeout_seconds: 60\n  mutation_timeout_seconds: 60\n",
+        encoding="utf-8",
+    )
+
+    git_env = dict(
+        os.environ,
+        GIT_AUTHOR_DATE="2026-12-18T00:00:00Z",
+        GIT_COMMITTER_DATE="2026-12-18T00:00:00Z",
+    )
+    subprocess.run(["git", "init", "-q"], cwd=repo, env=git_env, check=True)
+    subprocess.run(["git", "config", "user.name", "Test"], cwd=repo, env=git_env, check=True)
+    subprocess.run(["git", "config", "user.email", "test@local"], cwd=repo, env=git_env, check=True)
+    subprocess.run(["git", "add", "."], cwd=repo, env=git_env, check=True)
+    subprocess.run(["git", "commit", "-qm", "init"], cwd=repo, env=git_env, check=True)
+
+    # Working-tree reviewed diff on src/pkg/calc.py ONLY (tests/ sits outside reviewed path)
+    (repo / "src" / "pkg" / "calc.py").write_text(calc_body + "# reviewed-diff\n", encoding="utf-8")
+    return repo, ext_cfg
+
+
+def _make_real_isolated_sm(repo: Path, ext_cfg: Path) -> StateMachine:
+    from functools import partial
+
+    base_spec = GitRefBaseline("HEAD")
+    head_spec = GitRefBaseline("WORKING")
+    resolved = resolve_baseline(base_spec, head_spec, [Path("src/pkg/calc.py")], repo)
+    src_hash = compute_source_hash(git_diff=resolved.git_diff)
+    return StateMachine(
+        mode=Mode.LOCAL,
+        falsifier=StubFalsifier(),
+        autofixer=StubAutoFixer(),
+        revert_fn=lambda _f: None,
+        resolved_review=resolved,
+        source_hash=src_hash,
+        baseline_spec_repr=serialize_baseline_spec(base_spec),
+        cwd=repo,
+        test_config_root=ext_cfg,
+        registry={},
+        l0_runner=lambda _r, _f: ([], []),
+        l2_runner=partial(run_mutation, cwd=repo),
+        e2e_runner=lambda _d, _r: ([], []),
+        l2_clean_round_snapshot_reuse=True,
+    )
+
+
+def test_real_native_invalidation_tracked_and_untracked_test_file_1byte_change(
+    tmp_path: Path,
+) -> None:
+    """Gate 1: 1-byte edit to (a) tracked test file and (b) untracked test file outside review path.
+
+    Both files sit outside `resolved_review.source_files` (`src/pkg/calc.py`).
+    Each 1-byte edit MUST invalidate the prior clean-round snapshot cache (`cache_hit == False`) AND
+    genuinely re-execute isolated native `mutmut` inside bwrap (`iso_invocations` increments, with
+    fresh `audit.results_records` produced inside `/workspace`).
+    """
+    import code_forge.l2_snapshot_reuse as l2_mod
+
+    repo, ext_cfg = _init_real_mutmut_repo(tmp_path)
+    untracked_test = repo / "tests" / "test_untracked_extra.py"
+    untracked_test.write_text(
+        "from pkg.calc import add\n\ndef test_extra():\n    assert add(1, 1) == 2\n",
+        encoding="utf-8",
+    )
+    tracked_test = repo / "tests" / "test_calc.py"
+
+    sm = _make_real_isolated_sm(repo, ext_cfg)
+    iso_invocations: list[dict] = []
+    orig_iso = l2_mod.run_mutation_isolated_bwrap
+
+    def _spy_real_iso(**kwargs):
+        findings, infra, meta = orig_iso(**kwargs)
+        iso_invocations.append(
+            {
+                "bwrap_rc": meta.get("bwrap_rc"),
+                "isolated_ok": meta.get("isolated_ok"),
+                "results_parity_ok": meta.get("results_parity_ok"),
+                "results_records": dict((meta.get("audit") or {}).get("results_records") or {}),
+            }
+        )
+        return findings, infra, meta
+
+    with patch.object(l2_mod, "run_mutation_isolated_bwrap", side_effect=_spy_real_iso):
+        # Round 0: uncached real isolated native mutmut run -> populates cache
+        sm._run_l2_phase()
+        assert len(iso_invocations) == 1
+        assert iso_invocations[0]["bwrap_rc"] == 0
+        assert iso_invocations[0]["results_parity_ok"] is True
+        assert bool(iso_invocations[0]["results_records"])
+        ev0 = sm._l2_snapshot_events[-1]
+        assert ev0["cache_hit"] is False
+        assert ev0["cache_written"] is True
+        assert isinstance(sm._l2_snapshot_cache, InRunL2SnapshotCache)
+        digest_r0 = sm._l2_snapshot_cache.snapshot_digest
+
+        sm._state.consecutive_clean_rounds = 1
+        sm._state.round_history = [{"round": 0, "fixpoint": "CLEAN", "clean_credit_action": "earned"}]
+
+        # (1a) Replace exactly 1 byte in TRACKED test file outside reviewed path (same byte length)
+        raw_tracked = tracked_test.read_bytes()
+        assert raw_tracked.endswith(b"\n")
+        tracked_test.write_bytes(raw_tracked[:-1] + b" ")
+        assert len(tracked_test.read_bytes()) == len(raw_tracked)
+        assert tracked_test.read_bytes() != raw_tracked
+
+        # Round 1: MUST miss cache AND genuinely re-run native mutation inside bwrap
+        sm._run_l2_phase()
+        assert len(iso_invocations) == 2
+        assert iso_invocations[1]["bwrap_rc"] == 0
+        assert iso_invocations[1]["results_parity_ok"] is True
+        assert bool(iso_invocations[1]["results_records"])
+        ev1 = sm._l2_snapshot_events[-1]
+        assert ev1["cache_hit"] is False
+        assert ev1["isolated_attempted"] is True
+        assert ev1["isolated_ok"] is True
+        assert ev1["native_receipt_valid"] is True
+        assert ev1["cache_written"] is True
+        assert isinstance(sm._l2_snapshot_cache, InRunL2SnapshotCache)
+        digest_r1 = sm._l2_snapshot_cache.snapshot_digest
+        assert digest_r1 != digest_r0
+
+        sm._state.consecutive_clean_rounds = 2
+        sm._state.round_history.append({"round": 1, "fixpoint": "CLEAN", "clean_credit_action": "earned"})
+
+        # (1b) Replace exactly 1 byte in UNTRACKED test file outside reviewed path (same byte length)
+        raw_untracked = untracked_test.read_bytes()
+        assert raw_untracked.endswith(b"\n")
+        untracked_test.write_bytes(raw_untracked[:-1] + b" ")
+        assert len(untracked_test.read_bytes()) == len(raw_untracked)
+        assert untracked_test.read_bytes() != raw_untracked
+
+        # Round 2: MUST miss cache AND genuinely re-run native mutation a 3rd time
+        sm._run_l2_phase()
+        assert len(iso_invocations) == 3
+        assert iso_invocations[2]["bwrap_rc"] == 0
+        assert iso_invocations[2]["results_parity_ok"] is True
+        assert bool(iso_invocations[2]["results_records"])
+        ev2 = sm._l2_snapshot_events[-1]
+        assert ev2["cache_hit"] is False
+        assert ev2["isolated_attempted"] is True
+        assert ev2["isolated_ok"] is True
+        assert ev2["native_receipt_valid"] is True
+        assert ev2["cache_written"] is True
+        assert isinstance(sm._l2_snapshot_cache, InRunL2SnapshotCache)
+        assert sm._l2_snapshot_cache.snapshot_digest not in {digest_r0, digest_r1}
+
+
+def test_real_native_invalidation_external_trusted_gate_config_change(
+    tmp_path: Path,
+) -> None:
+    """Gate 2: Change in external effective trusted `test_config_root/.code-forge/gate.yaml`
+    (with zero changes to the repository worktree, index, or HEAD) MUST invalidate cache on
+    Round 1 (`cache_hit == False`) AND genuinely re-run native mutation with the updated config.
+    """
+    import sys
+
+    import code_forge.l2_snapshot_reuse as l2_mod
+
+    repo, ext_cfg = _init_real_mutmut_repo(tmp_path)
+    ext_gate = ext_cfg / ".code-forge" / "gate.yaml"
+    sm = _make_real_isolated_sm(repo, ext_cfg)
+
+    iso_calls: list[dict] = []
+    orig_iso = l2_mod.run_mutation_isolated_bwrap
+
+    def _spy_real_iso(**kwargs):
+        findings, infra, meta = orig_iso(**kwargs)
+        iso_calls.append(
+            {
+                "mutation_kwargs": dict(kwargs.get("mutation_kwargs") or {}),
+                "baseline_cmd": list(kwargs.get("baseline_cmd") or []),
+                "bwrap_rc": meta.get("bwrap_rc"),
+                "results_parity_ok": meta.get("results_parity_ok"),
+                "results_records": dict((meta.get("audit") or {}).get("results_records") or {}),
+            }
+        )
+        return findings, infra, meta
+
+    worktree_before = hash_worktree_closure(repo)
+    assert worktree_before is not None
+
+    with patch.object(l2_mod, "run_mutation_isolated_bwrap", side_effect=_spy_real_iso):
+        sm._run_l2_phase()
+        assert len(iso_calls) == 1
+        assert iso_calls[0]["bwrap_rc"] == 0
+        assert iso_calls[0]["results_parity_ok"] is True
+        assert bool(iso_calls[0]["results_records"])
+        assert iso_calls[0]["mutation_kwargs"].get("baseline_timeout") == 60
+        ev0 = sm._l2_snapshot_events[-1]
+        assert ev0["cache_hit"] is False
+        assert ev0["cache_written"] is True
+        assert isinstance(sm._l2_snapshot_cache, InRunL2SnapshotCache)
+        r0_cfg_comp = sm._l2_snapshot_cache.components["effective_trusted_test_config"]
+        r0_wt_comp = sm._l2_snapshot_cache.components["worktree_and_test_files_closure"]
+
+        sm._state.consecutive_clean_rounds = 1
+        sm._state.round_history = [{"round": 0, "fixpoint": "CLEAN", "clean_credit_action": "earned"}]
+
+        # Modify ONLY the external effective trusted config outside the repo
+        ext_gate.write_text(
+            f'test:\n  command: ["{sys.executable}", "-m", "pytest", "tests/", "-q"]\n'
+            "  timeout_seconds: 75\n  mutation_timeout_seconds: 60\n"
+            '  mutation_skip_globs: ["tests/**", "**/conftest.py"]\n',
+            encoding="utf-8",
+        )
+        assert hash_worktree_closure(repo) == worktree_before
+
+        # Round 1: MUST invalidate cache and genuinely re-execute native mutation with new config
+        sm._run_l2_phase()
+        assert len(iso_calls) == 2
+        assert iso_calls[1]["bwrap_rc"] == 0
+        assert iso_calls[1]["results_parity_ok"] is True
+        assert bool(iso_calls[1]["results_records"])
+        assert iso_calls[1]["mutation_kwargs"].get("baseline_timeout") == 75
+        assert iso_calls[1]["mutation_kwargs"].get("mutation_skip_globs") == [
+            "tests/**",
+            "**/conftest.py",
+        ]
+        ev1 = sm._l2_snapshot_events[-1]
+        assert ev1["cache_hit"] is False
+        assert ev1["isolated_attempted"] is True
+        assert ev1["isolated_ok"] is True
+        assert ev1["native_receipt_valid"] is True
+        assert ev1["cache_written"] is True
+        assert isinstance(sm._l2_snapshot_cache, InRunL2SnapshotCache)
+        assert sm._l2_snapshot_cache.components["worktree_and_test_files_closure"] == r0_wt_comp
+        assert sm._l2_snapshot_cache.components["effective_trusted_test_config"] != r0_cfg_comp
+
+
+def test_real_native_mutant_timeout_carrier_never_cached_and_reruns_next_round(
+    tmp_path: Path,
+) -> None:
+    """Gate 3: Real per-mutant `timeout` inside native `mutmut` carrier (NOT bwrap process timeout).
+
+    Mutmut's `i += 1` -> `i -= 1` mutant enters a tight CPU infinite loop and is terminated by
+    mutmut's own per-mutant `SIGXCPU` timer with status `"timeout"`, while `mutmut run`,
+    `mutmut results --all true`, and `bwrap` all finish cleanly with `rc == 0` and
+    `results_parity_ok == True`.
+
+    Must observe:
+      - Round 0 carrier genuinely contains `"timeout"` in `results_records`,
+        `isolated_ok == True`, `native_receipt_valid == True`, AND `mutation-timeout-*` diagnostic.
+      - Round 0 carrier is NEVER written into cache (`cache_written == False`,
+        `sm._l2_snapshot_cache is None`).
+      - Round 1 (identical inputs, Round 0 settled CLEAN) misses cache (`cache_hit == False`)
+        AND genuinely re-runs native isolated `mutmut` (`len(iso_runs) == 2`).
+    """
+    import code_forge.l2_snapshot_reuse as l2_mod
+
+    calc_loop_code = (
+        "def countdown(n: int) -> int:\n"
+        "    i = 0\n"
+        "    while i < n:\n"
+        "        i += 1\n"
+        "    return i\n"
+    )
+    test_loop_code = (
+        "from pkg.calc import countdown\n\n"
+        "def test_countdown():\n"
+        "    assert countdown(3) == 3\n"
+    )
+    mutmut_fast_timeout = (
+        "\n[tool.mutmut]\n"
+        "timeout_multiplier = 0.05\n"
+        "timeout_constant = 0.05\n"
+    )
+    repo, ext_cfg = _init_real_mutmut_repo(
+        tmp_path,
+        calc_body=calc_loop_code,
+        test_body=test_loop_code,
+        pyproject_extra=mutmut_fast_timeout,
+    )
+    sm = _make_real_isolated_sm(repo, ext_cfg)
+
+    iso_runs: list[dict] = []
+    orig_iso = l2_mod.run_mutation_isolated_bwrap
+
+    def _spy_real_iso(**kwargs):
+        findings, infra, meta = orig_iso(**kwargs)
+        iso_runs.append(
+            {
+                "bwrap_rc": meta.get("bwrap_rc"),
+                "timed_out": meta.get("timed_out"),
+                "isolated_ok": meta.get("isolated_ok"),
+                "results_parity_ok": meta.get("results_parity_ok"),
+                "results_records": dict((meta.get("audit") or {}).get("results_records") or {}),
+                "finding_ids": [f.id for f in findings],
+            }
+        )
+        return findings, infra, meta
+
+    snap_before_r0 = capture_l2_snapshot_binding(sm)
+    assert snap_before_r0 is not None
+
+    with patch.object(l2_mod, "run_mutation_isolated_bwrap", side_effect=_spy_real_iso):
+        r0_findings = sm._run_l2_phase()
+        assert len(iso_runs) == 1
+        assert iso_runs[0]["bwrap_rc"] == 0
+        assert iso_runs[0]["timed_out"] is False
+        assert iso_runs[0]["isolated_ok"] is True
+        assert iso_runs[0]["results_parity_ok"] is True
+        assert "timeout" in set(iso_runs[0]["results_records"].values())
+        assert any(f.id.startswith("mutation-timeout-") for f in r0_findings)
+
+        ev0 = sm._l2_snapshot_events[-1]
+        assert ev0["cache_hit"] is False
+        assert ev0["isolated_attempted"] is True
+        assert ev0["isolated_ok"] is True
+        assert ev0["results_parity_ok"] is True
+        assert ev0["native_receipt_valid"] is True
+        assert ev0["cache_written"] is False
+        assert sm._l2_snapshot_cache is None
+
+        snap_before_r1 = capture_l2_snapshot_binding(sm)
+        assert snap_before_r1 is not None
+        assert snap_before_r1["snapshot_digest"] == snap_before_r0["snapshot_digest"]
+        sm._state.consecutive_clean_rounds = 1
+        sm._state.round_history = [{"round": 0, "fixpoint": "CLEAN", "clean_credit_action": "earned"}]
+
+        r1_findings = sm._run_l2_phase()
+        assert len(iso_runs) == 2
+        assert iso_runs[1]["bwrap_rc"] == 0
+        assert iso_runs[1]["timed_out"] is False
+        assert iso_runs[1]["isolated_ok"] is True
+        assert iso_runs[1]["results_parity_ok"] is True
+        assert "timeout" in set(iso_runs[1]["results_records"].values())
+        assert any(f.id.startswith("mutation-timeout-") for f in r1_findings)
+
+        ev1 = sm._l2_snapshot_events[-1]
+        assert ev1["cache_hit"] is False
+        assert ev1["isolated_attempted"] is True
+        assert ev1["cache_written"] is False
+        assert sm._l2_snapshot_cache is None
