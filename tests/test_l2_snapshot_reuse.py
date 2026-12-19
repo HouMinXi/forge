@@ -2,13 +2,16 @@
 
 from __future__ import annotations
 
+import importlib.metadata
 import os
 import subprocess
+import sys
 from pathlib import Path
 from unittest.mock import patch
 
 import yaml
 
+import code_forge
 from code_forge.autofix import StubAutoFixer
 from code_forge.baseline import GitRefBaseline, resolve_baseline, serialize_baseline_spec
 from code_forge.falsify import StubFalsifier
@@ -477,15 +480,41 @@ def test_real_bwrap_subprocess_exit0_mismatch_and_timeout_process_group_cleanup(
         run_mutation_isolated_bwrap,
     )
 
-    target_venv = Path("/home/houminxi/code/forge/.planning/recon/c2-2-nixnote2-csdn-3arm-20261218/.venv-nixnote2")
-    forge_venv = Path("/home/houminxi/code/forge/.venv")
-    forge_src = Path("/home/houminxi/code/forge/.worktrees/c2-2-c25f3d94-wired/src")
+    target_venv = forge_venv = Path(sys.prefix)
+    forge_src = Path(code_forge.__file__).resolve().parents[1]
+    python = sys.executable
+    expected_versions = {pkg: importlib.metadata.version(pkg) for pkg in ("pytest", "mutmut")}
 
     # Part A: Real bwrap exits 0 with mismatched audit vs inventory
     tampered_inner = """
-import json, sys
+import json, subprocess, sys
 from pathlib import Path
+
+sys.path.insert(0, "/opt/forge_src")
+import code_forge
+
+assert Path(code_forge.__file__).resolve().is_relative_to("/opt/forge_src/code_forge")
 out_path = Path(sys.argv[2])
+target_cmd = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))["baseline_cmd"]
+dependency_probe = '''
+import importlib, importlib.metadata, json, sys
+from pathlib import Path
+
+prefix = Path(sys.prefix)
+assert prefix == Path(sys.argv[1]), (prefix, sys.argv[1])
+versions = {}
+for name in ("pytest", "mutmut"):
+    module = importlib.import_module(name)
+    assert Path(module.__file__).resolve().is_relative_to(prefix), module.__file__
+    versions[name] = importlib.metadata.version(name)
+print(json.dumps(versions))
+'''
+forge_deps = json.loads(subprocess.check_output(
+    [sys.executable, "-c", dependency_probe, "/opt/forge_venv"], text=True, encoding="utf-8"
+))
+target_deps = json.loads(subprocess.check_output(
+    [target_cmd[0], "-c", dependency_probe, "/opt/venv"], text=True, encoding="utf-8"
+))
 out_path.write_text(json.dumps({
     "findings": [],
     "infra": [],
@@ -503,12 +532,14 @@ out_path.write_text(json.dumps({
         "results_sha256": "deadbeef",
         "results_records": {"pkg.calc.x_add__mutmut_1": "survived"},
         "results_parse_warnings": [],
+        "forge_dependency_versions": forge_deps,
+        "target_dependency_versions": target_deps,
     },
 }), encoding="utf-8")
 """
     repo, _ = _init_repo(
         tmp_path,
-        gate_cfg={"test": {"command": [str(target_venv / "bin/python"), "-m", "pytest", "-q"]}},
+        gate_cfg={"test": {"command": [python, "-m", "pytest", "-q"]}},
     )
     sm = _make_sm(repo, enable_reuse=True, l2_runner=partial(run_mutation, cwd=repo))
     with (
@@ -516,13 +547,19 @@ out_path.write_text(json.dumps({
         patch.object(
             sm,
             "_load_trusted_gate_config",
-            return_value={"test": {"command": [str(target_venv / "bin/python"), "-m", "pytest", "-q"]}},
+            return_value={"test": {"command": [python, "-m", "pytest", "-q"]}},
         ),
     ):
         sm._run_l2_phase()
         ev0 = sm._l2_snapshot_events[-1]
         assert ev0["isolated_attempted"] is True
-        assert ev0["isolated_proc_ok"] is True
+        assert ev0["isolated_proc_ok"] is True, {
+            key: (sm._l2_last_materialization or {}).get(key)
+            for key in ("bwrap_rc", "failure_reason", "stderr_tail")
+        }
+        audit = sm._l2_last_materialization["audit"]
+        assert audit["forge_dependency_versions"] == expected_versions
+        assert audit["target_dependency_versions"] == expected_versions
         assert ev0["results_parity_ok"] is False
         assert ev0["native_receipt_valid"] is False
         assert ev0["cache_written"] is False
@@ -557,7 +594,7 @@ time.sleep(60)
             forge_venv_dir=forge_venv,
             forge_src_dir=forge_src,
             diff_files=["src/pkg/calc.py"],
-            baseline_cmd=[str(target_venv / "bin/python"), "-m", "pytest", "-q"],
+            baseline_cmd=[python, "-m", "pytest", "-q"],
             mutation_kwargs={},
             timeout_s=0.6,
         )
@@ -589,10 +626,7 @@ def test_dynamic_ledger_change_between_r0_and_r1_re_evaluates_dispositions_on_ca
     from code_forge.mutation_findings import apply_mutation_ledger_dispositions
     from code_forge.state import Disposition, StateFinding
 
-    target_venv = Path(
-        "/home/houminxi/code/forge/.planning/recon/c2-2-nixnote2-csdn-3arm-20261218/.venv-nixnote2"
-    )
-    py_cmd = str(target_venv / "bin/python") if (target_venv / "bin/python").exists() else "/usr/bin/python3"
+    py_cmd = sys.executable
 
     repo, _ = _init_repo(
         tmp_path,
@@ -751,8 +785,6 @@ def _init_real_mutmut_repo(
     pyproject_extra: str = "",
 ) -> tuple[Path, Path]:
     """Create a real git repo + external `test_config_root` ready for real isolated bwrap + mutmut."""
-    import sys
-
     repo = tmp_path / "repo"
     ext_cfg = tmp_path / "ext_cfg"
     (repo / "src" / "pkg").mkdir(parents=True, exist_ok=True)

@@ -49,6 +49,7 @@ _EXCLUDED_RUNTIME_FILES = {
     ".code-forge/code-forge.lock",
     ".code-forge/mutation-owner.lock",
     ".code-forge/local_assertion_report.json",
+    ".code-forge/local-assertion-report.json",
 }
 _EXCLUDED_RUNTIME_DIRS = (
     ".code-forge/receipts/",
@@ -697,6 +698,45 @@ def _terminate_isolated_process_group(proc: Any) -> bool:
     return proc.poll() is not None
 
 
+def _python_runtime_binds(
+    empty_root: Path, protected_roots: tuple[Path, ...]
+) -> tuple[tuple[str, str], ...]:
+    """Expose only the running Forge interpreter's non-system bin/lib at their real paths."""
+    base = Path(sys.base_prefix).resolve(strict=True)
+    base_python = Path(os.path.abspath(sys._base_executable))
+    alias = base_python.parent.parent
+    if base.is_relative_to("/usr") and alias.is_relative_to("/usr"):
+        return ()
+    if (
+        alias.resolve(strict=True) != base
+        or base == Path.home().resolve()
+        or not base_python.resolve().is_relative_to(base / "bin")
+        or not (base / "lib" / ("python%d.%d" % sys.version_info[:2]) / "os.py").is_file()
+    ):
+        raise ValueError("unrecognized isolated Python runtime prefix")
+    reserved = tuple(Path("/") / p for p in (*_MOUNTPOINT_SKELETON, "opt/forge_venv", "opt/forge_src"))
+    for protected in (*reserved, *(p.resolve() for p in protected_roots)):
+        if any(root.is_relative_to(protected) or protected.is_relative_to(root) for root in (base, alias)):
+            raise ValueError("isolated Python runtime overlaps protected paths")
+    if alias != base:
+        if alias.is_relative_to(base) or base.is_relative_to(alias):
+            raise ValueError("isolated Python alias overlaps its target")
+        # uv can put the minor-version alias (not the real versioned prefix)
+        # in both pyvenv.cfg and the venv interpreter's absolute symlink.
+        alias_mount = empty_root / alias.relative_to("/")
+        alias_mount.parent.mkdir(parents=True, exist_ok=True)
+        alias_mount.symlink_to(base, target_is_directory=True)
+    mounts = []
+    for name in ("bin", "lib", "lib64"):
+        directory = base / name
+        if directory.is_dir():
+            if not directory.resolve().is_relative_to(base):
+                raise ValueError("isolated Python runtime directory escapes its prefix")
+            (empty_root / directory.relative_to("/")).mkdir(parents=True, exist_ok=True)
+            mounts.append((str(directory), str(directory)))
+    return tuple(mounts)
+
+
 def run_mutation_isolated_bwrap(
     *,
     run_id: str,
@@ -710,6 +750,7 @@ def run_mutation_isolated_bwrap(
     mutation_kwargs: dict[str, Any],
     evidence_out: dict[str, Any] | None = None,
     timeout_s: float = 360.0,
+    review_root: Path | None = None,
 ) -> tuple[list[Any], list[str], dict[str, Any]]:
     """Run ``code_forge.mutation.run_mutation`` inside an isolated ``bwrap`` sandbox.
 
@@ -728,6 +769,20 @@ def run_mutation_isolated_bwrap(
     prepare_empty_root(empty_root)
     for rel in ("opt/venv", "opt/forge_venv", "opt/forge_src"):
         (empty_root / rel).mkdir(parents=True, exist_ok=True)
+
+    # A venv may point to a hosted Python outside /usr. Do not derive a
+    # same-path mount from project-controlled test commands or pyvenv.cfg.
+    protected_roots = (workspace_host, forge_src_dir, empty_root)
+    if review_root is not None:
+        protected_roots += (review_root,)
+    try:
+        runtime_binds = _python_runtime_binds(empty_root, protected_roots)
+    except (OSError, ValueError):
+        return [], ["bwrap isolated mutation: unsupported Python runtime layout"], {
+            "isolated_ok": False,
+            "child_cleanup_confirmed": True,
+            "failure_reason": "unsupported_python_runtime",
+        }
 
     target_venv_resolved = target_venv_dir.resolve()
     rewritten_cmd = list(baseline_cmd)
@@ -762,11 +817,8 @@ def run_mutation_isolated_bwrap(
         "/workspace/.forge_l2_iso_out.json",
     )
     extra_ro_binds = (
-        ("/usr", "/usr"),
-        ("/lib", "/lib"),
-        ("/lib64", "/lib64"),
-        ("/bin", "/bin"),
-        ("/sbin", "/sbin"),
+        *((d, d) for d in ("/usr", "/lib", "/lib64", "/bin", "/sbin") if Path(d).is_dir()),
+        *runtime_binds,
         (str(target_venv_resolved), "/opt/venv"),
         (str(forge_venv_dir.resolve()), "/opt/forge_venv"),
         (str(forge_src_dir.resolve()), "/opt/forge_src"),

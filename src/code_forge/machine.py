@@ -4074,7 +4074,7 @@ class StateMachine:
                         else (_shutil_which.which(_cmd0_raw) or _cmd0_raw)
                     )
                     _target_venv = Path(_cmd0_resolved).parent.resolve().parent
-                    _forge_venv = Path(sys.executable).parent.resolve().parent
+                    _forge_venv = Path(sys.prefix)
                     _forge_src = Path(__file__).resolve().parent.parent
                     l2_findings, l2_infra, _bwrap_meta = run_mutation_isolated_bwrap(
                         run_id=f"l2-{snap_before['snapshot_digest'][:12]}",
@@ -4087,6 +4087,7 @@ class StateMachine:
                         baseline_cmd=baseline_cmd,
                         mutation_kwargs=_call_kwargs,
                         evidence_out=evidence,
+                        review_root=self._source_root(),
                     )
                     _iso_cleanup_confirmed = bool(_bwrap_meta.get("child_cleanup_confirmed", False))
                     _iso_proc_ok = bool(_bwrap_meta.get("isolated_ok", False))
