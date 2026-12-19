@@ -1030,7 +1030,7 @@ def _build_parser() -> argparse.ArgumentParser:
         help=(
             "opt-in shared monotonic timeout budget in seconds across a RealFalsifier call's "
             "post-DNS socket sends, retries, backoff sleeps, and reads "
-            "(default: 0 = inherit backend per-send timeout)"
+            "(default: 0 = inherit backend per-send timeout; unsupported on Vertex)"
         ),
     )
     review_parser.add_argument(

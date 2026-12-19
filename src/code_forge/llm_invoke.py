@@ -3671,6 +3671,13 @@ def llm_invoke(
             "llm_invoke called with no backend; an implicit claude -p fallthrough is disabled",
             retryable=False,
         )
+    if shared_deadline_s is not None and backend.type == "api" and backend.format == "vertex":
+        raise LLMInvokeError(
+            "shared falsification timeout is not supported for Vertex: "
+            "OAuth refresh is outside the invocation deadline. "
+            "Set --falsify-timeout-s=0 (FORGE_FALSIFY_TIMEOUT_S=0) or select another backend.",
+            retryable=False,
+        )
     timeout_s = effective_invoke_timeout_s(backend, timeout_s)
     budget = _OPENAI_POST_BUDGET.get()
     if budget is not None:
@@ -4922,15 +4929,16 @@ def _invoke_api(
                     retryable=retry_timeout,
                 ) from exc
         except LLMInvokeError as exc:
-            if isinstance(exc, SendDeadlineError) and _INVOKE_SHARED_DEADLINE.get() is not None:
-                _with_recorded_usage(exc, ledger.usage)
+            shared_deadline_error = (
+                isinstance(exc, SendDeadlineError) and _INVOKE_SHARED_DEADLINE.get() is not None
+            )
+            if not shared_deadline_error and (
+                isinstance(exc, (SendDeadlineError, InvocationCancelledError))
+                or _blocking_send_audit_failed(_audit_scope)
+            ):
                 raise
-            if isinstance(
-                exc, (SendDeadlineError, InvocationCancelledError)
-            ) or _blocking_send_audit_failed(_audit_scope):
-                raise
-            # Ordinary syntax-correction failures include the first response
-            # once. Strict/control exits above retain the raw primary fields.
+            # Both read failures and shared-deadline stops during syntax
+            # correction include that first response exactly once.
             if correction_active and initial_syntax_usage is not None:
                 correction_usage = exc.observed_usage
                 if isinstance(exc, _TruncatedResponse):
@@ -4938,16 +4946,25 @@ def _invoke_api(
                 base = initial_syntax_usage
                 if ledger.usage is not None:
                     base = _sum_usage(ledger.usage, base)
-                observed = _sum_usage(
-                    base,
-                    correction_usage
-                    if correction_usage is not None
-                    else Usage(known_fields=frozenset()),
-                )
+                # The shared send stop occurs before a request, so there
+                # is no unknown on-wire correction usage to add.
+                if shared_deadline_error and correction_usage is None:
+                    observed = base
+                else:
+                    observed = _sum_usage(
+                        base,
+                        correction_usage
+                        if correction_usage is not None
+                        else Usage(known_fields=frozenset()),
+                    )
                 exc.observed_usage = observed
                 exc.usage = (
                     observed if {"input_tokens", "output_tokens"} <= observed.known_fields else None
                 )
+            elif shared_deadline_error:
+                _with_recorded_usage(exc, ledger.usage)
+            if shared_deadline_error:
+                raise
             if isinstance(exc, ProviderRefusalError):
                 exc.duration_s = time.monotonic() - start
             if correction_active:

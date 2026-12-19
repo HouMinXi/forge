@@ -641,3 +641,64 @@ def test_continuation_deadline_preserves_recorded_usage(monkeypatch):
     assert caught.value.usage == caught.value.observed_usage
     assert (caught.value.usage.input_tokens, caught.value.usage.output_tokens) == (26, 38)
     assert invoke._INVOKE_SHARED_DEADLINE.get() is None
+
+
+@pytest.mark.parametrize("shared_deadline", [False, True])
+def test_json_correction_timeout_accounts_for_initial_usage_once(monkeypatch, shared_deadline):
+    monkeypatch.setenv("LOCAL_C23_TIMEOUT_KEY", "dummy-key")
+    prompts = []
+
+    def fake_openai(prompt, *args, **kwargs):
+        prompts.append(prompt)
+        if len(prompts) == 1:
+            return '{"verdict": invalid}', {
+                "prompt_tokens": 23,
+                "completion_tokens": 7,
+                "_forge_finish_reason": "stop",
+            }
+        if shared_deadline:
+            assert invoke._INVOKE_SHARED_DEADLINE.get() is not None
+            raise invoke.SendDeadlineError()
+        raise invoke.LLMInvokeError("read timed out", is_timeout=True)
+
+    monkeypatch.setattr(invoke, "_invoke_openai", fake_openai)
+    # Keep the test focused on the terminal settlement after correction is selected.
+    monkeypatch.setattr(invoke, "_json_correction_prompt", lambda *args: "corrected prompt")
+    error_type = invoke.SendDeadlineError if shared_deadline else invoke.LLMInvokeError
+
+    with pytest.raises(error_type) as caught:
+        RealFalsifier(backend=_api_backend(1), falsify_timeout_s=1 if shared_deadline else 0).falsify(
+            _finding()
+        )
+
+    assert prompts[1:] == ["corrected prompt"]
+    assert caught.value.is_timeout and not caught.value.retryable
+    observed = caught.value.observed_usage
+    assert observed is not None
+    assert (observed.input_tokens, observed.output_tokens) == (23, 7)
+    if shared_deadline:
+        assert caught.value.usage == observed
+        assert {"input_tokens", "output_tokens"} <= observed.known_fields
+    else:
+        assert caught.value.usage is None  # The dispatched correction might have cost tokens.
+
+
+def test_vertex_shared_timeout_rejected_before_api_or_auth(monkeypatch):
+    backend = _api_backend(1, format="vertex")
+    calls = []
+
+    def fake_api(prompt, backend, *args, **kwargs):
+        calls.append(backend.format)
+        return invoke.LLMResult(
+            content={"verdict": "DISMISSED", "reasoning": "fixture"},
+            usage=None,
+            duration_s=0,
+        )
+
+    monkeypatch.setattr(invoke, "_invoke_api", fake_api)
+    with pytest.raises(invoke.LLMInvokeError, match="not supported for Vertex") as caught:
+        RealFalsifier(backend=backend, falsify_timeout_s=1).falsify(_finding())
+    assert not caught.value.retryable and not caught.value.is_timeout
+    assert calls == []
+    assert RealFalsifier(backend=backend).falsify(_finding()) == Disposition.DISMISSED
+    assert calls == ["vertex"]
