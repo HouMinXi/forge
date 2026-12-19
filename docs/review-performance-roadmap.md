@@ -17,42 +17,67 @@ a live or held-out evaluation.
 | C2-2: reuse clean-round mutation snapshots | [#689](https://github.com/HouMinXi/forge/pull/689), merged; default off | Within one invocation, eligible isolated results may be reused only when the bound inputs match. The ledger is reapplied on every hit. Fixture gains do not justify enabling reuse by default. |
 | Post-review assertion timing | [#688](https://github.com/HouMinXi/forge/pull/688), merged; default off | Advisory timing is separate from review verdicts and mutation measurements. A skipped phase is not a zero-duration sample. |
 
-## Active work, in order
+## Active work and dependency gates
 
-1. **C2-3, timeout isolation.** [#690](https://github.com/HouMinXi/forge/pull/690)
-   covers shared and idle falsification timeouts only, both opt-in. It does not
-   change continuation policy, reasoning settings, or token caps. The shared
-   timeout is rejected for Vertex API calls before dispatch; with it off, Vertex
-   keeps its existing behavior. At handoff, the PR was still a draft and the
-   five workflow groups passed for the tested head. Use the PR for live status.
-2. **R1.1, reconcile evidence by format.** The offline native mapper is tested,
-   but it requires an invocation journal. The retained `t02` package has
-   wire captures and post-run receipts, not a native journal. Its manifest
-   verified 137 files; that verifies the package, not mapping acceptance.
-   Use a format-appropriate offline reader or obtain a genuine journal. Do not
-   reconstruct an initial envelope from a post-run receipt, count missing data
-   as zero, or mistake structural reconciliation for a quality score.
-3. **C2-3, adaptive reasoning.** Keep the three-arm prototype separate from
-   timeouts: existing behavior, reduced reasoning, and reduced reasoning with
-   one bounded escalation. Offline loopback results cover request limits and
-   escalation behavior, not model quality or live savings. Before a live
-   evaluation, freeze the development set and the pass/fail and accounting rules;
-   keep held-out samples separate. This roadmap does not authorize live requests.
-4. **Later work.** Keep A3/A4 (scan reuse and frozen-tree semantics) separate from
-   default changes; measure B2 (excerpt gate compatibility) separately. C3/M1
-   remains development evidence. Track D stays deferred until its prerequisites
-   are met.
+| Work | Exit evidence and dependency |
+| --- | --- |
+| C2-3: timeout isolation | [#690](https://github.com/HouMinXi/forge/pull/690) covers only opt-in shared and idle falsification timeouts. Verify supported routing, unchanged disabled behavior, and honest usage accounting. Shared timeout is rejected for Vertex before dispatch. Engineering validation can proceed independently, but timed-out runs stay in later quality and resource reports. |
+| R0: score the frozen baseline | Freeze an independent scoring card before reading candidate outcomes; score the sealed returns offline. Four development cases cover two draft/fix lineages, not four independent defects. No reruns to fill historical gaps. |
+| R1.1a: reconcile retained evidence | Use a format-appropriate offline reader, report attributable records and missing fields. The retained `t02` package has wire captures and post-run receipts but no native invocation journal. Its 137 verified files establish integrity, not native mapper acceptance. Never rebuild an initial envelope from a post-run receipt. Mark irrecoverable fields as such; missing historical fields do not block new collection wiring and do not establish quality. |
+| R1.1b: qualify new collection | Four-case offline prompt preflight and a single-case collector self-test have passed; four-case collector qualification is still required. Verify case, group, role, logical invocation, and every physical send, plus a broken-link control that stays unattributable. This gates comparisons that depend on the collector; it does not authorize online requests. |
+| R1.1c: root-excerpt A/B | Requires R1.1b, the R0 scoring card and baseline score, a frozen protocol, and separate authorization for live requests. Vary only root-level excerpt copying; keep model, budget, grouping, scheduling and finding-owned evidence validation fixed. Deliver paired quality, completion and resource results. No automatic default change or clean-round credit. |
+| R1.2, R2, R3 and C2-3 reasoning | Test context, candidate retention, evidence selection, and reduced reasoning separately. For reasoning, distinguish existing behavior, reduced reasoning, and reduced reasoning with one bounded escalation. Offline loopback proves protocol behavior, not model quality. Run combination regressions only after individual effects are measured. |
+| Release/default changes | Require independent review, representative end-to-end quality and resource results, and a tested rollback. Passing fixtures or merging implementation is not approval. |
 
-## How to review a new result
+R1.1a and R1.1b can proceed independently. For other engineering work, keep
+A3/A4 (scan reuse and frozen-tree semantics), B2 (excerpt gate compatibility),
+and C3/M1 (development evidence) separate. Track D remains deferred pending
+its prerequisites. See the [review evidence roadmap (Chinese)](review-pipeline-roadmap.zh-CN.md).
 
-- Record the base and candidate revision, input scope, commands and configuration,
-  execution outcome, and which artifacts were verified.
-- Separate fixture measurements, phase timings, and whole-command results. For
-  cache work, include miss, verification and replay costs. Report both hits and
-  invalidation controls; a clean Git status does not establish byte equality.
-- Keep explicit empty root excerpts separate from omitted roots that receive a
-  repair or native hoist. Count initial envelopes, physical sends, and local
-  pre-send events separately. A receipt-coverage result is not review credit.
-- Put reproducible commands and non-sensitive summaries here. Keep raw requests,
-  responses, credentials, machine-specific evidence, and held-out material out
-  of the repository. Update this page instead of editing sealed receipts.
+## Freeze acceptance before comparing results
+
+- **Quality.** Count recall by distinct pre-registered root defect, de-duplicated
+  across roles, slices, retries and rounds. Publish the number of eligible roots,
+  assessed roots, and incomplete or unattributable cases alongside the score.
+  Count distinct false findings on
+  repaired controls; report target-region and whole-case counts separately,
+  along with the number of control cases assessed. Report first-send and
+  post-repair results separately. Record every planned run in the completion
+  denominator. Timeouts and truncations are incomplete, not invented hits or
+  misses. Report unattributable counts and their denominator separately; no
+  comparison if the pre-set limit is exceeded. Freeze the scoring card and
+  adjudication rules before scoring blinded, shuffled outputs. Specify tolerated
+  regressions, zero-tolerance severity classes, and minimum evidence in advance.
+  Repaired controls must not gain target false positives. When evidence is
+  insufficient, report that rather than passing. Development cases cannot
+  establish rollout quality.
+- **Resources.** Report per attempt and per completed run together with quality
+  and completion. Include whole-command and phase time, peak memory, queueing,
+  retries, backoff, continuation, correction, verification, fallback, and
+  warmup. Report timeouts and truncations, observed tokens and cost, usage
+  completeness, and requests with unknown usage. Unknown is not zero; an
+  early failure is not a speedup.
+- **Caching.** Measure eligible workload share and fallback when unchanged
+  inputs cannot be bound. Compare cold misses, warm hits, and invalidation
+  reruns end to end, including preparation and maintenance of trusted runtime,
+  verification and replay. Verify input binding on hits and reapply the ledger;
+  never reuse a verdict. Keep cold-start and warm-cache claims separate.
+- **Candidate retention.** Verify whether rejection affects valid siblings;
+  count invalid candidates with reasons and track duplicates and L2 budget
+  consumption. Specify historical ledger compatibility or invalidation when
+  fingerprint semantics change. Keep explicit empty root excerpts separate
+  from omitted roots that trigger repair or native hoist. Count initial
+  envelopes, physical sends and pre-send blocks separately.
+
+## Experiment and release record
+
+Use one record per comparison: **owner | baseline and candidate SHAs | frozen
+inputs, commands and configuration | evidence format version and artifact
+location | quality and resource limits | stop conditions | rollback and its
+verification | outcome**. Stop on a failed guard, binding mismatch, or breached
+quality/resource limit; keep partial evidence but do not promote. Before changing
+defaults, check combinations of concurrency, cache reuse, reasoning changes and
+context for request attribution, input binding and usage accounting. Put
+reproducible commands and non-sensitive summaries here, not raw requests,
+responses, credentials, machine-specific evidence or held-out material. Update
+the roadmaps rather than editing sealed receipts.
