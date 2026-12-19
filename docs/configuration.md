@@ -1068,6 +1068,23 @@ default `n=5` and `threshold_ratio=0.6`, without requiring a gate.yaml
 
 ---
 
+## Post-review test assertion timing
+
+Set `FORGE_TEST_ASSERTION_METRICS=1` on a normal review to append one
+`test-assertion-metrics` JSON event to the stderr progress stream when the
+advisory phase completes or is explicitly skipped. It is off by default.
+
+The event carries `schema: 1`, the existing assertion status, count and
+optional stage/reason, and monotonic `elapsed_ms` for an entered phase.
+If no Git diff or the outlet prevents entering the phase, `elapsed_ms`
+is `null`, not a measured zero. A fatal interruption uses the existing
+interruption diagnostic and does not emit a completed timing event.
+Runs that never reach this decision emit no event; don't count them as skips.
+
+The metric does not change requests, findings, verdicts, stdout, or
+receipts. The elapsed time covers the whole advisory phase, not just the
+model call.
+
 ## Related Documentation
 
 - [VS Code setup](setup-vscode.md) -- setting env vars in VS Code terminal

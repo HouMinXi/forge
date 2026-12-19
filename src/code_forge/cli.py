@@ -69,6 +69,7 @@ from .git import is_git_repo, machine_diff_command
 from .hold import HoldAborted, run_hold_ui
 from .local_assertion_report import (
     clear_local_assertion_report,
+    emit_assertion_metrics,
     emit_local_assertion_report,
     format_assertion_summary,
 )
@@ -2130,11 +2131,20 @@ def _run_test_assertion_phase(
             diagnostic = ""
             if result is not None and result.stage is not None:
                 diagnostic = " stage=%s kind=%s" % (result.stage.value, result.kind.value)
+            elapsed_s = time.monotonic() - started
             progress.emit(
                 "test-assertion phase %s: findings=%d elapsed=%.1fs%s"
-                % (outcome, len(findings), time.monotonic() - started, diagnostic)
+                % (outcome, len(findings), elapsed_s, diagnostic)
             )
+            if result is not None:
+                emit_assertion_metrics(result, elapsed_s=elapsed_s)
     return result
+
+
+def _skip_test_assertion_phase(kind: AssertionKind) -> AssertionOutcome:
+    outcome = AssertionOutcome(AssertionStatus.SKIPPED, None, AssertionStage.ELIGIBILITY, kind)
+    emit_assertion_metrics(outcome)
+    return outcome
 
 
 def _handle_smoke_run(args, cwd: Path) -> int:
@@ -4649,12 +4659,7 @@ def _dispatch_subagent(
     if resolved.git_diff:
         assertion_outcome = _run_test_assertion_phase(resolved.git_diff, backend)
     else:
-        assertion_outcome = AssertionOutcome(
-            AssertionStatus.SKIPPED,
-            None,
-            AssertionStage.ELIGIBILITY,
-            AssertionKind.NO_GIT_DIFF,
-        )
+        assertion_outcome = _skip_test_assertion_phase(AssertionKind.NO_GIT_DIFF)
     if assertion_outcome is not None:
         metadata = AssertionOutcome.to_metadata(assertion_outcome)
         print(format_assertion_summary(metadata), file=sys.stderr)
@@ -5157,12 +5162,7 @@ def _run(args, env, cwd: Path, *, audit_diagnostics=None) -> Verdict:
     if diagnostic_ticket_directory is not None and (outlet != "subprocess" or kernel_cfg.enabled):
         raise CliError("--diagnostic-ticket-dir supports only subprocess cross-repository review")
     if outlet == "inline" or (kernel_cfg.enabled and outlet != "subprocess"):
-        assertion_outcome = AssertionOutcome(
-            AssertionStatus.SKIPPED,
-            None,
-            AssertionStage.ELIGIBILITY,
-            AssertionKind.UNSUPPORTED_OUTLET,
-        )
+        assertion_outcome = _skip_test_assertion_phase(AssertionKind.UNSUPPORTED_OUTLET)
         print(format_assertion_summary(AssertionOutcome.to_metadata(assertion_outcome)), file=sys.stderr)
     if kernel_cfg.enabled and outlet != "subprocess":
         raise CliError(
@@ -6020,12 +6020,7 @@ def _run(args, env, cwd: Path, *, audit_diagnostics=None) -> Verdict:
             assertion_outcome = (
                 _run_test_assertion_phase(resolved.git_diff, backend)
                 if resolved.git_diff
-                else AssertionOutcome(
-                    AssertionStatus.SKIPPED,
-                    None,
-                    AssertionStage.ELIGIBILITY,
-                    AssertionKind.NO_GIT_DIFF,
-                )
+                else _skip_test_assertion_phase(AssertionKind.NO_GIT_DIFF)
             )
             # SARIF emission in CI mode, inside lock scope.
             host_attribution = getattr(l1_provider, "last_host_attribution", None)

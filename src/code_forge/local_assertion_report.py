@@ -10,6 +10,7 @@ from pathlib import Path
 import sys
 import tempfile
 
+from . import progress
 from .assertion_outcome import AssertionOutcome
 
 
@@ -24,6 +25,18 @@ def format_assertion_summary(metadata: dict[str, object]) -> str:
     if "stage" in metadata:
         line += f" stage={metadata['stage']} kind={metadata['kind']}"
     return line
+
+
+def emit_assertion_metrics(outcome: AssertionOutcome, *, elapsed_s: float | None = None) -> None:
+    """Opt-in timing on stderr, independent of the advisory report and review state."""
+    if os.environ.get("FORGE_TEST_ASSERTION_METRICS") != "1":
+        return
+    event = {
+        "schema": 1,
+        **AssertionOutcome.to_metadata(outcome),
+        "elapsed_ms": round(elapsed_s * 1000, 3) if elapsed_s is not None else None,
+    }
+    progress.emit("test-assertion-metrics " + json.dumps(event, separators=(",", ":")))
 
 
 def clear_local_assertion_report(state_path: Path) -> None:
