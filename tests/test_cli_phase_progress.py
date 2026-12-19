@@ -138,7 +138,9 @@ def test_assertion_phase_reports_actual_outcome(monkeypatch, capsys, kind, expec
 
     monkeypatch.setattr("code_forge.llm_invoke.llm_invoke", invoke)
     cli._run_test_assertion_phase(CODE_DIFF if kind == "no-tests" else TEST_DIFF)
-    lines = capsys.readouterr().err.splitlines()
+    stderr = capsys.readouterr().err
+    assert _assertion_metrics(stderr) == []
+    lines = stderr.splitlines()
     assert len(lines) == 2
     assert "test-assertion phase start" in lines[0]
     assert expected in lines[1]
@@ -202,6 +204,40 @@ def test_both_outlets_finish_after_assertion(monkeypatch, tmp_path, capsys, outl
     assert starts[0] < ends[0] < terminals[0]
     assert f"verdict={verdict.value} exit={exit_code}" in lines[terminals[0]]
     assert exit_code == (0 if verdict == Verdict.PASS else 1)
+
+
+@pytest.mark.parametrize("verdict", [Verdict.PASS, Verdict.FAIL])
+def test_assertion_metric_broken_stderr_preserves_main_exit(monkeypatch, tmp_path, capsys, verdict):
+    monkeypatch.setenv("FORGE_TEST_ASSERTION_METRICS", "1")
+    repo = _review_repo(tmp_path)
+    _prepare_main(monkeypatch, repo, "subprocess", verdict)
+    calls = []
+
+    def invoke(*args, **kwargs):
+        calls.append(1)
+        return SimpleNamespace(content=VALID_REVIEW)
+
+    monkeypatch.setattr("code_forge.llm_invoke.llm_invoke", invoke)
+    write = sys.stderr.write
+    attempts = []
+
+    def write_without_metrics(line):
+        if " test-assertion-metrics " in line:
+            attempts.append(line)
+            raise BrokenPipeError("injected metric-only write failure")
+        return write(line)
+
+    monkeypatch.setattr(sys.stderr, "write", write_without_metrics)
+    exit_code = cli.main()
+    stderr = capsys.readouterr().err
+    assert exit_code == (0 if verdict == Verdict.PASS else 1)
+    assert len(calls) == len(attempts) == 1
+    (metric,) = _assertion_metrics(attempts[0])
+    assert metric["status"] == "completed_empty"
+    assert _assertion_metrics(stderr) == []
+    assert stderr.index("test-assertion phase done") < stderr.index(
+        f"command done: verdict={verdict.value} exit={exit_code}"
+    )
 
 
 def test_slow_assertion_keeps_command_open(monkeypatch, tmp_path, capsys):
