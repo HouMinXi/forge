@@ -227,6 +227,114 @@ def isolated_target_venv(command: list[str]) -> Path | None:
     return launcher.parent.resolve().parent if launcher is not None else None
 
 
+_SYSTEM_RUNTIME_PATHS = ("/usr", "/lib", "/lib64", "/bin", "/sbin")
+_MAX_SYSTEM_RUNTIME_ENTRIES = 1_000_000
+_MAX_SYSTEM_RUNTIME_BYTES = 48 * 1024**3
+
+
+def _system_runtime_binds(*, review_root: Path | None = None) -> tuple[tuple[str, str], ...]:
+    """Admit only an operator-supplied system tree, never the live host /usr."""
+    value = os.environ.get("FORGE_L2_SYSTEM_RUNTIME_ROOT")
+    if not value or not Path(value).is_absolute():
+        return ()
+    try:
+        root = Path(value).resolve(strict=True)
+        protected = [Path.home().resolve(), Path("/"), *(Path(p) for p in _SYSTEM_RUNTIME_PATHS)]
+        if root in protected or (
+            review_root is not None
+            and (root.is_relative_to(review_root) or review_root.is_relative_to(root))
+        ):
+            return ()
+        binds = []
+        for inner in _SYSTEM_RUNTIME_PATHS:
+            source = root / inner.lstrip("/")
+            if source.is_dir():
+                real = source.resolve(strict=True)
+                if not real.is_relative_to(root):
+                    return ()
+                binds.append((str(real), inner))
+        return tuple(binds) if any(dst == "/usr" for _, dst in binds) else ()
+    except (OSError, RuntimeError):
+        return ()
+
+
+def _file_generation(st: os.stat_result) -> tuple[int, ...]:
+    # Access time changes because we read the file. It is not input content.
+    return (
+        st.st_dev,
+        st.st_ino,
+        st.st_mode,
+        st.st_uid,
+        st.st_gid,
+        st.st_size,
+        st.st_mtime_ns,
+        st.st_ctime_ns,
+    )
+
+
+def _fingerprint_system_runtime(binds: tuple[tuple[str, str], ...]) -> str | None:
+    """Hash the complete image of the system mounts visible to L2 commands.
+
+    The same bind plan is used by the launcher. Hash link text instead of
+    following system links on the host: their targets are resolved inside the
+    sandbox and can only reach an admitted mount or sandbox-local data.
+    """
+    if not binds:
+        return None
+    digest = hashlib.sha256()
+    entries = size = 0
+    try:
+        # Collapse merged-/usr aliases without losing their mount destinations.
+        mounts = [(str(Path(host).resolve(strict=True)), inner) for host, inner in binds]
+        digest.update(json.dumps(mounts, ensure_ascii=True).encode())
+        roots: list[Path] = []
+        for root in sorted({Path(host) for host, _ in mounts}, key=lambda p: (len(p.parts), p)):
+            if not any(root.is_relative_to(parent) for parent in roots):
+                roots.append(root)
+
+        def add(*value: Any) -> None:
+            digest.update(json.dumps(value, ensure_ascii=True, separators=(",", ":")).encode())
+            digest.update(b"\n")
+
+        def walk(path: Path, relative: str) -> None:
+            nonlocal entries, size
+            before = path.lstat()
+            generation = _file_generation(before)
+            entries += 1
+            if entries > _MAX_SYSTEM_RUNTIME_ENTRIES:
+                raise ValueError("system runtime exceeds file limit")
+            if stat.S_ISDIR(before.st_mode):
+                add(relative, before.st_mode, before.st_uid, before.st_gid)
+                with os.scandir(path) as entries_iter:
+                    names = sorted(entry.name for entry in entries_iter)
+                for name in names:
+                    walk(path / name, relative + "/" + name)
+            elif stat.S_ISREG(before.st_mode):
+                size += before.st_size
+                if size > _MAX_SYSTEM_RUNTIME_BYTES:
+                    raise ValueError("system runtime exceeds size limit")
+                fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+                with os.fdopen(fd, "rb") as handle:
+                    if _file_generation(os.fstat(handle.fileno())) != generation:
+                        raise ValueError("system runtime changed while opening a file")
+                    contents = hashlib.file_digest(handle, "sha256").hexdigest()
+                    if _file_generation(os.fstat(handle.fileno())) != generation:
+                        raise ValueError("system runtime changed while reading a file")
+                add(relative, before.st_mode, before.st_uid, before.st_gid, before.st_mtime_ns, contents)
+            elif stat.S_ISLNK(before.st_mode):
+                add(relative, before.st_mode, before.st_uid, before.st_gid, os.readlink(path))
+            else:
+                raise ValueError("unsupported system runtime entry")
+            if _file_generation(path.lstat()) != generation:
+                raise ValueError("system runtime changed while capturing an entry")
+
+        for root in roots:
+            walk(root, str(root))
+        return digest.hexdigest()
+    except (OSError, ValueError, RuntimeError):
+        return None
+
+
 def _runtime_tree_digest(roots: tuple[Path, ...]) -> str | None:
     """Bind file bytes, paths, modes and link identities of mounted Python inputs."""
     digest = hashlib.sha256()
@@ -256,7 +364,10 @@ def _runtime_tree_digest(roots: tuple[Path, ...]) -> str | None:
                 content = (os.readlink(path), str(target))
             else:
                 return None
-            digest.update(json.dumps((str(root), rel, mode, content), ensure_ascii=True).encode())
+            identity = (str(root), rel, mode, before.st_uid, before.st_gid, content)
+            if stat.S_ISREG(mode):
+                identity += (before.st_mtime_ns,)
+            digest.update(json.dumps(identity, ensure_ascii=True).encode())
             digest.update(b"\n")
     return digest.hexdigest()
 
@@ -266,7 +377,7 @@ def capture_runtime_env_binding(
 ) -> dict[str, Any] | None:
     """Bind the mounted Python environments and Forge implementation by content.
 
-    This is a Python runtime fingerprint, not a snapshot of arbitrary system
+    The system mounts are bound separately; this section covers Python
     executables or data accessible via the sandbox's system mounts.
     """
     try:
@@ -439,6 +550,10 @@ def capture_l2_snapshot_binding(sm: Any) -> dict[str, Any] | None:
     if review_ctx is None:
         return None
 
+    system_binds = _system_runtime_binds(review_root=source_root)
+    if not system_binds:
+        return None
+
     try:
         head_oid = resolve_git_ref("HEAD", source_root)
         index_tree_oid = write_tree(source_root)
@@ -530,6 +645,10 @@ def capture_l2_snapshot_binding(sm: Any) -> dict[str, Any] | None:
     if runtime_binding is None:
         return None
 
+    system_binding = _fingerprint_system_runtime(system_binds)
+    if system_binding is None:
+        return None
+
     components = {
         "runner_and_adapters": runner_comp,
         "git_head_and_index": git_comp,
@@ -537,6 +656,7 @@ def capture_l2_snapshot_binding(sm: Any) -> dict[str, Any] | None:
         "effective_trusted_test_config": cfg_comp,
         "worktree_and_test_files_closure": worktree_digest,
         "runtime_env_and_deps": runtime_binding["digest"],
+        "system_runtime_mounts": system_binding,
     }
     full_digest = hashlib.sha256(json.dumps(components, sort_keys=True).encode("utf-8")).hexdigest()
     return {
@@ -544,6 +664,7 @@ def capture_l2_snapshot_binding(sm: Any) -> dict[str, Any] | None:
         "components": components,
         "closure_file_count": file_count,
         "admitted_paths": admitted_paths,
+        "system_runtime_binds": system_binds,
         "head_oid": head_oid,
         "index_tree_oid": index_tree_oid,
     }
@@ -824,6 +945,7 @@ def run_mutation_isolated_bwrap(
     evidence_out: dict[str, Any] | None = None,
     timeout_s: float = 360.0,
     review_root: Path | None = None,
+    expected_system_binds: tuple[tuple[str, str], ...] | None = None,
 ) -> tuple[list[Any], list[str], dict[str, Any]]:
     """Run ``code_forge.mutation.run_mutation`` inside an isolated ``bwrap`` sandbox.
 
@@ -858,6 +980,18 @@ def run_mutation_isolated_bwrap(
                 "isolated_ok": False,
                 "child_cleanup_confirmed": True,
                 "failure_reason": "unsupported_python_runtime",
+            },
+        )
+
+    system_binds = _system_runtime_binds(review_root=review_root)
+    if not system_binds or (expected_system_binds is not None and system_binds != expected_system_binds):
+        return (
+            [],
+            ["bwrap isolated mutation: unbound system runtime"],
+            {
+                "isolated_ok": False,
+                "child_cleanup_confirmed": True,
+                "failure_reason": "unbound_system_runtime",
             },
         )
 
@@ -898,7 +1032,7 @@ def run_mutation_isolated_bwrap(
         "/workspace/.forge_l2_iso_out.json",
     )
     extra_ro_binds = (
-        *((d, d) for d in ("/usr", "/lib", "/lib64", "/bin", "/sbin") if Path(d).is_dir()),
+        *system_binds,
         *runtime_binds,
         (str(target_venv_resolved), "/opt/venv"),
         (str(forge_venv_dir.resolve()), "/opt/forge_venv"),
@@ -932,6 +1066,7 @@ def run_mutation_isolated_bwrap(
     try:
         proc = _sp.Popen(
             bwrap_argv,
+            stdin=_sp.DEVNULL,
             stdout=_sp.PIPE,
             stderr=_sp.PIPE,
             text=True,

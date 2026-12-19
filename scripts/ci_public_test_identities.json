@@ -19851,6 +19851,7 @@
     "tests/test_l2_snapshot_reuse.py::test_real_native_runtime_dependency_bytes_invalidate_without_version_change",
     "tests/test_l2_snapshot_reuse.py::test_run_l2_phase_fail_closed_falls_back_when_binding_none",
     "tests/test_l2_snapshot_reuse.py::test_run_l2_phase_fail_closed_falls_back_when_decode_fails_on_hit",
+    "tests/test_l2_snapshot_reuse.py::test_system_runtime_binding_fails_closed_and_checks_actual_bytes",
     "tests/test_launcher_source_loading.py::test_ambient_metadata_does_not_supply_installation",
     "tests/test_launcher_source_loading.py::test_anchor_identity_drift_is_refused",
     "tests/test_launcher_source_loading.py::test_cache_projection_preserves_required_ownership_refusals[duplicate-cache]",

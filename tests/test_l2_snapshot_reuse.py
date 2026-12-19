@@ -4,11 +4,13 @@ from __future__ import annotations
 
 import importlib.metadata
 import os
+import shutil
 import subprocess
 import sys
 from pathlib import Path
 from unittest.mock import patch
 
+import pytest
 import yaml
 
 import code_forge
@@ -24,6 +26,63 @@ from code_forge.machine import StateMachine
 from code_forge.mutation import run_mutation
 from code_forge.source import compute_source_hash
 from code_forge.state import Mode
+
+
+@pytest.fixture(scope="module")
+def bound_system_root(tmp_path_factory):
+    """Build a small system tree for the real bwrap tests, not a fake digest."""
+    root = tmp_path_factory.mktemp("forge-l2-system-runtime")
+    copied = set()
+
+    def copy_file(source: Path, name: Path | None = None) -> None:
+        dest = root / (name or source).relative_to("/")
+        if dest in copied:
+            return
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(source, dest)
+        copied.add(dest)
+
+    def copy_libraries(executable: Path) -> None:
+        proc = subprocess.run(["ldd", str(executable)], check=False, capture_output=True, text=True)
+        for line in proc.stdout.splitlines():
+            dep = line.split("=>", 1)[-1].strip().split()
+            if dep and dep[0].startswith("/") and Path(dep[0]).is_file():
+                library = Path(dep[0])
+                # Non-system Python runtime is mounted at its original prefix.
+                if library.parts[1] in {"usr", "lib", "lib64", "bin", "sbin"}:
+                    copy_file(library)
+
+    git = Path(shutil.which("git") or "/usr/bin/git")
+    copy_file(git, Path("/usr/bin/git"))
+    copy_libraries(git)
+    shell = Path("/bin/sh")
+    copy_file(shell)
+    copy_libraries(shell)
+    base = Path(sys.base_prefix).resolve()
+    python = Path(sys._base_executable).resolve()
+    copy_libraries(python)
+    major, minor = sys.version_info[:2]
+    python_dir = f"python{major}.{minor}"
+    if base.is_relative_to("/usr"):
+        import sysconfig
+
+        stdlib = Path(sysconfig.get_path("stdlib")).resolve()
+        target = root / stdlib.relative_to("/")
+        shutil.copytree(stdlib, target, symlinks=False)
+        copy_file(python)
+        for child in (base / "bin").glob("python*"):
+            if child.is_symlink() and child.resolve() == python:
+                copy_file(child)
+    for start in (base / "lib" / python_dir, Path(sys.prefix) / "lib" / python_dir):
+        for library in start.rglob("*.so"):
+            copy_libraries(library)
+    return root
+
+
+@pytest.fixture
+def enable_bound_system_runtime(monkeypatch, bound_system_root):
+    monkeypatch.setenv("FORGE_L2_SYSTEM_RUNTIME_ROOT", str(bound_system_root))
+    return bound_system_root
 
 
 def _init_repo(tmp_path: Path, *, gate_cfg: dict | None = None) -> tuple[Path, Path]:
@@ -497,6 +556,7 @@ def test_isolated_failure_refuses_host_fallback_if_children_not_exited(tmp_path:
 
 def test_real_bwrap_subprocess_exit0_mismatch_and_timeout_process_group_cleanup(
     tmp_path: Path,
+    enable_bound_system_runtime,
 ) -> None:
     """Exercise real `run_mutation_isolated_bwrap` over actual bwrap:
     1) Subprocess exits 0 inside bwrap but tampers with `results_records` ->
@@ -915,6 +975,7 @@ def _make_real_isolated_sm(repo: Path, ext_cfg: Path) -> StateMachine:
 
 def test_real_native_invalidation_tracked_and_untracked_test_file_1byte_change(
     tmp_path: Path,
+    enable_bound_system_runtime,
 ) -> None:
     """Gate 1: 1-byte edit to (a) tracked test file and (b) untracked test file outside review path.
 
@@ -1018,6 +1079,7 @@ def test_real_native_invalidation_tracked_and_untracked_test_file_1byte_change(
 
 def test_real_native_invalidation_external_trusted_gate_config_change(
     tmp_path: Path,
+    enable_bound_system_runtime,
 ) -> None:
     """Gate 2: Change in external effective trusted `test_config_root/.code-forge/gate.yaml`
     (with zero changes to the repository worktree, index, or HEAD) MUST invalidate cache on
@@ -1100,6 +1162,7 @@ def test_real_native_invalidation_external_trusted_gate_config_change(
 
 def test_real_native_mutant_timeout_carrier_never_cached_and_reruns_next_round(
     tmp_path: Path,
+    enable_bound_system_runtime,
 ) -> None:
     """Gate 3: Real per-mutant `timeout` inside native `mutmut` carrier (NOT bwrap process timeout).
 
@@ -1194,13 +1257,20 @@ def test_real_native_mutant_timeout_carrier_never_cached_and_reruns_next_round(
         assert sm._l2_snapshot_cache is None
 
 
-def test_real_native_runtime_dependency_bytes_invalidate_without_version_change(tmp_path: Path) -> None:
-    import shutil
+def test_real_native_runtime_dependency_bytes_invalidate_without_version_change(
+    tmp_path: Path, enable_bound_system_runtime, monkeypatch
+) -> None:
     import sysconfig
 
     import code_forge.l2_snapshot_reuse as l2_mod
 
     repo, ext_cfg = _init_real_mutmut_repo(tmp_path)
+    system = tmp_path / "candidate-system"
+    shutil.copytree(enable_bound_system_runtime, system)
+    monkeypatch.setenv("FORGE_L2_SYSTEM_RUNTIME_ROOT", str(system))
+    system_data = system / "usr/share/forge-bound-system-data"
+    system_data.parent.mkdir(parents=True)
+    system_data.write_bytes(b"first")
     prefix = Path(sys.prefix).resolve()
     target = tmp_path / "isolated-target"
     shutil.copytree(prefix, target, symlinks=True)
@@ -1218,8 +1288,9 @@ def test_real_native_runtime_dependency_bytes_invalidate_without_version_change(
     test_path = repo / "tests" / "test_calc.py"
     test_path.write_text(
         test_path.read_text(encoding="utf-8")
-        + "\nimport forge_l2_fixture_dep\ndef test_runtime_dep():\n"
-        + '    assert forge_l2_fixture_dep.MARKER in {"old", "new"}\n',
+        + "\nfrom pathlib import Path\nimport forge_l2_fixture_dep\ndef test_runtime_dep():\n"
+        + '    assert forge_l2_fixture_dep.MARKER in {"old", "new"}\n'
+        + '    assert Path("/usr/share/forge-bound-system-data").read_bytes() in {b"first", b"other"}\n',
         encoding="utf-8",
     )
     gate = ext_cfg / ".code-forge" / "gate.yaml"
@@ -1252,3 +1323,41 @@ def test_real_native_runtime_dependency_bytes_invalidate_without_version_change(
         assert sm._l2_snapshot_events[-1]["cache_hit"] is False
         assert sm._l2_snapshot_events[-1]["cache_written"] is True
         assert isolated.call_count == 2
+
+        original_stat = system_data.stat()
+        system_data.write_bytes(b"other")
+        os.utime(system_data, ns=(original_stat.st_atime_ns, original_stat.st_mtime_ns))
+        rebound = capture_l2_snapshot_binding(sm)
+        assert rebound is not None
+        assert {
+            key
+            for key in rebound["components"]
+            if after["components"][key] != rebound["components"][key]
+        } == {"system_runtime_mounts"}
+        sm._run_l2_phase()
+        assert sm._l2_snapshot_events[-1]["cache_hit"] is False
+        assert sm._l2_snapshot_events[-1]["cache_written"] is True
+        assert isolated.call_count == 3
+
+
+def test_system_runtime_binding_fails_closed_and_checks_actual_bytes(tmp_path, monkeypatch):
+    from code_forge.l2_snapshot_reuse import _fingerprint_system_runtime, _system_runtime_binds
+
+    monkeypatch.delenv("FORGE_L2_SYSTEM_RUNTIME_ROOT", raising=False)
+    assert _fingerprint_system_runtime(_system_runtime_binds()) is None
+    root = tmp_path / "system"
+    usr = root / "usr"
+    usr.mkdir(parents=True)
+    data = usr / "system-tool-data"
+    data.write_bytes(b"first")
+    monkeypatch.setenv("FORGE_L2_SYSTEM_RUNTIME_ROOT", str(root))
+    before = _fingerprint_system_runtime(_system_runtime_binds())
+    assert before is not None
+    assert _fingerprint_system_runtime(_system_runtime_binds()) == before
+    original_stat = data.stat()
+    data.write_bytes(b"other")
+    os.utime(data, ns=(original_stat.st_atime_ns, original_stat.st_mtime_ns))
+    changed = _fingerprint_system_runtime(_system_runtime_binds())
+    assert changed is not None and changed != before
+    os.mkfifo(usr / "not_a_regular_input")
+    assert _fingerprint_system_runtime(_system_runtime_binds()) is None

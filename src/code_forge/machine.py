@@ -4088,6 +4088,7 @@ class StateMachine:
                         mutation_kwargs=_call_kwargs,
                         evidence_out=evidence,
                         review_root=self._source_root(),
+                        expected_system_binds=snap_before.get("system_runtime_binds"),
                     )
                     _iso_cleanup_confirmed = bool(_bwrap_meta.get("child_cleanup_confirmed", False))
                     _iso_proc_ok = bool(_bwrap_meta.get("isolated_ok", False))
