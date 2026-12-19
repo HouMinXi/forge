@@ -127,6 +127,29 @@ With parallel groups, an already admitted request cannot be recalled if an
 earlier group trips a breaker; contending groups may also spend their shared
 excerpt-correction allowance in a different order.
 
+### FORGE_L2_SYSTEM_RUNTIME_ROOT
+
+Local `review --l2-clean-round-snapshot-reuse` is off by default. To reuse
+native Python mutation evidence across eligible clean rounds in one run, set
+`FORGE_L2_SYSTEM_RUNTIME_ROOT` in the invoking host environment to an
+operator-prepared, absolute runtime directory outside the reviewed checkout.
+It must contain `usr/` and whichever of `bin/`, `sbin/`, `lib/`, and
+`lib64/` the selected Python, baseline test command, and tools use. For
+example, provision the loader and shared libraries used by the test tools
+and the `git` executable if tests invoke Git. Keep this directory stable for
+the duration of the review.
+
+The isolated runner mounts only those directories from the prepared root,
+plus the bound Python runtimes and reviewed worktree. It does not mount the
+live system `/usr`. Forge hashes the admitted runtime file contents and
+checks them before reuse. It also re-reads the materialized worktree before
+launch and refuses to measure it if its files do not match the bound manifest.
+If the root is unset, is unreadable, or cannot be
+bound completely, Forge runs normal L2 without writing or using a reuse
+entry. A change to the root, a test dependency, or the admitted worktree
+invalidates an earlier entry. A cached native measurement is still subject
+to the current ledger dispositions on every replay.
+
 ### FORGE_L1_SERIAL
 
 Runs the L1 review passes one at a time instead of in parallel. Only `1`,

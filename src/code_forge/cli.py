@@ -1145,6 +1145,15 @@ def _build_parser() -> argparse.ArgumentParser:
         ),
     )
     review_parser.add_argument(
+        "--l2-clean-round-snapshot-reuse",
+        action="store_true",
+        default=False,
+        help=(
+            "opt in to clean-round L2 mutation snapshot reuse within one run "
+            "(default off; only use with tests that have no unbound external inputs)"
+        ),
+    )
+    review_parser.add_argument(
         "--allow-main",
         action="store_true",
         default=False,
@@ -5968,6 +5977,9 @@ def _run(args, env, cwd: Path, *, audit_diagnostics=None) -> Verdict:
                 clear_local_assertion_report(state_path)
             verdict = _run_hold_loop(
                 test_config_root=test_config_root,
+                l2_clean_round_snapshot_reuse=bool(
+                    getattr(args, "l2_clean_round_snapshot_reuse", False)
+                ),
                 mode=mode,
                 falsifier=falsifier,
                 autofixer=autofixer,
@@ -6123,6 +6135,7 @@ def _run(args, env, cwd: Path, *, audit_diagnostics=None) -> Verdict:
 def _run_hold_loop(
     *,
     test_config_root=None,
+    l2_clean_round_snapshot_reuse=False,
     mode,
     falsifier,
     autofixer,
@@ -6198,6 +6211,7 @@ def _run_hold_loop(
             baseline_spec_repr=baseline_repr,
             cwd=cwd,
             test_config_root=test_config_root,
+            l2_clean_round_snapshot_reuse=bool(l2_clean_round_snapshot_reuse),
             registry=registry,
             max_total_rounds=max_rounds,
             max_fix_attempts=max_fix_attempts,
