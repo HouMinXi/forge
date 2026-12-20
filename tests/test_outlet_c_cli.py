@@ -328,46 +328,21 @@ class TestContractsYamlGuard:
           revert -> this test PASSES
         """
         from unittest.mock import patch, MagicMock
-        from code_forge.cli import _run
+        from code_forge.cli import _build_parser, _run
 
         # Minimal repo with contracts.yaml
         contracts_yaml = tmp_path / ".code-forge" / "contracts.yaml"
         contracts_yaml.parent.mkdir(parents=True)
         contracts_yaml.write_text("repos:\n  t:\n    path: .\n    specs: []\n")
 
-        # Minimal args for _run
-        args = MagicMock()
+        args = _build_parser().parse_args(["review", "x"])
         args.report_version = "v1"
         args.quiet = True
-        # Match the parser default; MagicMock otherwise invents an enabled option.
-        args.scope_ticket_dir = None
-        args.diagnostic_ticket_dir = None
-        args.prepare_l1_supplement = False
-        args.supplement_l1 = None
-        args.backend = None
-        args.contract = None
-        args.registry = ".code-forge/tools.yaml"
-        args.mode = "auto"
         args.outlet = "subprocess"
-        args.baseline = None
-        args.head = None
-        args.sandbox = False
         args.allow_main = True
-        args.whole_file = None
-        args.diff_tool = None
-        args.status = False
-        args.canary = False
         args.max_total_rounds = 3
         args.max_fix_attempts = 1
         args.falsification_engine = "stub"
-        # Inline backend args must be None (MagicMock is truthy,
-        # which makes has_inline=True and bypasses resolve_backend).
-        args.backend_url = None
-        args.backend_format = None
-        args.backend_key_env = None
-        args.backend_model = None
-        # Focus arg must be None (same MagicMock truthy issue as above).
-        args.focus = None
 
         fake_backend = MagicMock()
         fake_backend.name = "test"
@@ -382,6 +357,9 @@ class TestContractsYamlGuard:
         fake_resolved.mode_hint = "git"
 
         env = {"FAKE_KEY_FOR_TEST": "sk-test"}
+
+        class StopAtContractMerge(Exception):
+            pass
 
         # resolve_mode and resolve_outlet are imported INSIDE _run
         # with `from .X import Y` -- must patch at source module.
@@ -431,7 +409,7 @@ class TestContractsYamlGuard:
             ),
             patch(
                 "code_forge.cli._merge_contract_spec",
-                return_value="",
+                side_effect=StopAtContractMerge,
             ) as mock_merge,
             patch(
                 "code_forge.contract_loader.load_contract_digest",
@@ -441,14 +419,9 @@ class TestContractsYamlGuard:
             from code_forge.mode_resolver import Mode
 
             mock_rm.return_value = Mode.LOCAL
-            # _run will eventually raise (downstream code needs real
-            # objects for JSON serialization), but the contracts guard
-            # at cli.py:2401 executes BEFORE that point.  We verify
-            # the guard's side-effects even if _run ultimately fails.
-            try:
+            # Stop only after the fallback digest reaches the merge boundary.
+            with pytest.raises(StopAtContractMerge):
                 _run(args, env, tmp_path)
-            except Exception:  # noqa: BLE001 -- Only the pre-serialization empty guard is under test here.
-                pass  # expected: downstream MagicMock serialization
 
         # Guard side-effects: stderr message + empty digest fallback
         captured = capsys.readouterr()

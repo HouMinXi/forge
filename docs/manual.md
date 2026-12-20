@@ -685,6 +685,14 @@ code-forge review --mode local --outlet subprocess --backend review-default --pr
 code-forge review --mode local --outlet subprocess --backend review-default --supplement-l1 ORIGIN
 ```
 
+With the MCP `local-summary-v1` selector, a terminal checklist can include `l1NextAction`
+(inline or in the polled MCP result). `fresh-review-for-new-verdict` means no
+supplement origin was issued; a fresh review is needed for a new verdict.
+`manual-supplement-candidate-only` means an explicit preparation issued an origin
+in the existing output; only a manual supplement can retrieve a candidate.
+This hint is not a grant, does not resume the old verdict, and triggers no requests.
+Older reports may omit it.
+
 Use the `L1 supplement origin` from stderr, if issued. Forge only issues it
 for a terminal failed/escalated round with two retained, one missing, no
 unverified passes, and the original hosted send observations. The old

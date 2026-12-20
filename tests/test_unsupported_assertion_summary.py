@@ -65,6 +65,7 @@ def assert_evidence_unchanged(protected):
 @pytest.mark.parametrize("mode", ["ci", "local"])
 @pytest.mark.parametrize("case", ["plain", "pass", "fail", "unreliable", "fallback"])
 def test_inline_real_dispatch_preserves_verdict_and_evidence(monkeypatch, tmp_path, capsys, mode, case):
+    monkeypatch.setenv("FORGE_TEST_ASSERTION_METRICS", "1")
     advice, protected = prepare(monkeypatch, tmp_path, "inline", mode=mode)
     expected = Verdict.DELEGATED
     canary = Mock(side_effect=AssertionError("canary not requested"))
@@ -83,6 +84,15 @@ def test_inline_real_dispatch_preserves_verdict_and_evidence(monkeypatch, tmp_pa
     output = capsys.readouterr()
     assert output.out == ""
     assert output.err.splitlines().count(SUMMARY) == 1
+    metrics = [
+        line.split(" test-assertion-metrics ", 1)[1]
+        for line in output.err.splitlines()
+        if " test-assertion-metrics " in line
+    ]
+    assert metrics == [
+        '{"schema":1,"status":"skipped","finding_count":null,'
+        '"stage":"eligibility","kind":"unsupported_outlet","elapsed_ms":null}'
+    ]
     assert "assertion_findings=" not in output.err
     if case == "plain":
         canary.assert_not_called()

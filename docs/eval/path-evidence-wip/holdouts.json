@@ -1,0 +1,22 @@
+{
+  "state": "frozen_inputs_not_run",
+  "selection": "First observed exact bot-reviewed head; reported base verified as its only parent. No review comments supplied to extractor.",
+  "cases": [
+    {
+      "pr": 20403,
+      "base": "e23b43952533ed21d1bde211882ea9d2f14f18cb",
+      "head": "16bf4b30c6f88675782ca9490a6c6470f33bae4f",
+      "diff_sha256": "77810c09d15a2537b1e71b1d718857f39bc3e972a45c5a25a486e6697bcdcee5",
+      "diff_bytes": 87741,
+      "url": "https://github.com/cheaper-inference/OmniRoute/commit/16bf4b30c6f88675782ca9490a6c6470f33bae4f"
+    },
+    {
+      "pr": 20712,
+      "base": "1e6e8dfc21e5e30d9566e72116f853d63b43791e",
+      "head": "622525add54330fcd2d95f6659f537dd6bf6f946",
+      "diff_sha256": "6f882cfc8b45d133f2795e75e67bdc34a4ef0cbbc41d508bfafef9c31d006790",
+      "diff_bytes": 35883,
+      "url": "https://github.com/cheaper-inference/OmniRoute/commit/622525add54330fcd2d95f6659f537dd6bf6f946"
+    }
+  ]
+}

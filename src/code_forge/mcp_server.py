@@ -1447,7 +1447,7 @@ async def _dispatch_cli(
             if identity_capture is not None:
                 raw_option["identity_capture"] = identity_capture
         if report_version in LOCAL_REPORT_VERSIONS:
-            from code_forge.local_review_report import LocalReportCapture
+            from code_forge.local_review_report import LOCAL_NEXT_ACTION_CAPTURE_ENV, LocalReportCapture
 
             try:
                 local_capture = (
@@ -1464,6 +1464,13 @@ async def _dispatch_cli(
                 cli_args.extend(
                     ["--report-version", report_version, "--json-report-file", str(local_capture.path)]
                 )
+                if report_version == "local-summary-v1" and env != {}:
+                    # An older MCP reader rejects unknown summary keys. Enable
+                    # the addition only for a child of a reader that knows it.
+                    env = {
+                        **(os.environ if env is None else env),
+                        LOCAL_NEXT_ACTION_CAPTURE_ENV: str(local_capture.path),
+                    }
         if deadline is None:
             result = await _run_cli_budgeted(*cli_args, workspace=workspace, env=env, **raw_option)
         else:

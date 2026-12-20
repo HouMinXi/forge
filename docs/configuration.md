@@ -80,8 +80,14 @@ A change that touches `.code-forge/gate.yaml` or `.code-forge` (including a
 first-ever gate or a symlink/submodule swap) gets a `GATE_YAML_EDIT_NOT_APPLIED`
 advisory: "test.* and mutation globs from this change's gate.yaml were not
 applied; other keys: see #141". It is not emitted when the config root is outside the tree.
-`code-forge commit` and `mutation-check` run on your own checkout and still
-read the working file.
+`mutation-check --head WORKING` still reads the working file.
+`mutation-check --head INDEX` uses the `HEAD` copy of the test policy,
+or the policy in `FORGE_TEST_CONFIG_ROOT` if configured. It does not accept
+an untracked `gate.yaml` from the checkout. It runs the mutation check against
+the staged files, including staged tests, in a temporary directory. Submodule
+paths are empty directories in this snapshot; their checkout contents are not
+copied or fetched. Tests that need those contents must still pass the baseline
+check before a commit can proceed.
 
 ## Environment Variables
 
@@ -106,6 +112,43 @@ Setting `FORGE_BACKEND` to an empty string (`""`) falls through to the
 config-file default or session default -- it does not cause an error.
 
 ---
+
+### FORGE_L1_GROUP_CONCURRENCY
+
+Grouped API reviews run up to two groups at once by default, with up to
+three L1 passes per group. Results are collected in declared group order.
+Set `FORGE_L1_GROUP_CONCURRENCY=0` to run groups serially without changing
+parallel dispatch of passes within each group. An explicit value enables
+group concurrency only if it is `1`, `true`, `yes`, or `on` (case-insensitive).
+
+`FORGE_L1_SERIAL=1` takes precedence and serializes both groups and passes.
+CLI backends and single-group reviews do not use cross-group concurrency.
+With parallel groups, an already admitted request cannot be recalled if an
+earlier group trips a breaker; contending groups may also spend their shared
+excerpt-correction allowance in a different order.
+
+### FORGE_L2_SYSTEM_RUNTIME_ROOT
+
+Local `review --l2-clean-round-snapshot-reuse` is off by default. To reuse
+native Python mutation evidence across eligible clean rounds in one run, set
+`FORGE_L2_SYSTEM_RUNTIME_ROOT` in the invoking host environment to an
+operator-prepared, absolute runtime directory outside the reviewed checkout.
+It must contain `usr/` and whichever of `bin/`, `sbin/`, `lib/`, and
+`lib64/` the selected Python, baseline test command, and tools use. For
+example, provision the loader and shared libraries used by the test tools
+and the `git` executable if tests invoke Git. Keep this directory stable for
+the duration of the review.
+
+The isolated runner mounts only those directories from the prepared root,
+plus the bound Python runtimes and reviewed worktree. It does not mount the
+live system `/usr`. Forge hashes the admitted runtime file contents and
+checks them before reuse. It also re-reads the materialized worktree before
+launch and refuses to measure it if its files do not match the bound manifest.
+If the root is unset, is unreadable, or cannot be
+bound completely, Forge runs normal L2 without writing or using a reuse
+entry. A change to the root, a test dependency, or the admitted worktree
+invalidates an earlier entry. A cached native measurement is still subject
+to the current ledger dispositions on every replay.
 
 ### FORGE_L1_SERIAL
 
@@ -1047,6 +1090,23 @@ default `n=5` and `threshold_ratio=0.6`, without requiring a gate.yaml
 `canary:` block.
 
 ---
+
+## Post-review test assertion timing
+
+Set `FORGE_TEST_ASSERTION_METRICS=1` on a normal review to append one
+`test-assertion-metrics` JSON event to the stderr progress stream when the
+advisory phase completes or is explicitly skipped. It is off by default.
+
+The event carries `schema: 1`, the existing assertion status, count and
+optional stage/reason, and monotonic `elapsed_ms` for an entered phase.
+If no Git diff or the outlet prevents entering the phase, `elapsed_ms`
+is `null`, not a measured zero. A fatal interruption uses the existing
+interruption diagnostic and does not emit a completed timing event.
+Runs that never reach this decision emit no event; don't count them as skips.
+
+The metric does not change requests, findings, verdicts, stdout, or
+receipts. The elapsed time covers the whole advisory phase, not just the
+model call.
 
 ## Related Documentation
 

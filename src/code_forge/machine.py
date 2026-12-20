@@ -16,6 +16,7 @@ Per-round flow (STATE-08 ordering):
 
 from __future__ import annotations
 
+import copy
 import hashlib
 import json
 import re
@@ -898,6 +899,17 @@ def _ci_skip_reason(kind: str, findings: list) -> str:
     return "CI: mutation not measured: " + kind
 
 
+def _is_static_index_review(runner) -> bool:
+    """True when this review measures no mutation of its own.
+
+    The commit hook's mutation-check owns that evidence for an INDEX
+    review, so the CI dispatcher must not launch a detached producer.
+    """
+    from .mutation import skip_index_review_mutation
+
+    return runner is skip_index_review_mutation
+
+
 def _gate_ci_reason(exc: BaseException) -> str:
     """CI wording for a missing/untrusted test gate (#160, #178)."""
     reason = getattr(exc, "ci_reason", None)
@@ -1023,6 +1035,10 @@ class StateMachine:
     # (--test-config-root / FORGE_TEST_CONFIG_ROOT); None means self.cwd.
     test_config_root: Path | None = field(default=None, kw_only=True)
     recovery_parent: Path | None = field(default=None, kw_only=True)
+    # C2-2 opt-in in-run clean-round L2 snapshot reuse (default OFF).
+    l2_clean_round_snapshot_reuse: bool = field(default=False, kw_only=True)
+    _l2_snapshot_cache: object | None = field(default=None, init=False, repr=False)
+    _l2_snapshot_events: list[dict] = field(default_factory=list, init=False, repr=False)
     _state: State = field(default_factory=State, init=False)
 
     @property
@@ -1073,6 +1089,9 @@ class StateMachine:
         source review/subject/guard, the written and clean receipt cycle windows, and
         `_state_of_last_run`). `_state` is not reset here; `_maybe_load_prior_state` decides it.
         """
+        self._l2_snapshot_cache = None
+        self._l2_snapshot_events = []
+        self._l2_last_materialization = None
         # Current-run execution failure, not inferred from persisted diagnostics.
         # LOCAL credit/receipt policy does not consume this CI-only latch.
         self._l0_failed = False
@@ -1371,9 +1390,14 @@ class StateMachine:
             self._write_ci_ledger_rows()
             return Verdict.FAIL
 
-        # Check for prior mutation result
+        # Check for prior mutation result. A static INDEX review neither
+        # consumes nor produces this evidence, so a file left by another
+        # review stays untouched instead of being parsed and rejected here.
         result_path = self.cwd / ".code-forge" / "mutation-result.json"
-        if result_path.exists():
+        from .mutation import skip_index_review_mutation
+
+        consumes_mutation_result = self.l2_runner is not skip_index_review_mutation
+        if consumes_mutation_result and result_path.exists():
             bound_result = False
             try:
 
@@ -1558,11 +1582,27 @@ class StateMachine:
                             # Persist the actual current identities even on the
                             # survivor FAIL below. A weaker detached disposition
                             # cannot erase a blocking finding from this round.
-                            current = {f.fingerprint: f for f in self._state.findings}
+                            current: dict[tuple, StateFinding] = {}
+                            fp_to_keys: dict[str, list[tuple]] = {}
+                            for f in self._state.findings:
+                                k = (
+                                    ("l1", f.source, f.id, f.description)
+                                    if f.source == "L1" and "-slice-" in f.id
+                                    else ("fp", f.fingerprint)
+                                )
+                                current[k] = f
+                                fp_to_keys.setdefault(f.fingerprint, []).append(k)
                             for finding in mutation_findings:
-                                previous = current.get(finding.fingerprint)
-                                if previous is None or previous.disposition == Disposition.DISMISSED:
-                                    current[finding.fingerprint] = finding
+                                existing_keys = fp_to_keys.get(finding.fingerprint, [])
+                                if not existing_keys or all(
+                                    current[k].disposition == Disposition.DISMISSED
+                                    for k in existing_keys
+                                ):
+                                    for old_k in existing_keys:
+                                        current.pop(old_k, None)
+                                    k = ("fp", finding.fingerprint)
+                                    current[k] = finding
+                                    fp_to_keys[finding.fingerprint] = [k]
                                 if (
                                     finding.id.startswith("mutation-timeout-")
                                     and finding.id not in self._mutation_timeout_emitted
@@ -1714,6 +1754,11 @@ class StateMachine:
             self._state.infra_errors.append(
                 "CI: detached mutation not launched: mutation not applicable to this diff"
             )
+        elif py_files and shutil.which("mutmut") is not None and _is_static_index_review(self.l2_runner):
+            # A static INDEX review owns no mutation evidence: the commit
+            # hook's mutation-check produces it. Launching a detached run
+            # here would measure a scope this review never reports on.
+            self._state.infra_errors.append("CI: detached mutation not launched: static INDEX review")
         elif py_files and shutil.which("mutmut") is not None:
             mutation_timeout = None
             from .gate_check import (
@@ -2175,6 +2220,20 @@ class StateMachine:
             reset_observed=fixpoint in (_FixpointResult.RESET, _FixpointResult.CYCLE_RESTART),
             clean_rounds_after=self._state.consecutive_clean_rounds,
         )
+        if self._phase_status["l1"] == "returned":
+            slice_failures: set[str] = set()
+            unsliced_failures: set[str] = set()
+            for finding in self._falsify_protocol_findings:
+                identity = self._slice_history_identity(finding)
+                if identity is None:
+                    unsliced_failures.add(finding.fingerprint)
+                else:
+                    slice_failures.add(identity)
+            if slice_failures:
+                row["slice_candidate_protocol_failures"] = sorted(slice_failures)
+                # Keep the full list for the legacy proof format, but never
+                # infer either list by subtraction: both may share a bucket.
+                row["unsliced_falsify_protocol_failures"] = sorted(unsliced_failures)
         if fixpoint is not None:
             row["fixpoint"] = fixpoint.name
         else:
@@ -2313,6 +2372,21 @@ class StateMachine:
         # credit-neutral. A pending falsifier protocol observation is not.
         preserve = counterfactual == _FixpointResult.CLEAN or self._l2_only_incomplete(counterfactual)
         if preserve:
+            # The existing persisted preserve proof uses the combined
+            # fingerprint view. A CLEAN identity-specific counterfactual
+            # does not necessarily validate in that view.
+            from .state_preserved import _recurring_confirmed
+
+            excluded = {id(f) for f in schema_coverage + companions}
+            history = self._product_history(prior=True)
+            previous = history[-1].get("dispositions", {}) if history else {}
+            if any(
+                not _recurring_confirmed(f.fingerprint, history, previous)
+                for f in self._product_findings()
+                if id(f) not in excluded and f.disposition is Disposition.CONFIRMED
+            ):
+                return False
+
             self._c3_strip_fps = {
                 finding.fingerprint
                 for finding in companions
@@ -2320,7 +2394,6 @@ class StateMachine:
                 and [f for f in self._state.findings if f.fingerprint == finding.fingerprint]
                 == [finding]
             }
-            excluded = {id(f) for f in schema_coverage + companions}
             self._preserve_basis = {
                 "version": 1,
                 "causes": sorted({f.fingerprint for f in schema_coverage}),
@@ -3691,6 +3764,42 @@ class StateMachine:
             )
         )
 
+    def _l2_snapshot_pre_l2_clean(self) -> bool:
+        if self.mode is not Mode.LOCAL:
+            return False
+        if (
+            bool(getattr(self, "_l0_failed", False))
+            or bool(getattr(self, "_acquisition_markers", ()))
+            or bool(getattr(self, "_falsify_failed_findings", ()))
+            or bool(getattr(self, "_last_receipt_write_errors", ()))
+            or self._state.rounds_with_falsify_infra > 0
+            or self._state.rounds_with_evidence_incomplete > 0
+            or self._state.rounds_with_mutation_infra > 0
+        ):
+            return False
+        for phase_name in ("l0", "rulepack", "l1"):
+            for f in self._phase_findings.get(phase_name) or ():
+                if f.disposition in (Disposition.CONFIRMED, Disposition.UNCERTAIN):
+                    return False
+        return True
+
+    def _l2_snapshot_prior_round_settled_clean(self, origin_round: int) -> bool:
+        rh = self._state.round_history
+        if not rh or self._state.consecutive_clean_rounds < 1:
+            return False
+        for row in reversed(rh):
+            if isinstance(row, dict) and row.get("round") == origin_round:
+                if row.get("fixpoint") != "CLEAN":
+                    return False
+                if "clean_credit_action" in row:
+                    return row.get("clean_credit_action") == "earned"
+                return (
+                    not self._host_receipt_active()
+                    and isinstance(row.get("clean_rounds_after"), int)
+                    and row["clean_rounds_after"] >= 1
+                )
+        return False
+
     def _run_l2_phase(self) -> list[StateFinding]:
         """L2 mutation phase. Runs after L1.
 
@@ -3703,6 +3812,93 @@ class StateMachine:
         self._mutation_not_applicable = False
         self._mutation_workspace_blocker = None
         self._mutation_timeout_objects = set()
+        from .mutation import skip_index_review_mutation
+
+        if self.l2_runner is skip_index_review_mutation:
+            # An INDEX review measures nothing itself: the commit hook's
+            # mutation-check owns that evidence. Say so instead of silently
+            # reporting a clean L2 over an unmeasured scope.
+            progress.emit("mutation: static INDEX review does not measure mutations")
+            return []
+        snap_before = None
+        reuse_active = False
+        round_idx = int(
+            self._host_attempt_round
+            if getattr(self, "_host_attempt_round", None) is not None
+            else len(self._state.round_history)
+        )
+        if self.l2_clean_round_snapshot_reuse:
+            from .l2_snapshot_reuse import InRunL2SnapshotCache, capture_l2_snapshot_binding
+
+            if self._l2_snapshot_pre_l2_clean():
+                reuse_active = True
+                cached = self._l2_snapshot_cache
+                has_active_cache = isinstance(
+                    cached, InRunL2SnapshotCache
+                ) and self._l2_snapshot_prior_round_settled_clean(cached.origin_round)
+                if cached is not None and not has_active_cache:
+                    self._l2_snapshot_cache = None
+                    cached = None
+                snap_before = capture_l2_snapshot_binding(self)
+                if snap_before is None:
+                    # Fail-closed: cannot prove complete input binding -> real run.
+                    self._l2_snapshot_cache = None
+                elif (
+                    isinstance(cached, InRunL2SnapshotCache)
+                    and snap_before["snapshot_digest"] == cached.snapshot_digest
+                ):
+                    self._capture_mutation_review_source()
+                    source_ok = mutation_source_guard_matches(
+                        self._mutation_source_guard, source_root=self._source_root()
+                    )
+                    context = mutation_review_context(
+                        source_root=self._source_root(),
+                        base_sha=self.resolved_review.base_sha,
+                        head_sha=self.resolved_review.head_sha,
+                        git_diff=self.resolved_review.git_diff,
+                    )
+                    decoded_hit = (
+                        decode_mutation_survivor_details(
+                            cached.clone_carrier(),
+                            review_context=context,
+                            include_timeout_diagnostics=True,
+                        )
+                        if source_ok and context is not None
+                        else None
+                    )
+                    if decoded_hit is not None and not any(
+                        f.id.startswith("mutation-timeout-") for f in decoded_hit
+                    ):
+                        self._l2_last_materialization = {
+                            "reused": True,
+                            "materialized_file_count": 0,
+                            "materialize_ms": 0.0,
+                            "snapshot_digest_prefix": snap_before["snapshot_digest"][:16],
+                        }
+                        self._l2_snapshot_events.append(
+                            {
+                                "round": round_idx,
+                                "reuse_active": True,
+                                "cache_hit": True,
+                                "isolated_attempted": False,
+                                "isolated_ok": False,
+                                "results_parity_ok": True,
+                                "child_cleanup_confirmed": True,
+                                "fallback_to_host": False,
+                                "native_receipt_valid": True,
+                                "cache_written": False,
+                                "dirs_alive_at_validation": False,
+                                "dirs_removed_after_validation": True,
+                            }
+                        )
+                        self._mutation_measurement_eligible = True
+                        return decoded_hit
+                    # Fail-closed fallback on carrier/source re-verification failure.
+                    self._l2_snapshot_cache = None
+                else:
+                    self._l2_snapshot_cache = None
+            else:
+                self._l2_snapshot_cache = None
         source_before = False
         if self.mode in (Mode.LOCAL, Mode.CI):
             self._capture_mutation_review_source()
@@ -3796,6 +3992,69 @@ class StateMachine:
             memory_limit_bytes = None
             skip_globs = include_globs = None
 
+        self._l2_last_materialization = None
+        _iso_mat_dir: Path | None = None
+        _iso_empty_root: Path | None = None
+        _use_bwrap_iso = False
+        _materialized_input_mismatch = False
+        _iso_attempted = False
+        _iso_proc_ok = False
+        _iso_results_parity_ok = False
+        _iso_cleanup_confirmed = True
+        _fallback_to_host = False
+        _native_receipt_valid = False
+        _cache_written = False
+        _dirs_alive_at_validation = False
+        if reuse_active and snap_before is not None and needs_baseline and native:
+            import shutil as _shutil
+            import tempfile as _tempfile
+            import time as _time
+            from .l2_snapshot_reuse import (
+                materialize_working_subset,
+                materialized_worktree_digest,
+                run_mutation_isolated_bwrap,
+            )
+
+            _admitted = snap_before.get("admitted_paths")
+            _iso_mat_dir = Path(_tempfile.mkdtemp(prefix="forge_l2_mat_"))
+            _iso_empty_root = Path(_tempfile.mkdtemp(prefix="forge_l2_root_"))
+            try:
+                if not isinstance(_admitted, list) or not _admitted or not baseline_cmd:
+                    raise ValueError("admitted_paths or baseline_cmd missing for isolated L2")
+                _t_mat = _time.monotonic()
+                _materialized_count = materialize_working_subset(
+                    self._source_root(),
+                    _admitted,
+                    _iso_mat_dir,
+                )
+                actual = materialized_worktree_digest(_iso_mat_dir, _admitted)
+                expected = snap_before["components"].get("worktree_and_test_files_closure")
+                _materialized_input_mismatch = actual is None or actual != expected
+                self._l2_last_materialization = {
+                    "reused": False,
+                    "materialized_file_count": _materialized_count,
+                    "materialized_input_verified": not _materialized_input_mismatch,
+                    "materialize_ms": round((_time.monotonic() - _t_mat) * 1000.0, 2),
+                    "snapshot_digest_prefix": snap_before["snapshot_digest"][:16],
+                }
+                # Reuse outer `native` decision (canonical `run_mutation` or
+                # factory `partial(run_mutation, cwd=source_root)`).
+                _use_bwrap_iso = not _materialized_input_mismatch
+                if _materialized_input_mismatch:
+                    self._l2_snapshot_cache = None
+            except Exception:  # noqa: BLE001 - fail-closed on materialization error
+                self._l2_snapshot_cache = None
+                _fallback_to_host = True
+                self._l2_last_materialization = {
+                    "reused": False,
+                    "materialized_file_count": 0,
+                    "materialize_ms": 0.0,
+                    "error": "materialization_failed",
+                }
+                _shutil.rmtree(_iso_mat_dir, ignore_errors=True)
+                _shutil.rmtree(_iso_empty_root, ignore_errors=True)
+                _iso_mat_dir = None
+                _iso_empty_root = None
         if needs_baseline:
             progress.emit("mutation: running baseline")
         else:
@@ -3806,137 +4065,289 @@ class StateMachine:
         if self.l2_runner is run_mutation:
             proof_kwargs["cwd"] = self._source_root()
         try:
-            l2_findings, l2_infra = self.l2_runner(
-                diff_files,
-                baseline_cmd,
-                baseline_timeout=baseline_timeout,
-                **({"also_copy": also_copy} if also_copy is not None else {}),
-                **({"timeout": mutation_timeout} if mutation_timeout is not None else {}),
-                **({"max_children": max_children} if max_children is not None else {}),
-                **({"memory_limit_bytes": memory_limit_bytes} if memory_limit_bytes is not None else {}),
-                **proof_kwargs,
-            )
-            self._state.infra_errors.extend(l2_infra)
-            source_after = native and mutation_source_guard_matches(
-                self._mutation_source_guard,
-                source_root=self._source_root(),
-            )
-            decoded = None
-            if native:
-                context = mutation_review_context(
-                    source_root=self._source_root(),
-                    base_sha=self.resolved_review.base_sha,
-                    head_sha=self.resolved_review.head_sha,
-                    git_diff=self.resolved_review.git_diff,
-                )
-                carrier = _mutation_outcome(l2_findings, l2_infra, evidence, review_context=context)
-                if source_before and source_after:
-                    decoded = decode_mutation_survivor_details(
-                        carrier,
-                        review_context=context,
-                        include_timeout_diagnostics=True,
+            try:
+                _call_kwargs = {
+                    "baseline_timeout": baseline_timeout,
+                    **({"also_copy": also_copy} if also_copy is not None else {}),
+                    **({"timeout": mutation_timeout} if mutation_timeout is not None else {}),
+                    **({"max_children": max_children} if max_children is not None else {}),
+                    **(
+                        {"memory_limit_bytes": memory_limit_bytes}
+                        if memory_limit_bytes is not None
+                        else {}
+                    ),
+                    **proof_kwargs,
+                }
+                if _materialized_input_mismatch:
+                    l2_findings = []
+                    l2_infra = ["L2: materialized working tree does not match the bound input"]
+                elif _use_bwrap_iso and _iso_mat_dir is not None and _iso_empty_root is not None:
+                    from .l2_snapshot_reuse import isolated_target_venv
+
+                    _iso_attempted = True
+                    _target_venv = isolated_target_venv(baseline_cmd)
+                    if _target_venv is None:
+                        raise ValueError("isolated Python target disappeared")
+                    _forge_venv = Path(sys.prefix)
+                    _forge_src = Path(__file__).resolve().parent.parent
+                    l2_findings, l2_infra, _bwrap_meta = run_mutation_isolated_bwrap(
+                        run_id=f"l2-{snap_before['snapshot_digest'][:12]}",
+                        empty_root=_iso_empty_root,
+                        workspace_host=_iso_mat_dir,
+                        target_venv_dir=_target_venv,
+                        forge_venv_dir=_forge_venv,
+                        forge_src_dir=_forge_src,
+                        diff_files=diff_files,
+                        baseline_cmd=baseline_cmd,
+                        mutation_kwargs=_call_kwargs,
+                        evidence_out=evidence,
+                        review_root=self._source_root(),
+                        expected_system_binds=snap_before.get("system_runtime_binds"),
                     )
-                # Raw producer notes may precede a late cleanup failure. They
-                # grant no diagnostic authority until the whole carrier passes.
-                l2_findings = [
-                    f
-                    for f in l2_findings
-                    if not (f.source == "MUTANT" and f.id.startswith("mutation-timeout-"))
-                ]
-                if decoded is not None:
-                    notes = [f for f in decoded if f.id.startswith("mutation-timeout-")]
-                    self._mutation_timeout_objects = {id(f) for f in notes}
-                    l2_findings.extend(notes)
-                else:
-                    kind = _clean_mutation_skip_kind(
-                        l2_findings,
-                        l2_infra,
-                        evidence,
-                        source_unchanged=_source_guard_state(
-                            self.resolved_review.target_kind, source_before, source_after
-                        ),
-                        diff_paths=self._review_diff_paths(),
-                        has_subject_tree=self.resolved_review.subject_tree is not None,
-                    )
-                    if kind is None:
-                        self._mutation_bound_failure = True
-                        linked = _symlinked_files(diff_files, self._source_root())
-                        orphan = _workspace_orphan_message(evidence, l2_infra)
-                        if orphan is not None:
-                            # #136: name the orphan and its manual recovery; the
-                            # local loop stops after this round instead of
-                            # tier-resetting until the round cap.
-                            self._mutation_workspace_blocker = orphan
-                            self._state.infra_errors.append("L2: mutation not measured: " + orphan)
-                        elif linked:
-                            # #132 P3: fail closed, but name the real cause.
-                            prefix = "CI" if self.mode == Mode.CI else "L2"
-                            self._state.infra_errors.append(
-                                f"{prefix}: mutation not measured: symlinked files are not measured: "
-                                + ", ".join(linked)
-                            )
-                        else:
-                            skips = ",".join(
-                                sorted(
-                                    {
-                                        str(f.fingerprint)
-                                        for f in l2_findings
-                                        if f.fingerprint and f.id == "MUTATION_SKIPPED"
-                                    }
-                                )
-                            )
-                            causes = [str(line)[:120] for line in l2_infra[:2]] or [
-                                str(f.description)[:120]
-                                for f in l2_findings[:1]
-                                if getattr(f, "description", "")
+                    _iso_cleanup_confirmed = bool(_bwrap_meta.get("child_cleanup_confirmed", False))
+                    _iso_proc_ok = bool(_bwrap_meta.get("isolated_ok", False))
+                    _iso_results_parity_ok = bool(_bwrap_meta.get("results_parity_ok", False))
+                    if _bwrap_meta.get("output_schema_valid") is False:
+                        evidence.clear()
+
+                    if self._l2_last_materialization is not None:
+                        self._l2_last_materialization.update(_bwrap_meta)
+                    if not _iso_proc_ok:
+                        # Isolated execution failed to launch/exit cleanly: only fall back to host
+                        # AFTER isolated process & child cleanup is confirmed; never cache fallback.
+                        self._l2_snapshot_cache = None
+                        evidence.clear()
+                        if not _iso_cleanup_confirmed:
+                            l2_findings = []
+                            l2_infra = [
+                                "L2: isolated bwrap children did not confirm exit; refusing host fallback"
                             ]
-                            self._state.infra_errors.append(
-                                "L2: invalid bound mutation measurement "
-                                f"(skips={skips or 'none'}; "
-                                f"detail={'; '.join(causes) or 'none'})"
+                        else:
+                            _fallback_to_host = True
+                            l2_findings, l2_infra = self.l2_runner(
+                                diff_files,
+                                baseline_cmd,
+                                **_call_kwargs,
                             )
-                    elif kind == "not-applicable":
-                        self._apply_not_applicable_policy(l2_findings, diff_files)
-                    elif self.mode == Mode.CI:
-                        # User policy (#120/#122, #127): CI must not pass without
-                        # mutation evidence. Fail, naming the real cause. LOCAL
-                        # keeps the DISMISSED skip; "mutation does not apply"
-                        # is a clean skip in both modes.
-                        self._mutation_bound_failure = True
-                        self._state.infra_errors.append(_ci_skip_reason(kind, l2_findings))
-            elif self.mode == Mode.CI and type(self.l2_runner) is _MissingMutmutRunner:
-                # A missing mutation engine is not evidence of anything: the
-                # same applicability policy decides, and it needs a frozen
-                # subject for every exemption.
-                self._apply_not_applicable_policy(l2_findings, diff_files)
-            elif self.mode == Mode.CI and any(
-                f.id == "MUTATION_SKIPPED"
-                and f.fingerprint
-                in ("mutation-baseline-timeout", "mutation-flaky", "mutation-host-busy")
-                for f in l2_findings
-            ):
-                # #124/#127: the CI baseline policy is runner-independent; a
-                # custom/injected runner's baseline skip carries no evidence either.
-                self._mutation_bound_failure = True
-                fingerprints = {f.fingerprint for f in l2_findings}
-                if "mutation-baseline-timeout" in fingerprints:
-                    skip_kind = "baseline-timeout"
-                elif "mutation-host-busy" in fingerprints:
-                    skip_kind = "host-busy"
                 else:
-                    skip_kind = "baseline-failed"
-                self._state.infra_errors.append(_ci_skip_reason(skip_kind, l2_findings))
-            self._mutation_measurement_eligible = native and decoded is not None
-            if (
-                native
-                and not self._mutation_measurement_eligible
-                and any(is_mutation_survivor(f) for f in l2_findings)
-            ):
-                if not source_before or not mutation_source_guard_matches(
-                    self._mutation_source_guard, source_root=self._source_root()
+                    if reuse_active and snap_before is not None and needs_baseline and native:
+                        _fallback_to_host = True
+                    l2_findings, l2_infra = self.l2_runner(
+                        diff_files,
+                        baseline_cmd,
+                        **_call_kwargs,
+                    )
+                self._state.infra_errors.extend(l2_infra)
+                source_after = native and mutation_source_guard_matches(
+                    self._mutation_source_guard,
+                    source_root=self._source_root(),
+                )
+                decoded = None
+                if native:
+                    context = mutation_review_context(
+                        source_root=self._source_root(),
+                        base_sha=self.resolved_review.base_sha,
+                        head_sha=self.resolved_review.head_sha,
+                        git_diff=self.resolved_review.git_diff,
+                    )
+                    carrier = _mutation_outcome(l2_findings, l2_infra, evidence, review_context=context)
+                    if source_before and source_after:
+                        decoded = decode_mutation_survivor_details(
+                            carrier,
+                            review_context=context,
+                            include_timeout_diagnostics=True,
+                        )
+                    # Process exit 0 is not measurement success: if independent
+                    # `mutmut results --all true` parity failed, revoke native receipt validity.
+                    if _iso_attempted and _iso_proc_ok and not _iso_results_parity_ok:
+                        decoded = None
+                    _native_receipt_valid = decoded is not None
+                    if _iso_mat_dir is not None and _iso_empty_root is not None:
+                        _dirs_alive_at_validation = _iso_mat_dir.is_dir() and _iso_empty_root.is_dir()
+                    # Raw producer notes may precede a late cleanup failure. They
+                    # grant no diagnostic authority until the whole carrier passes.
+                    l2_findings = [
+                        f
+                        for f in l2_findings
+                        if not (f.source == "MUTANT" and f.id.startswith("mutation-timeout-"))
+                    ]
+                    if decoded is not None:
+                        notes = [f for f in decoded if f.id.startswith("mutation-timeout-")]
+                        self._mutation_timeout_objects = {id(f) for f in notes}
+                        l2_findings.extend(notes)
+                        if (
+                            reuse_active
+                            and snap_before is not None
+                            and _iso_attempted
+                            and _iso_proc_ok
+                            and _iso_results_parity_ok
+                            and _iso_cleanup_confirmed
+                            and not _fallback_to_host
+                        ):
+                            from .l2_snapshot_reuse import (
+                                InRunL2SnapshotCache,
+                                capture_l2_snapshot_binding,
+                            )
+
+                            inv_values = set((carrier.get("inventory") or {}).values())
+                            snap_after = capture_l2_snapshot_binding(self)
+                            if (
+                                "timeout" not in inv_values
+                                and len(self._mutation_timeout_objects) == 0
+                                and carrier.get("status") == "done"
+                                and carrier.get("completed_measurement") is True
+                                and carrier.get("baseline_passed") is True
+                                and not l2_infra
+                                and carrier.get("infra_errors") == []
+                                and carrier.get("skipped") == []
+                                and self._l2_infra_error is None
+                                and not self._mutation_bound_failure
+                                and snap_after is not None
+                                and snap_before["snapshot_digest"] == snap_after["snapshot_digest"]
+                            ):
+                                self._l2_snapshot_cache = InRunL2SnapshotCache(
+                                    origin_round=round_idx,
+                                    snapshot_digest=snap_after["snapshot_digest"],
+                                    components=dict(snap_after["components"]),
+                                    carrier=copy.deepcopy(carrier),
+                                )
+                                _cache_written = True
+                            else:
+                                self._l2_snapshot_cache = None
+                        else:
+                            self._l2_snapshot_cache = None
+                    else:
+                        self._l2_snapshot_cache = None
+                        kind = _clean_mutation_skip_kind(
+                            l2_findings,
+                            l2_infra,
+                            evidence,
+                            source_unchanged=_source_guard_state(
+                                self.resolved_review.target_kind, source_before, source_after
+                            ),
+                            diff_paths=self._review_diff_paths(),
+                            has_subject_tree=self.resolved_review.subject_tree is not None,
+                        )
+                        if kind is None:
+                            self._mutation_bound_failure = True
+                            linked = _symlinked_files(diff_files, self._source_root())
+                            orphan = _workspace_orphan_message(evidence, l2_infra)
+                            if orphan is not None:
+                                # #136: name the orphan and its manual recovery; the
+                                # local loop stops after this round instead of
+                                # tier-resetting until the round cap.
+                                self._mutation_workspace_blocker = orphan
+                                self._state.infra_errors.append("L2: mutation not measured: " + orphan)
+                            elif linked:
+                                # #132 P3: fail closed, but name the real cause.
+                                prefix = "CI" if self.mode == Mode.CI else "L2"
+                                self._state.infra_errors.append(
+                                    f"{prefix}: mutation not measured: symlinked files are not measured: "
+                                    + ", ".join(linked)
+                                )
+                            else:
+                                skips = ",".join(
+                                    sorted(
+                                        {
+                                            str(f.fingerprint)
+                                            for f in l2_findings
+                                            if f.fingerprint and f.id == "MUTATION_SKIPPED"
+                                        }
+                                    )
+                                )
+                                causes = [str(line)[:120] for line in l2_infra[:2]] or [
+                                    str(f.description)[:120]
+                                    for f in l2_findings[:1]
+                                    if getattr(f, "description", "")
+                                ]
+                                self._state.infra_errors.append(
+                                    "L2: invalid bound mutation measurement "
+                                    f"(skips={skips or 'none'}; "
+                                    f"detail={'; '.join(causes) or 'none'})"
+                                )
+                        elif kind == "not-applicable":
+                            self._apply_not_applicable_policy(l2_findings, diff_files)
+                        elif self.mode == Mode.CI:
+                            # User policy (#120/#122, #127): CI must not pass without
+                            # mutation evidence. Fail, naming the real cause. LOCAL
+                            # keeps the DISMISSED skip; "mutation does not apply"
+                            # is a clean skip in both modes.
+                            self._mutation_bound_failure = True
+                            self._state.infra_errors.append(_ci_skip_reason(kind, l2_findings))
+                elif self.mode == Mode.CI and type(self.l2_runner) is _MissingMutmutRunner:
+                    # A missing mutation engine is not evidence of anything: the
+                    # same applicability policy decides, and it needs a frozen
+                    # subject for every exemption.
+                    self._apply_not_applicable_policy(l2_findings, diff_files)
+                elif self.mode == Mode.CI and any(
+                    f.id == "MUTATION_SKIPPED"
+                    and f.fingerprint
+                    in ("mutation-baseline-timeout", "mutation-flaky", "mutation-host-busy")
+                    for f in l2_findings
                 ):
-                    progress.emit(
-                        "mutation: source changed or review capture unavailable; native ruling refused"
+                    # #124/#127: the CI baseline policy is runner-independent; a
+                    # custom/injected runner's baseline skip carries no evidence either.
+                    self._mutation_bound_failure = True
+                    fingerprints = {f.fingerprint for f in l2_findings}
+                    if "mutation-baseline-timeout" in fingerprints:
+                        skip_kind = "baseline-timeout"
+                    elif "mutation-host-busy" in fingerprints:
+                        skip_kind = "host-busy"
+                    else:
+                        skip_kind = "baseline-failed"
+                    self._state.infra_errors.append(_ci_skip_reason(skip_kind, l2_findings))
+                self._mutation_measurement_eligible = native and decoded is not None
+                if (
+                    native
+                    and not self._mutation_measurement_eligible
+                    and any(is_mutation_survivor(f) for f in l2_findings)
+                ):
+                    if not source_before or not mutation_source_guard_matches(
+                        self._mutation_source_guard, source_root=self._source_root()
+                    ):
+                        progress.emit(
+                            "mutation: source changed or review capture unavailable; native ruling refused"
+                        )
+            finally:
+                # Delete materialized workspace & empty_root ONLY AFTER results reading,
+                # child process termination confirmation, AND native receipt validation.
+                import shutil as _shutil_cleanup
+
+                _dirs_removed = True
+                if _iso_mat_dir is not None:
+                    if _iso_cleanup_confirmed:
+                        _shutil_cleanup.rmtree(_iso_mat_dir, ignore_errors=True)
+                        _dirs_removed = _dirs_removed and not _iso_mat_dir.exists()
+                    else:
+                        _dirs_removed = False
+                if _iso_empty_root is not None:
+                    if _iso_cleanup_confirmed:
+                        _shutil_cleanup.rmtree(_iso_empty_root, ignore_errors=True)
+                        _dirs_removed = _dirs_removed and not _iso_empty_root.exists()
+                    else:
+                        _dirs_removed = False
+                if self.l2_clean_round_snapshot_reuse:
+                    if self._l2_last_materialization is not None:
+                        self._l2_last_materialization["dirs_alive_at_validation"] = (
+                            _dirs_alive_at_validation
+                        )
+                        self._l2_last_materialization["dirs_removed_after_validation"] = _dirs_removed
+                    self._l2_snapshot_events.append(
+                        {
+                            "round": round_idx,
+                            "reuse_active": reuse_active,
+                            "cache_hit": False,
+                            "isolated_attempted": _iso_attempted,
+                            "isolated_ok": _iso_proc_ok and _iso_results_parity_ok,
+                            "isolated_proc_ok": _iso_proc_ok,
+                            "results_parity_ok": _iso_results_parity_ok,
+                            "child_cleanup_confirmed": _iso_cleanup_confirmed,
+                            "fallback_to_host": _fallback_to_host,
+                            "native_receipt_valid": _native_receipt_valid,
+                            "cache_written": _cache_written,
+                            "dirs_alive_at_validation": _dirs_alive_at_validation,
+                            "dirs_removed_after_validation": _dirs_removed,
+                        }
                     )
             return l2_findings
         except Exception as exc:  # noqa: BLE001
@@ -5028,11 +5439,31 @@ class StateMachine:
         self._state.findings = merged
         if self.exec_falsify:
             self._run_exec_falsifier()
-        # State keeps one finding per fingerprint. Receipt publication below
-        # restores each failed falsification's unadjudicated outcome and basis.
-        dispositions = {f.fingerprint: f.disposition for f in self._state.findings}
+        # Preserve each surviving L1 candidate's own verdict; only propagate
+        # from a surviving twin or higher-priority L0/rulepack override when
+        # the candidate object itself was folded out of self._state.findings.
+        merged_dispositions = self._dominant_dispositions_by_fp(self._state.findings)
+        surviving_ids = {id(f) for f in self._state.findings}
+        l1_input_ids = {id(f) for f in l1_findings}
+        surviving_l1_by_key = {
+            (f.source, f.id, f.description): f.disposition
+            for f in self._state.findings
+            if id(f) in l1_input_ids
+        }
+        higher_layer_by_fp = {
+            f.fingerprint: f.disposition for f in self._state.findings if id(f) not in l1_input_ids
+        }
         for finding in l1_findings:
-            finding.disposition = dispositions[finding.fingerprint]
+            if id(finding) in surviving_ids:
+                continue
+            if not (finding.source == "L1" and "-slice-" in finding.id):
+                finding.disposition = merged_dispositions[finding.fingerprint]
+                continue
+            l1_key = (finding.source, finding.id, finding.description)
+            if finding.fingerprint in higher_layer_by_fp:
+                finding.disposition = higher_layer_by_fp[finding.fingerprint]
+            elif l1_key in surviving_l1_by_key:
+                finding.disposition = surviving_l1_by_key[l1_key]
         self._append_round_snapshot(
             round_index,
             l0_findings,
@@ -5186,15 +5617,36 @@ class StateMachine:
         # never resets credit by itself; it only stops this round earning.
         product_findings = [f for f in self._product_findings() if not is_mutation_infra_diagnostic(f)]
         incomplete_l2 = self._l2_infra_observed()
-        current_disps = {f.fingerprint: f.disposition for f in product_findings}
+        current_disps = self._dominant_dispositions_by_fp(
+            [f for f in product_findings if self._slice_history_identity(f) is None]
+        )
+        current_slices = self._slice_history_dispositions(product_findings)
+        if current_slices:
+            slice_history = [self._slice_snapshot(past) for past in history]
+            prior_slices = slice_history[-1] if slice_history else {}
+            seen_slices = {identity for snapshot in slice_history for identity in snapshot}
+            for identity, disp in current_slices.items():
+                if disp != Disposition.CONFIRMED.value:
+                    continue
+                # Missing legacy metadata is not proof this exact claim was seen.
+                if identity not in seen_slices or prior_slices.get(identity) == Disposition.FIXED.value:
+                    return _FixpointResult.RESET
+                if not any(
+                    past.get(identity) == Disposition.CONFIRMED.value for past in slice_history
+                ) and any(
+                    identity in past.get("slice_candidate_protocol_failures", ())
+                    for past in history
+                    if isinstance(past.get("slice_candidate_protocol_failures"), list)
+                ):
+                    return _FixpointResult.RESET
 
+        # The fingerprint summary also contains sliced claims and cannot
+        # establish novelty or reversion for the unsliced population.
         # Previous round's dispositions, for clause (b) only (a FIXED
         # that comes back CONFIRMED is a reversion against the round that
         # fixed it). Clause (a) uses ever_seen below, not this.
-        if history:
-            prior_disps = history[-1].get("dispositions", {})
-        else:
-            prior_disps = {}
+        unsliced_history = [self._unsliced_snapshot(past) for past in history]
+        prior_disps = unsliced_history[-1] if unsliced_history else {}
 
         # Every fingerprint this review has already dispositioned, in any
         # earlier round. "New" for clause (a) means new to the REVIEW.
@@ -5207,10 +5659,8 @@ class StateMachine:
         # and comes back is recurring, not new; whether it holds the
         # review open is the severity tiers' question below.
         ever_seen: set = set()
-        for past in history:
-            ever_seen.update(
-                set(past.get("dispositions", {})) - set(past.get("untrusted_fingerprints", []))
-            )
+        for past, unsliced in zip(history, unsliced_history, strict=True):
+            ever_seen.update(set(unsliced) - set(past.get("untrusted_fingerprints", [])))
 
         # (a) a CONFIRMED fingerprint no earlier round has seen = full reset
         for fp, disp in current_disps.items():
@@ -5228,11 +5678,9 @@ class StateMachine:
         for fp, disp in current_disps.items():
             if disp != Disposition.CONFIRMED:
                 continue
-            if any(
-                past.get("dispositions", {}).get(fp) == Disposition.CONFIRMED.value for past in history
-            ):
+            if any(past.get(fp) == Disposition.CONFIRMED.value for past in unsliced_history):
                 continue
-            if any(fp in past.get("falsify_protocol_failures", []) for past in history):
+            if any(fp in self._unsliced_protocol_snapshot(past) for past in history):
                 return _FixpointResult.RESET
 
         if self._hold_confirmed_fingerprints:
@@ -5839,7 +6287,7 @@ class StateMachine:
 
         D-23: Reads ledger via resolve_ledger_root, loads gate.yaml pinned_paths
         and style_downgrade, then for each CONFIRMED finding:
-          - fingerprint in known_terminal_fingerprints -> DISMISSED
+          - matching claim-bound L1 ruling or legacy non-L1 fingerprint -> DISMISSED
           - file matches pinned_paths glob -> DISMISSED
           - source in style_downgrade.pass_names or description matches keyword -> STYLE
         Fail-open: ledger read failure or missing gate.yaml silently degrades.
@@ -5850,7 +6298,7 @@ class StateMachine:
         import yaml
 
         from .ledger import (
-            known_terminal_fingerprints,
+            ci_suppression_authority,
             resolve_ledger_root,
         )
 
@@ -5884,11 +6332,12 @@ class StateMachine:
             self._state.infra_errors.append(msg)
             print(msg, file=sys.stderr)
 
-        # --- Load known terminal fingerprints from ledger ---
+        # --- Load terminal rulings from the ledger ---
         known_fps: set[str] = set()
+        scoped_rulings: set[tuple[str, str]] = set()
         try:
             ledger_root = resolve_ledger_root(self.cwd)
-            known_fps = known_terminal_fingerprints(ledger_root)
+            known_fps, scoped_rulings = ci_suppression_authority(ledger_root)
         except (OSError, ValueError, AttributeError, TypeError) as exc:
             msg = f"CI: ledger read for suppression failed (fail-open): {exc}"
             self._state.infra_errors.append(msg)
@@ -5902,12 +6351,16 @@ class StateMachine:
             if is_mutation_survivor(f):
                 continue
 
-            # 1. Ledger-known fingerprint
-            if f.fingerprint in known_fps:
+            # 1. L1 must match the reviewed diff and the exact claim.
+            if f.source == "L1":
+                key = self._finding_suppression_key(f)
+                ledger_matched = bool(key) and (f.fingerprint, key) in scoped_rulings
+            else:
+                ledger_matched = f.fingerprint in known_fps
+            if ledger_matched:
                 f.disposition = Disposition.DISMISSED
-                self._state.infra_errors.append(
-                    f"ledger: suppressed {f.fingerprint} (known terminal fingerprint)"
-                )
+                authority = "known terminal ruling" if f.source == "L1" else "known terminal fingerprint"
+                self._state.infra_errors.append(f"ledger: suppressed {f.fingerprint} ({authority})")
                 continue
 
             # 2. Pinned path
@@ -6361,6 +6814,103 @@ class StateMachine:
                 file=sys.stderr,
             )
 
+    @staticmethod
+    def _slice_history_identity(finding: StateFinding) -> str | None:
+        """Track acquired L1 claims independently of their public ID suffix."""
+        if finding.source != "L1":
+            return None
+        # The reviewer JSON boundary emits l1-{pass}-{fingerprint} for a
+        # singleton and may append a slice suffix when siblings coexist.
+        # Both carry exact claim evidence; custom legacy IDs keep bucket
+        # behavior unless already marked as independently acquired slices.
+        acquired_singleton = finding.id.startswith("l1-") and finding.id.endswith(
+            f"-{finding.fingerprint}"
+        )
+        if not acquired_singleton and "-slice-" not in finding.id:
+            return None
+        claim = (
+            finding.fingerprint,
+            finding.file,
+            finding.line_range,
+            finding.description,
+            finding.excerpt,
+            finding.severity,
+        )
+        return hashlib.sha256(json.dumps(claim, separators=(",", ":")).encode()).hexdigest()
+
+    @classmethod
+    def _slice_history_dispositions(cls, findings: list[StateFinding]) -> dict[str, str]:
+        out: dict[str, Disposition] = {}
+        for finding in findings:
+            identity = cls._slice_history_identity(finding)
+            if identity is None:
+                continue
+            prior = out.get(identity)
+            if prior is None or cls._disposition_rank(finding.disposition) > cls._disposition_rank(
+                prior
+            ):
+                out[identity] = finding.disposition
+        return {key: value.value for key, value in out.items()}
+
+    @staticmethod
+    def _slice_snapshot(row: dict) -> dict:
+        data = row.get("slice_candidate_dispositions")
+        if not isinstance(data, dict):
+            return {}
+        return {key: disp for key, disp in data.items() if isinstance(disp, str)}
+
+    @staticmethod
+    def _unsliced_protocol_snapshot(row: dict) -> list[str]:
+        combined = row.get("falsify_protocol_failures", [])
+        if not isinstance(combined, list):
+            # Legacy non-host rows can bypass the host row shape checks.
+            raise CorruptedStateError("invalid falsifier protocol failure identity")
+        unsliced = row.get("unsliced_falsify_protocol_failures")
+        if isinstance(unsliced, list) and all(isinstance(fp, str) and fp in combined for fp in unsliced):
+            return unsliced
+        # Old mixed rows cannot identify both owners; retain the previous
+        # conservative reset when no usable separated record is available.
+        return combined
+
+    @staticmethod
+    def _unsliced_snapshot(row: dict) -> dict[str, str]:
+        summary = row.get("dispositions", {})
+        if "unsliced_dispositions" not in row:
+            # Earlier draft snapshots identify individual sliced claims but
+            # cannot attribute the fingerprint summary to either population.
+            return {} if "slice_candidate_dispositions" in row else summary
+        data = row["unsliced_dispositions"]
+        if not isinstance(data, dict):
+            return {}
+        # Respect fingerprints removed by the host's history/credit rules.
+        return {fp: disp for fp, disp in data.items() if fp in summary and isinstance(disp, str)}
+
+    @staticmethod
+    def _disposition_rank(disp: Disposition) -> tuple[int, str]:
+        if disp is Disposition.CONFIRMED:
+            rank = 5
+        elif disp is Disposition.UNCERTAIN:
+            rank = 4
+        elif disp is Disposition.FIXED:
+            rank = 3
+        elif disp is Disposition.STYLE:
+            rank = 2
+        elif disp is Disposition.DISMISSED:
+            rank = 1
+        else:
+            rank = 0
+        return (rank, str(disp.value))
+
+    @classmethod
+    def _dominant_dispositions_by_fp(cls, findings: list[StateFinding]) -> dict[str, Disposition]:
+        """Order-invariant bucket summary when multiple candidates share a fingerprint."""
+        out: dict[str, Disposition] = {}
+        for f in findings:
+            prev = out.get(f.fingerprint)
+            if prev is None or cls._disposition_rank(f.disposition) > cls._disposition_rank(prev):
+                out[f.fingerprint] = f.disposition
+        return out
+
     def _merge_findings(
         self,
         l0_findings: list[StateFinding],
@@ -6370,37 +6920,47 @@ class StateMachine:
         coverage_findings: list[StateFinding] | None = None,
         rulepack_findings: list[StateFinding] | None = None,
     ) -> list[StateFinding]:
-        """Merge L0 + L1 + L2 + E2E + COVERAGE + RULEPACK by fingerprint.
+        """Merge L0 + L1 + L2 + E2E + COVERAGE + RULEPACK.
 
-        FP-04: L0 wins on conflict. Merge order (lowest priority first;
-        higher overwrites): coverage/e2e (lowest) -> l2 -> l1 -> l0
-        (highest). COVERAGE fingerprints use a "coverage:" prefix and E2E
-        a "e2e-" prefix; neither collides with L0/L1/L2 fingerprints, so
-        the ordering is defensive correctness. Rulepack findings share
-        deterministic source and are merged at L0 priority.
+        FP-04: L0/rulepack wins on fingerprint conflict over lower layers,
+        while distinct L1 candidate claims sharing a location fingerprint
+        coexist under their own candidate identity instead of overwriting
+        an adjudicated sibling verdict.
         """
-        merged: dict[str, StateFinding] = {}
+        merged: dict[tuple, StateFinding] = {}
         # coverage + e2e lowest priority: insert first so l2/l1/l0 win.
         for f in coverage_findings or []:
-            merged[f.fingerprint] = f
+            merged[("fp", f.fingerprint)] = f
         for f in e2e_findings or []:
-            merged[f.fingerprint] = f
+            merged[("fp", f.fingerprint)] = f
         for f in l2_findings or []:
-            merged[f.fingerprint] = f
-        # An unadjudicated duplicate cannot erase an earlier L1 outcome.
-        # Prefer a candidate with a real disposition for this fingerprint.
+            merged[("fp", f.fingerprint)] = f
+        # An unadjudicated duplicate of the same candidate cannot erase an
+        # earlier L1 outcome, while distinct candidate IDs/claims both survive.
         failed_ids = {id(f) for f in self._falsify_failed_findings}
-        l1_selected: dict[str, StateFinding] = {}
+        l1_selected: dict[tuple[str, str, str], StateFinding] = {}
         for f in l1_findings:
-            previous = l1_selected.get(f.fingerprint)
+            l1_key = (
+                (f.source, f.id, f.description)
+                if f.source == "L1" and "-slice-" in f.id
+                else (f.source, f.fingerprint, "")
+            )
+            previous = l1_selected.get(l1_key)
             if previous is not None and id(f) in failed_ids and id(previous) not in failed_ids:
                 continue
-            l1_selected[f.fingerprint] = f
-        merged.update(l1_selected)
+            l1_selected[l1_key] = f
+        for f in l1_selected.values():
+            merged.pop(("fp", f.fingerprint), None)
+        for l1_key, f in l1_selected.items():
+            merged[("l1", *l1_key)] = f
         for f in l0_findings:
-            merged[f.fingerprint] = f
+            for k in [k for k, v in merged.items() if v.fingerprint == f.fingerprint]:
+                merged.pop(k, None)
+            merged[("fp", f.fingerprint)] = f
         for f in rulepack_findings or []:
-            merged[f.fingerprint] = f
+            for k in [k for k, v in merged.items() if v.fingerprint == f.fingerprint]:
+                merged.pop(k, None)
+            merged[("fp", f.fingerprint)] = f
         return list(merged.values())
 
     def _apply_promotion_stickiness(self, findings: list[StateFinding]) -> list[StateFinding]:
@@ -6422,8 +6982,12 @@ class StateMachine:
                     else self._product_history()
                 )
                 if history:
-                    last_disps = history[-1].get("dispositions", {})
-                    if last_disps.get(fp) == "UNCERTAIN":
+                    identity = self._slice_history_identity(f)
+                    if identity is None:
+                        prior = self._unsliced_snapshot(history[-1]).get(fp)
+                    else:
+                        prior = self._slice_snapshot(history[-1]).get(identity)
+                    if prior == "UNCERTAIN":
                         prior_was_uncertain = True
                 if prior_was_uncertain:
                     f.disposition = Disposition.UNCERTAIN
@@ -6463,30 +7027,60 @@ class StateMachine:
         one or more rounds (a "gap round"); only checking [-1] would
         lose the dismissal in that case.
 
-        Semantics: the most recent round_history entry that mentions the
-        fingerprint wins.  If that entry's disposition is terminal
-        (DISMISSED/STYLE), it sticks.  If a later round explicitly
+        Semantics: the most recent round_history entry for the same
+        fingerprint (legacy) or exact acquired L1 claim wins.  If that
+        entry's disposition is terminal (DISMISSED/STYLE), it sticks.
+        If a later round explicitly
         re-confirmed the finding (non-terminal disposition), that
         override is respected -- the earlier DISMISSED does not leak
         through a deliberate re-confirmation.
         """
-        # Build a map: fingerprint -> most recent disposition across all
-        # round_history entries.  Iterate forward so later entries
-        # overwrite earlier ones; the final value is the most recent.
-        latest_disps: dict[str, str] = {
-            fp: disp
-            for snapshot in (
-                self._product_history(prior=True)
-                if self._host_attempt_round is not None or self._host_receipt_active()
-                else self._product_history()
-            )
-            for fp, disp in snapshot.get("dispositions", {}).items()
+        history = (
+            self._product_history(prior=True)
+            if self._host_attempt_round is not None or self._host_receipt_active()
+            else self._product_history()
+        )
+        latest_disps: dict[str, str] = {}
+        for snapshot in history:
+            if "slice_candidate_dispositions" in snapshot and not isinstance(
+                snapshot.get("unsliced_dispositions"), dict
+            ):
+                # The old mixed row reports an observation but cannot say
+                # whose disposition it is. Do not reach past it for these
+                # fingerprints; other fingerprints still have a normal gap.
+                for fp in snapshot.get("dispositions", {}):
+                    latest_disps.pop(fp, None)
+            latest_disps.update(self._unsliced_snapshot(snapshot))
+        latest_slices = {
+            identity: disp
+            for snapshot in history
+            for identity, disp in self._slice_snapshot(snapshot).items()
         }
         # HOLD decisions are persisted after the last review snapshot.
-        # The current findings carry those newer human dispositions.
-        latest_disps.update((f.fingerprint, f.disposition.value) for f in self._state.findings)
+        # Sliced candidates share a bucket with distinct claims and must
+        # not leak into the bucket map. An acquired singleton is one exact
+        # claim, so its persisted override still reaches the unsliced
+        # companion (a salvaged UNTRUSTED candidate) through the bucket key.
+        latest_disps.update(
+            (f.fingerprint, f.disposition.value)
+            for f in self._state.findings
+            if self._slice_history_identity(f) is None or "-slice-" not in f.id
+        )
+        # A current finding can carry a HOLD override only for a claim
+        # observed in the last snapshot. A restored pre-upgrade finding
+        # has usable content but cannot promote its old bucket ruling
+        # to an exact claim ruling just because we can hash it now.
+        last_claims = self._slice_snapshot(history[-1]) if history else {}
+        latest_slices.update(
+            (identity, disp)
+            for identity, disp in self._slice_history_dispositions(self._state.findings).items()
+            if identity in last_claims
+        )
         for f in findings:
-            prior = latest_disps.get(f.fingerprint)
+            identity = self._slice_history_identity(f)
+            prior = (
+                latest_slices.get(identity) if identity is not None else latest_disps.get(f.fingerprint)
+            )
             if prior in self._STICKY_TERMINAL_DISPOSITIONS:
                 f.disposition = Disposition(prior)
         return findings
@@ -6517,11 +7111,23 @@ class StateMachine:
             "l2_fingerprints": [f.fingerprint for f in (l2_findings or [])],
             "e2e_fingerprints": [f.fingerprint for f in (e2e_findings or [])],
             "rulepack_fingerprints": [f.fingerprint for f in (rulepack_findings or [])],
-            "dispositions": {f.fingerprint: f.disposition.value for f in self._state.findings},
+            "dispositions": {
+                fp: disp.value
+                for fp, disp in self._dominant_dispositions_by_fp(self._state.findings).items()
+            },
             "fixed_fingerprints": [
                 f.fingerprint for f in self._state.findings if f.disposition == Disposition.FIXED
             ],
         }
+        slices = self._slice_history_dispositions(self._product_findings())
+        if slices:
+            snapshot["slice_candidate_dispositions"] = slices
+            # The combined fingerprint summary remains for legacy readers.
+            # Only this separated view can authorize unsliced inheritance.
+            unsliced = [f for f in self._state.findings if self._slice_history_identity(f) is None]
+            snapshot["unsliced_dispositions"] = {
+                fp: disp.value for fp, disp in self._dominant_dispositions_by_fp(unsliced).items()
+            }
         if self._host_attempt_round is not None:
             # A trusted collision must still seed history; source comes from
             # the host's StateFinding, never from reviewer JSON.

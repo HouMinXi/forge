@@ -78,6 +78,7 @@ def build_sarif_log(
     manifest: Optional[EnvManifest | dict[str, Any]] = None,
     *,
     assertion_outcome: AssertionOutcome | None = None,
+    change_analysis: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Build SARIF 2.1.0 log dict.
 
@@ -145,6 +146,8 @@ def build_sarif_log(
         run.setdefault("properties", {})["testAssertion"] = AssertionOutcome.to_metadata(
             assertion_outcome
         )
+    if change_analysis is not None:
+        run.setdefault("properties", {})["change_analysis"] = change_analysis
     return {
         "$schema": SARIF_SCHEMA_URI,
         "version": SARIF_VERSION,

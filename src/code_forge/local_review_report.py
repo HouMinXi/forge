@@ -8,10 +8,16 @@ import tempfile
 from contextlib import suppress
 from pathlib import Path
 
-from .review_recovery import L1_CHECKLIST_VERDICTS, valid_l1_checklist
+from .review_recovery import (
+    L1_CHECKLIST_VERDICTS,
+    L1_RECOVERY_FRESH_REVIEW,
+    L1_RECOVERY_SUPPLEMENT,
+    valid_l1_checklist,
+)
 from .state import Mode, Verdict
 
 LOCAL_REPORT_VERSIONS = frozenset({"local-v1", "local-summary-v1"})
+LOCAL_NEXT_ACTION_CAPTURE_ENV = "_FORGE_LOCAL_NEXT_ACTION_REPORT_PATH"
 
 
 def publish_local_review_report(
@@ -81,7 +87,7 @@ _PASS_ORDER = ("qodo", "expert", "adversarial")
 def _valid_summary(summary, verdict: str) -> bool:
     if summary is None:
         return True
-    if type(summary) is not dict or summary.keys() - {"l1RerunChecklist"} not in (
+    if type(summary) is not dict or summary.keys() - {"l1RerunChecklist", "l1NextAction"} not in (
         _SUMMARY_COUNTS,
         _SUMMARY_COUNTS | _COMPLETION_FIELDS,
         _SUMMARY_COUNTS | _COMPLETION_FIELDS | {"truncationRecovery"},
@@ -91,6 +97,15 @@ def _valid_summary(summary, verdict: str) -> bool:
         verdict not in L1_CHECKLIST_VERDICTS or not valid_l1_checklist(summary["l1RerunChecklist"])
     ):
         return False
+    if "l1NextAction" in summary:
+        action = summary["l1NextAction"]
+        checklist = summary.get("l1RerunChecklist")
+        if checklist is None or action not in (L1_RECOVERY_FRESH_REVIEW, L1_RECOVERY_SUPPLEMENT):
+            return False
+        if action == L1_RECOVERY_SUPPLEMENT and (
+            len(checklist["retainedPasses"]) != 2 or len(checklist["missingPasses"]) != 1
+        ):
+            return False
     for key in _SUMMARY_COUNTS:
         count = summary[key]
         if key == "attributedReviewInterruptions" and count is None:

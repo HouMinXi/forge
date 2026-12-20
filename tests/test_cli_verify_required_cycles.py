@@ -15,12 +15,16 @@ no effect.
 
 from __future__ import annotations
 
+import os
 import sys
+from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 from code_forge.cli import _build_parser, main
 from code_forge.errors import UnreadableGateError
-from code_forge.exit_codes import EXIT_CLI_ERROR, EXIT_PASS
+from code_forge.exit_codes import EXIT_CLI_ERROR, EXIT_FAIL, EXIT_PASS
+from code_forge.receipt import write_receipts
+from code_forge.source import compute_source_hash
 from code_forge.verify import VerifyResult
 
 
@@ -56,6 +60,117 @@ def _run_verify_cli(monkeypatch, argv, gate_floor):
 
 
 class TestRequiredCyclesFlagParsing:
+    def test_real_index_receipt_is_not_rejected_for_unstaged_edits(self, tmp_path, monkeypatch):
+        import subprocess
+
+        def git(*args):
+            return subprocess.run(
+                ["git", *args], cwd=tmp_path, check=True, capture_output=True, text=True, timeout=10
+            )
+
+        for name in tuple(os.environ):
+            if name.startswith("GIT_"):
+                monkeypatch.delenv(name)
+        monkeypatch.setenv("GIT_CONFIG_GLOBAL", os.devnull)
+        monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
+        monkeypatch.chdir(tmp_path)
+        git("init", "-q", "--template=")
+        git("config", "user.name", "Owned fixture")
+        git("config", "user.email", "fixture@example.invalid")
+        git("config", "commit.gpgsign", "false")
+        (tmp_path / "control.ts").write_text("const context = 1;\nconst end = 3;\n")
+        git("add", "control.ts")
+        git("commit", "-qm", "fixture baseline")
+        content = "const context = 1;\nconst value = 2;\nconst end = 3;\n"
+        (tmp_path / "control.ts").write_text(content)
+        git("add", "control.ts")
+        (tmp_path / ".code-forge").mkdir()
+        (tmp_path / ".code-forge/gate.yaml").write_text("verify:\n  required_cycles: 1\n")
+        diff = git(
+            "diff",
+            "--cached",
+            "--no-ext-diff",
+            "--no-textconv",
+            "--no-color",
+            "--src-prefix=a/",
+            "--dst-prefix=b/",
+            "--no-relative",
+            "--binary",
+            "HEAD",
+        ).stdout
+        for cycle in range(1, 4):
+            write_receipts(
+                tmp_path / ".code-forge/receipts",
+                cycle - 1,
+                [],
+                compute_source_hash(git_diff=diff),
+                [],
+                tmp_path,
+                diff_text=diff,
+                reviewer_excerpts=[
+                    {
+                        "file": "control.ts",
+                        "start_line": 1,
+                        "end_line": 3,
+                        "content": content,
+                        "pass_name": "qodo",
+                    },
+                    {
+                        "file": "control.ts",
+                        "start_line": 1,
+                        "end_line": 3,
+                        "content": content,
+                        "pass_name": "expert",
+                    },
+                    {
+                        "file": "control.ts",
+                        "start_line": 1,
+                        "end_line": 3,
+                        "content": content,
+                        "pass_name": "adversarial",
+                    },
+                ],
+                manifest="declared",
+            )
+        (tmp_path / "control.ts").write_text("const context = 1;\nconst unstaged = 4;\nconst end = 3;\n")
+        monkeypatch.setattr(sys, "argv", ["code-forge", "verify", "--head", "INDEX"])
+        with patch("code_forge.git.cached_diff", side_effect=AssertionError("index frozen")):
+            assert main() == EXIT_PASS
+
+    def test_head_index_reports_diff_failure(self, tmp_path, monkeypatch, capsys):
+        import subprocess
+
+        subprocess.run(["git", "init", "-q"], cwd=tmp_path, check=True, timeout=10)
+        monkeypatch.chdir(tmp_path)
+        monkeypatch.setattr(sys, "argv", ["code-forge", "verify", "--head", "INDEX"])
+        with patch("code_forge.verify.run_verify") as verify:
+            assert main() == EXIT_FAIL
+        verify.assert_not_called()
+        result = capsys.readouterr()
+        assert result.out == ""
+        assert result.err.startswith("verify: FAIL -- git diff failed:")
+        assert "git diff --cached HEAD failed" in result.err
+
+    def test_head_index_fallback_hashes_staged_diff(self, monkeypatch):
+        """Use the staged fallback if Git cannot freeze the index tree."""
+        staged = "staged diff\n"
+        fake = SimpleNamespace(returncode=0, stdout=staged, stderr="")
+        expected = compute_source_hash(git_diff=staged)
+        monkeypatch.setattr(sys, "argv", ["code-forge", "verify", "--head", "INDEX"])
+        with (
+            patch("code_forge.git.write_tree", return_value=None),
+            patch("subprocess.run", return_value=fake) as diff,
+            patch(
+                "code_forge.verify.run_verify",
+                return_value=VerifyResult(False, "controlled failure", 0, 1),
+            ) as verify,
+        ):
+            assert main() == EXIT_FAIL
+        assert "--cached" in diff.call_args.args[0]
+        assert "HEAD" in diff.call_args.args[0]
+        assert verify.call_args.args[1] == expected
+        assert verify.call_args.kwargs["diff_text"] == staged
+
     def test_flag_parses_to_int(self):
         parser = _build_parser()
         args = parser.parse_args(["verify", "--required-cycles", "5"])

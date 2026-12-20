@@ -949,28 +949,58 @@ def _location_fingerprint(
 def _dedup_by_fingerprint(
     findings: list,
     seen=None,
+    *,
+    response_local: bool = False,
 ) -> list:
-    """Fold findings to one per fingerprint, first-in-wins.
+    """Fold exact L1 text within a bucket; other sources remain fingerprint-keyed.
 
-    A finding whose fingerprint was already seen is dropped regardless
-    of severity; the first occurrence in insertion order survives.  The
-    `seen` set may carry state from earlier folds (the provider loops
-    pass the same set across passes) so the dedup holds across an entire
-    fold, not just within one batch.
-
-    Shared by every L1 fold site -- build_l1_provider and
-    build_grouped_l1_provider in factories.py, plus the L1 chunk fold
-    in outlet_c.py -- so the "first-in-wins" claim is true on every
-    path, not just one.
+    Tag only colliding L1 claims in a single accepted response. The existing
+    slice identity path then preserves their individual dispositions; a
+    singleton retains its legacy ID, even if identical repeats were dropped.
     """
     if seen is None:
         seen = set()
     kept = []
+    l1_by_bucket: dict[str, list] = {}
     for f in findings:
-        if f.fingerprint in seen:
+        key = ("l1", f.fingerprint, f.description) if f.source == "L1" else f.fingerprint
+        if key in seen:
             continue
-        seen.add(f.fingerprint)
+        seen.add(key)
         kept.append(f)
+        if response_local and f.source == "L1":
+            l1_by_bucket.setdefault(f.fingerprint, []).append(f)
+    for candidates in l1_by_bucket.values():
+        if len(candidates) > 1:
+            for index, candidate in enumerate(candidates, 1):
+                candidate.id = f"{candidate.id}-slice-response{index}"
+    return kept
+
+
+def _dedup_across_slices(findings: list, seen: set, *, scope: str) -> list:
+    """Keep distinct L1 observations; fold only exact repeats across slices."""
+    prior = set(seen)
+    kept = []
+    for finding in findings:
+        if finding.source == "L1":
+            key = (
+                "l1",
+                finding.fingerprint,
+                finding.file,
+                tuple(finding.line_range),
+                finding.description,
+                finding.excerpt,
+                finding.severity,
+            )
+        else:
+            key = ("legacy", finding.fingerprint)
+        if key in prior:
+            continue
+        seen.add(key)
+        if finding.source == "L1":
+            # Candidate IDs are response-local; retain the pass prefix.
+            finding.id = f"{finding.id}-slice-{scope}"
+        kept.append(finding)
     return kept
 
 

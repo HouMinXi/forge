@@ -48,8 +48,8 @@ PLATFORM_EXTRA_REQUIREMENTS = {
     ("semgrep", "semgrep>=1.176,<1.183; platform_system == 'Darwin' and platform_machine == 'x86_64'"): (
         'semgrep<1.183,>=1.176; (platform_system == "Darwin" and platform_machine == "x86_64") and extra == "semgrep"'
     ),
-    ("semgrep", "semgrep>=1.176,<1.188; platform_system != 'Darwin' or platform_machine != 'x86_64'"): (
-        'semgrep<1.188,>=1.176; (platform_system != "Darwin" or platform_machine != "x86_64") and extra == "semgrep"'
+    ("semgrep", "semgrep>=1.176,<1.189; platform_system != 'Darwin' or platform_machine != 'x86_64'"): (
+        'semgrep<1.189,>=1.176; (platform_system != "Darwin" or platform_machine != "x86_64") and extra == "semgrep"'
     ),
 }
 
@@ -219,7 +219,12 @@ def expected_members(source):
                 and (
                     target.endswith(".py")
                     or target.startswith(("code_forge/skills/", "code_forge/rules/"))
-                    or target in {"code_forge/gate.schema.json", "code_forge/THIRD_PARTY_NOTICES.md"}
+                    or target
+                    in {
+                        "code_forge/change-analysis.schema.json",
+                        "code_forge/gate.schema.json",
+                        "code_forge/THIRD_PARTY_NOTICES.md",
+                    }
                 )
             )
         ):

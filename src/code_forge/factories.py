@@ -15,8 +15,10 @@ import shutil
 import subprocess
 import sys
 import time
+from contextvars import ContextVar, copy_context
 from copy import deepcopy
 from dataclasses import dataclass
+import threading
 from functools import partial
 from pathlib import Path
 from typing import Callable
@@ -129,6 +131,9 @@ def build_falsifier(
     backend=None,
     diff_text=None,
     context_rows=None,
+    *,
+    falsify_timeout_s: int = 0,
+    falsify_idle_timeout_s: int = 0,
 ) -> Falsifier:
     """STATE-10 engine factory.
 
@@ -144,14 +149,26 @@ def build_falsifier(
         try:
             from .falsify_real import RealFalsifier  # noqa: F401
 
-            return RealFalsifier(backend=backend, diff_text=diff_text, context_rows=context_rows)
+            return RealFalsifier(
+                backend=backend,
+                diff_text=diff_text,
+                context_rows=context_rows,
+                falsify_timeout_s=falsify_timeout_s,
+                falsify_idle_timeout_s=falsify_idle_timeout_s,
+            )
         except ImportError:
             return StubFalsifier()
     if engine == "real":
         try:
             from .falsify_real import RealFalsifier
 
-            return RealFalsifier(backend=backend, diff_text=diff_text, context_rows=context_rows)
+            return RealFalsifier(
+                backend=backend,
+                diff_text=diff_text,
+                context_rows=context_rows,
+                falsify_timeout_s=falsify_timeout_s,
+                falsify_idle_timeout_s=falsify_idle_timeout_s,
+            )
         except ImportError:
             raise NotImplementedError(
                 "--falsification-engine=real requires falsify_real.py "
@@ -491,6 +508,16 @@ class _L1Call:
         return result
 
 
+_MAX_CONCURRENT_API_GROUPS = 2
+_CONCURRENT_GROUP_DISPATCH: ContextVar[bool] = ContextVar("_CONCURRENT_GROUP_DISPATCH", default=False)
+_ACTIVE_GROUP_BREAKER_LEASE: ContextVar["_GroupBreakerLease | None"] = ContextVar(
+    "_ACTIVE_GROUP_BREAKER_LEASE", default=None
+)
+_ACTIVE_TRUNCATION_LEASE: ContextVar["_InvocationTruncationLease | None"] = ContextVar(
+    "_ACTIVE_TRUNCATION_LEASE", default=None
+)
+
+
 def _serial_passes_requested() -> bool:
     """True when FORGE_L1_SERIAL asks for one L1 pass at a time.
 
@@ -498,6 +525,167 @@ def _serial_passes_requested() -> bool:
     parallel dispatch, so no existing caller changes behaviour.
     """
     return _env_flags.requested(os.environ, "FORGE_L1_SERIAL")
+
+
+def _grouped_api_concurrency_enabled() -> bool:
+    """Enable two-group API dispatch by default, with an explicit escape hatch."""
+    value = os.environ.get("FORGE_L1_GROUP_CONCURRENCY")
+    return value is None or _env_flags.truthy(value)
+
+
+class _GroupBreakerLease:
+    """Per-invocation, per-group sink for TimeoutCircuitBreaker callbacks.
+
+    `seal()` permanently closes the lease and detaches `_target = None` on stack
+    unwind (never reverting to passthrough), so late responses from orphaned
+    threads cannot mutate the real breaker.
+    """
+
+    __slots__ = ("_events", "_lock", "_passthrough", "_sealed", "_target")
+
+    def __init__(self, target, *, passthrough: bool) -> None:
+        self._target = target
+        self._passthrough = passthrough
+        self._sealed = False
+        self._events: list[str] = []
+        self._lock = threading.Lock()
+
+    def record(self, method_name: str) -> None:
+        with self._lock:
+            if self._sealed:
+                return
+            if not self._passthrough:
+                self._events.append(method_name)
+                return
+            if self._target is not None:
+                getattr(self._target, method_name)()
+
+    def pop_events(self) -> list[str]:
+        with self._lock:
+            if self._sealed:
+                return []
+            events = list(self._events)
+            self._events.clear()
+            return events
+
+    def seal(self) -> None:
+        with self._lock:
+            self._sealed = True
+            self._events.clear()
+            self._target = None
+
+
+class _ScopedBreakerProxy:
+    """Stateless proxy routing TimeoutCircuitBreaker callbacks to the active lease."""
+
+    __slots__ = ()
+
+    def record_timeout(self) -> None:
+        lease = _ACTIVE_GROUP_BREAKER_LEASE.get()
+        if lease is not None:
+            lease.record("record_timeout")
+
+    def record_other_error(self) -> None:
+        lease = _ACTIVE_GROUP_BREAKER_LEASE.get()
+        if lease is not None:
+            lease.record("record_other_error")
+
+    def record_success(self) -> None:
+        lease = _ACTIVE_GROUP_BREAKER_LEASE.get()
+        if lease is not None:
+            lease.record("record_success")
+
+
+class _InvocationTruncationLease:
+    """Per-invocation gate for TruncationBreaker (`continuation_breaker`).
+
+    `seal()` freezes read views and detaches `_target = None` without raising
+    `TruncationBreakerError`, so cancellation is never misrecorded as a breaker
+    trip while late responses cannot mutate the caller's TruncationBreaker.
+    """
+
+    __slots__ = ("_frozen_count", "_frozen_tripped", "_lock", "_sealed", "_target", "threshold")
+
+    def __init__(self, target) -> None:
+        self._target = target
+        self.threshold = target.threshold
+        self._frozen_count = 0
+        self._frozen_tripped = False
+        self._sealed = False
+        self._lock = threading.Lock()
+
+    def record_truncation(self) -> None:
+        with self._lock:
+            if self._sealed:
+                return
+            # The in-memory update and seal share this short critical section.
+            if self._target is not None:
+                self._target.record_truncation()
+
+    @property
+    def count(self) -> int:
+        with self._lock:
+            if self._sealed or self._target is None:
+                return self._frozen_count
+            target = self._target
+        return target.count
+
+    @property
+    def tripped(self) -> bool:
+        with self._lock:
+            if self._sealed or self._target is None:
+                return self._frozen_tripped
+            target = self._target
+        return target.tripped
+
+    def check_tripped(self) -> None:
+        with self._lock:
+            if self._sealed or self._target is None:
+                return
+            target = self._target
+        target.check_tripped()
+
+    def seal(self) -> None:
+        with self._lock:
+            if not self._sealed and self._target is not None:
+                self._frozen_count = self._target.count
+                self._frozen_tripped = self._target.tripped
+            self._sealed = True
+            self._target = None
+
+
+class _ScopedTruncationBreakerProxy:
+    """Routes TruncationBreaker access through the active invocation lease."""
+
+    __slots__ = ("_serial_lease", "threshold")
+
+    def __init__(self, threshold: int) -> None:
+        self.threshold = threshold
+        self._serial_lease: _InvocationTruncationLease | None = None
+
+    def _active_lease(self) -> _InvocationTruncationLease | None:
+        lease = _ACTIVE_TRUNCATION_LEASE.get()
+        return lease if lease is not None else self._serial_lease
+
+    def record_truncation(self) -> None:
+        lease = self._active_lease()
+        if lease is not None:
+            lease.record_truncation()
+
+    @property
+    def count(self) -> int:
+        lease = self._active_lease()
+        return lease.count if lease is not None else 0
+
+    @property
+    def tripped(self) -> bool:
+        lease = self._active_lease()
+        return lease.tripped if lease is not None else False
+
+    def check_tripped(self) -> None:
+        lease = self._active_lease()
+        if lease is not None:
+            lease.check_tripped()
 
 
 def _evidence_only_diff(resolved, reviewed_repositories, backend) -> str | None:
@@ -545,6 +733,7 @@ def build_l1_provider(
     pass_stagger_s: float = 0.0,
     review_lenses: bool = False,
     excerpt_allowance=None,
+    change_analysis_text: str = "",
 ) -> "_L1Call":
     """Build l1_provider. Returns (findings, excerpts, Usage, duration_s) 4-tuple.
 
@@ -656,6 +845,8 @@ def build_l1_provider(
             )
         if split_context:
             shared += "\n## Split Review Context\n" + split_context + "\n"
+        if change_analysis_text:
+            shared += "\n## Behaviour Under Review\n" + change_analysis_text + "\n"
         shared += annotated_diff
 
         prompts = [
@@ -750,6 +941,51 @@ def build_l1_provider(
                         if isinstance(exc, MemoryError) or strict_failure(pass_scopes[i], exc):
                             raise
                     pass_results.append(exc)
+        elif _CONCURRENT_GROUP_DISPATCH.get() and pass_scopes is None:
+            import queue
+
+            _t0 = time.monotonic()
+            n_passes = len(pass_configs)
+            slots: list[object] = [None] * n_passes
+            kinds: list[str] = [""] * n_passes
+            done_passes: queue.SimpleQueue[int] = queue.SimpleQueue()
+
+            def _pass_worker(idx: int) -> None:
+                try:
+                    slots[idx] = _run_pass(idx)
+                    kinds[idx] = "ok"
+                except BaseException as exc:  # noqa: BLE001
+                    slots[idx] = exc
+                    kinds[idx] = "err"
+                finally:
+                    done_passes.put(idx)
+
+            threads = [
+                threading.Thread(
+                    target=copy_context().run,
+                    args=(_pass_worker, i),
+                    name=f"forge-c1-pass-{i}",
+                    daemon=True,
+                )
+                for i in range(n_passes)
+            ]
+            for t in threads:
+                t.start()
+            settled = 0
+            while settled < n_passes:
+                try:
+                    done_passes.get(timeout=0.05)
+                    settled += 1
+                except queue.Empty:
+                    continue
+            for t in threads:
+                t.join()
+            for i in range(n_passes):
+                item = slots[i]
+                if kinds[i] == "err" and not isinstance(item, Exception):
+                    raise item  # type: ignore[misc]
+                pass_results.append(item)
+            _parallel_wall = time.monotonic() - _t0
         else:
             from concurrent.futures import ThreadPoolExecutor
 
@@ -898,7 +1134,7 @@ def build_l1_provider(
                         "http_status": http_status,
                     }
                 )
-                if breaker is not None:
+                if breaker is not None and getattr(pr, "kind", None) != "cancelled":
                     if pr.is_timeout:
                         breaker.record_timeout()
                     else:
@@ -1150,6 +1386,7 @@ def build_l1_provider(
                         backend=backend.name if backend else None,
                     ),
                     seen,
+                    response_local=True,
                 )
             )
         if not serial:
@@ -1183,9 +1420,25 @@ def build_grouped_l1_provider(
     and deduplicated by fingerprint: a defect sitting on a group boundary
     gets reported once, not twice.
     """
-    from .llm_invoke import _ExcerptCorrectionAllowance
+    from .llm_invoke import (
+        _ACTIVE_INVOCATION_SEND_GATE,
+        _ExcerptCorrectionAllowance,
+        _InvocationSendGate,
+    )
 
+    group_concurrency = shared_kwargs.pop("group_concurrency", None)
+    backend = shared_kwargs.get("backend")
+    caller_breaker = shared_kwargs.pop("breaker", None)
+    caller_continuation_breaker = shared_kwargs.pop("continuation_breaker", None)
     root_allowance = shared_kwargs.pop("excerpt_allowance", None) or _ExcerptCorrectionAllowance()
+
+    breaker_proxy = _ScopedBreakerProxy() if caller_breaker is not None else None
+    truncation_proxy = (
+        _ScopedTruncationBreakerProxy(caller_continuation_breaker.threshold)
+        if caller_continuation_breaker is not None
+        else None
+    )
+
     providers = [
         (
             ReviewGroupScope(
@@ -1200,62 +1453,269 @@ def build_grouped_l1_provider(
                 conventions_digest=spec.get("conventions_digest", ""),
                 split_context=spec.get("split_context", ""),
                 excerpt_allowance=root_allowance,
+                breaker=breaker_proxy,
+                continuation_breaker=truncation_proxy,
                 **shared_kwargs,
             ),
         )
         for spec in group_specs
     ]
 
+    def _fold_group_into_call(
+        call,
+        index: int,
+        scope: ReviewGroupScope,
+        provider: _L1Call,
+        result_tuple: tuple,
+        seen: set,
+        all_findings: list,
+        all_excerpts: list,
+        totals: list,
+        dedup_fn,
+    ) -> None:
+        findings, excerpts, usage, duration = result_tuple
+        call.pass_usage.extend(dict(row, group=scope.name) for row in provider.pass_usage)
+        call.acquisition_failures.extend(provider.acquisition_failures)
+        call.host_captures.extend(provider.host_captures)
+        all_findings.extend(dedup_fn(findings, seen, scope=f"group{index}"))
+        all_excerpts.extend(excerpts)
+        call.attempted_excerpts.extend(
+            GroupedReviewAttempt(attempted, scope) for attempted in provider.attempted_excerpts
+        )
+        call.raw_observations.extend(
+            GroupedReviewAttempt(observation, scope) for observation in provider.raw_observations
+        )
+        call.correction_observations.extend(
+            GroupedReviewAttempt(observation, scope) for observation in provider.correction_observations
+        )
+        call.pending_raw_responses.extend(
+            GroupedReviewAttempt(response, scope) for response in provider.pending_raw_responses
+        )
+        call.unavailable_rejected_passes.update(provider.unavailable_rejected_passes)
+        for name, cause in provider.unavailable_rejected_causes.items():
+            prior = call.unavailable_rejected_causes.get(name)
+            call.unavailable_rejected_causes[name] = cause if prior in (None, cause) else "mixed"
+        totals[0] += usage.input_tokens
+        totals[1] += usage.output_tokens
+        totals[2] += usage.cached_input_tokens
+        totals[3] += duration
+
     def _composite(call):
         call.pass_usage = []
         from .llm_invoke import Usage  # lazy, same as _provider
-        from .reviewer_json import _dedup_by_fingerprint  # lazy, same as _provider
+        from .reviewer_json import _dedup_across_slices  # lazy, same as _provider
 
-        all_findings = []
-        all_excerpts = []
+        all_findings: list = []
+        all_excerpts: list = []
         call.attempted_excerpts = []
         call.correction_observations = []
-        seen = set()
-        total_input = 0
-        total_output = 0
-        total_cached = 0
-        total_duration = 0.0
-        for scope, provider in providers:
-            findings, excerpts, usage, duration = provider()
-            call.pass_usage.extend(dict(row, group=scope.name) for row in provider.pass_usage)
-            call.acquisition_failures.extend(provider.acquisition_failures)
-            call.host_captures.extend(provider.host_captures)
-            all_findings.extend(_dedup_by_fingerprint(findings, seen))
-            all_excerpts.extend(excerpts)
-            call.attempted_excerpts.extend(
-                GroupedReviewAttempt(attempted, scope) for attempted in provider.attempted_excerpts
+        seen: set = set()
+        totals = [0, 0, 0, 0.0]
+
+        group_parallel_enabled = (
+            _grouped_api_concurrency_enabled() if group_concurrency is None else bool(group_concurrency)
+        )
+        parallel_groups = (
+            group_parallel_enabled
+            and not _serial_passes_requested()
+            and engine != "stub"
+            and backend is not None
+            and getattr(backend, "type", None) == "api"
+            and len(providers) > 1
+        )
+
+        # Let the normal provider classify a pre-tripped breaker for every
+        # pass without a send. Skipping all groups would look like clean L1.
+        pretripped = getattr(caller_continuation_breaker, "tripped", False)
+        if not parallel_groups or pretripped:
+            send_gate = _InvocationSendGate()
+            call._last_send_gate = send_gate
+            serial_lease = (
+                _GroupBreakerLease(caller_breaker, passthrough=True)
+                if caller_breaker is not None
+                else None
             )
-            call.raw_observations.extend(
-                GroupedReviewAttempt(observation, scope) for observation in provider.raw_observations
+            serial_trunc_lease = (
+                _InvocationTruncationLease(caller_continuation_breaker)
+                if caller_continuation_breaker is not None
+                else None
             )
-            call.correction_observations.extend(
-                GroupedReviewAttempt(observation, scope)
-                for observation in provider.correction_observations
+            if truncation_proxy is not None:
+                truncation_proxy._serial_lease = serial_trunc_lease
+            lease_tok = _ACTIVE_GROUP_BREAKER_LEASE.set(serial_lease)
+            sg_tok = _ACTIVE_INVOCATION_SEND_GATE.set(send_gate)
+            try:
+                for index, (scope, provider) in enumerate(providers, start=1):
+                    res = provider()
+                    _fold_group_into_call(
+                        call,
+                        index,
+                        scope,
+                        provider,
+                        res,
+                        seen,
+                        all_findings,
+                        all_excerpts,
+                        totals,
+                        _dedup_across_slices,
+                    )
+            finally:
+                send_gate.cancel()
+                if serial_lease is not None:
+                    serial_lease.seal()
+                if serial_trunc_lease is not None:
+                    serial_trunc_lease.seal()
+                if truncation_proxy is not None:
+                    truncation_proxy._serial_lease = None
+                _ACTIVE_INVOCATION_SEND_GATE.reset(sg_tok)
+                _ACTIVE_GROUP_BREAKER_LEASE.reset(lease_tok)
+        else:
+            import queue
+
+            send_gate = _InvocationSendGate()
+            call._last_send_gate = send_gate
+            group_leases: list[_GroupBreakerLease | None] = [
+                _GroupBreakerLease(caller_breaker, passthrough=False)
+                if caller_breaker is not None
+                else None
+                for _ in providers
+            ]
+            parallel_trunc_lease = (
+                _InvocationTruncationLease(caller_continuation_breaker)
+                if caller_continuation_breaker is not None
+                else None
             )
-            call.pending_raw_responses.extend(
-                GroupedReviewAttempt(response, scope) for response in provider.pending_raw_responses
-            )
-            call.unavailable_rejected_passes.update(provider.unavailable_rejected_passes)
-            for name, cause in provider.unavailable_rejected_causes.items():
-                prior = call.unavailable_rejected_causes.get(name)
-                call.unavailable_rejected_causes[name] = cause if prior in (None, cause) else "mixed"
-            total_input += usage.input_tokens
-            total_output += usage.output_tokens
-            total_cached += usage.cached_input_tokens
-            total_duration += duration
+
+            _t0 = time.monotonic()
+            n_groups = len(providers)
+            worker_count = min(_MAX_CONCURRENT_API_GROUPS, n_groups)
+            work_q: queue.SimpleQueue[int | None] = queue.SimpleQueue()
+            done_q: queue.SimpleQueue[tuple[int, str, object]] = queue.SimpleQueue()
+            cancel_flag = threading.Event()
+
+            def _group_worker() -> None:
+                while not cancel_flag.is_set() and not send_gate.snapshot()["cancelled"]:
+                    g_idx = work_q.get()
+                    if g_idx is None or cancel_flag.is_set():
+                        return
+                    tok_c1 = _CONCURRENT_GROUP_DISPATCH.set(True)
+                    tok_sg = _ACTIVE_INVOCATION_SEND_GATE.set(send_gate)
+                    tok_bl = _ACTIVE_GROUP_BREAKER_LEASE.set(group_leases[g_idx])
+                    tok_tl = _ACTIVE_TRUNCATION_LEASE.set(parallel_trunc_lease)
+                    try:
+                        out = providers[g_idx][1]()
+                        done_q.put((g_idx, "ok", out))
+                    except BaseException as exc:  # noqa: BLE001
+                        done_q.put((g_idx, "err", exc))
+                    finally:
+                        _ACTIVE_TRUNCATION_LEASE.reset(tok_tl)
+                        _ACTIVE_GROUP_BREAKER_LEASE.reset(tok_bl)
+                        _ACTIVE_INVOCATION_SEND_GATE.reset(tok_sg)
+                        _CONCURRENT_GROUP_DISPATCH.reset(tok_c1)
+
+            workers = [
+                threading.Thread(
+                    target=_group_worker,
+                    name=f"forge-c1-group-{w}",
+                    daemon=True,
+                )
+                for w in range(worker_count)
+            ]
+            outcomes: dict[int, tuple[str, object]] = {}
+            inflight_count = 0
+            next_to_submit = 0
+            folded_cursor = 0
+            stop_latch = False
+
+            def _replenish() -> None:
+                nonlocal inflight_count, next_to_submit, stop_latch
+                while (
+                    not stop_latch
+                    and not cancel_flag.is_set()
+                    and next_to_submit < n_groups
+                    and inflight_count < _MAX_CONCURRENT_API_GROUPS
+                    and next_to_submit < folded_cursor + _MAX_CONCURRENT_API_GROUPS
+                ):
+                    # If it tripped since the entry check, still run the
+                    # first provider's no-send failure classification.
+                    if (
+                        next_to_submit
+                        and caller_continuation_breaker is not None
+                        and getattr(caller_continuation_breaker, "tripped", False)
+                    ):
+                        stop_latch = True
+                        break
+                    work_q.put(next_to_submit)
+                    inflight_count += 1
+                    next_to_submit += 1
+
+            try:
+                for worker in workers:
+                    worker.start()
+                _replenish()
+                while inflight_count > 0:
+                    try:
+                        g_idx, kind, payload = done_q.get(timeout=0.05)
+                    except queue.Empty:
+                        continue
+                    inflight_count -= 1
+                    outcomes[g_idx] = (kind, payload)
+                    if kind == "err":
+                        stop_latch = True
+
+                    while folded_cursor in outcomes:
+                        o_kind, o_payload = outcomes[folded_cursor]
+                        # Once the fatal outcome is selected in declaration
+                        # order, unwind now. Waiting on siblings would leave
+                        # their retry/correction sends open.
+                        if o_kind == "err":
+                            assert isinstance(o_payload, BaseException)
+                            raise o_payload
+                        lease = group_leases[folded_cursor]
+                        if lease is not None and caller_breaker is not None:
+                            for method_name in lease.pop_events():
+                                getattr(caller_breaker, method_name)()
+                        scope, provider = providers[folded_cursor]
+                        _fold_group_into_call(
+                            call,
+                            folded_cursor + 1,
+                            scope,
+                            provider,
+                            o_payload,  # type: ignore[arg-type]
+                            seen,
+                            all_findings,
+                            all_excerpts,
+                            totals,
+                            _dedup_across_slices,
+                        )
+                        folded_cursor += 1
+                        if caller_continuation_breaker is not None and getattr(
+                            caller_continuation_breaker, "tripped", False
+                        ):
+                            stop_latch = True
+
+                    _replenish()
+            finally:
+                send_gate.cancel()
+                cancel_flag.set()
+                for lease in group_leases:
+                    if lease is not None:
+                        lease.seal()
+                if parallel_trunc_lease is not None:
+                    parallel_trunc_lease.seal()
+                for _ in workers:
+                    work_q.put(None)
+
+            totals[3] = time.monotonic() - _t0
+
         # C3 rule 2g: a grouped review never reports a response count, so
         # every grouped pass stays ineligible. Do not sum the children.
         call.reviewer_responses = None
         return (
             all_findings,
             all_excerpts,
-            Usage(total_input, total_output, total_cached),
-            total_duration,
+            Usage(totals[0], totals[1], totals[2]),
+            totals[3],
         )
 
     composite = _L1Call(_composite)

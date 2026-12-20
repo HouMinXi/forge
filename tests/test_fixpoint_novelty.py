@@ -24,11 +24,16 @@ the mere act of L1 re-sampling something it already reported.
 from __future__ import annotations
 
 import json
+import os
+import subprocess
+import sys
 from pathlib import Path
+
+import pytest
 
 from code_forge.disposition import Disposition
 from code_forge.llm_invoke import Usage
-from code_forge.state import StateFinding
+from code_forge.state import CorruptedStateError, StateFinding, load_state
 from tests.test_runtime_machine import _make_sm
 
 FIX = Path(__file__).parent / "fixtures" / "fixpoint"
@@ -79,6 +84,213 @@ def _sm_with_sequence(tmp_path, seq, threshold=3, cap=12):
     sm.clean_round_threshold = threshold
     sm.max_total_rounds = cap
     return sm
+
+
+@pytest.mark.parametrize("order", ["normal", "swapped"])
+@pytest.mark.parametrize(
+    "case", ["reversion", "recurring-sibling", "new-sibling", "prior-style-sibling"]
+)
+def test_cross_slice_history_is_per_claim(tmp_path, case, order):
+    d = Disposition
+    if case == "reversion":
+        rounds = [[("A", d.FIXED), ("B", d.CONFIRMED)], [("A", d.CONFIRMED), ("B", d.CONFIRMED)]]
+        expected = "RESET"
+    elif case == "recurring-sibling":
+        rounds = [[("B", d.CONFIRMED)], [("A", d.FIXED)], [("A", d.FIXED), ("B", d.CONFIRMED)]]
+        expected = "CLEAN"
+    elif case == "new-sibling":
+        rounds = [[("A", d.CONFIRMED)], [("A", d.CONFIRMED), ("B", d.CONFIRMED)]]
+        expected = "RESET"
+    else:
+        rounds = [[("A", d.STYLE)], [("A", d.STYLE), ("B", d.CONFIRMED)]]
+        expected = "RESET"
+
+    seq = []
+    for round_index, claims in enumerate(rounds):
+        observed = []
+        if (order == "swapped") != bool(round_index % 2):
+            claims = list(reversed(claims))
+        for offset, (claim, verdict) in enumerate(claims, 1):
+            finding = _F("shared-anchor", verdict)
+            finding.id = f"qodo-1-slice-group{offset + 10 * round_index}"
+            finding.description = f"P3: independent claim {claim}"
+            observed.append(finding)
+        seq.append(observed)
+    sm = _sm_with_sequence(tmp_path, seq, cap=len(rounds))
+    sm.run()
+    recovered = load_state(tmp_path / ".code-forge" / "state.json")
+    assert recovered is not None
+    assert recovered.round_history[-1]["fixpoint"] == expected
+    # Both claims stay distinct on disk, without changing the legacy
+    # fingerprint summary used by other readers.
+    assert len(recovered.round_history[-1]["slice_candidate_dispositions"]) == 2
+    assert recovered.round_history[-1]["dispositions"] == {"shared-anchor": "CONFIRMED"}
+    assert {f.description: f.disposition for f in recovered.findings} == {
+        f"P3: independent claim {claim}": verdict for claim, verdict in rounds[-1]
+    }
+
+
+@pytest.mark.parametrize("prior_sliced", [True, False], ids=["sliced", "ordinary"])
+@pytest.mark.parametrize("terminal", [Disposition.DISMISSED, Disposition.STYLE])
+def test_unsliced_l1_terminal_inheritance(tmp_path, prior_sliced, terminal):
+    prior = _F("shared-anchor", terminal)
+    if prior_sliced:
+        prior.id = "qodo-1-slice-group1"
+        prior.description = "P3: different prior claim"
+    current = _F("shared-anchor", Disposition.CONFIRMED)
+    sm = _sm_with_sequence(tmp_path, [[prior], [current]], cap=2)
+    sm.run()
+    recovered = load_state(tmp_path / ".code-forge" / "state.json")
+    assert recovered is not None
+    assert len(recovered.round_history) == 2
+    assert recovered.round_history[0]["dispositions"] == {"shared-anchor": terminal.value}
+    assert recovered.findings[0].disposition is (Disposition.CONFIRMED if prior_sliced else terminal)
+
+
+@pytest.mark.parametrize("old_snapshot", [False, True], ids=["new-snapshot", "old-draft-snapshot"])
+def test_unsliced_l1_inheritance_after_mixed_snapshot(tmp_path, old_snapshot):
+    old_sliced = _F("shared-anchor", Disposition.STYLE)
+    old_sliced.id = "qodo-1-slice-chunk1"
+    old_ordinary = _F("shared-anchor", Disposition.DISMISSED)
+    sm = _make_sm(tmp_path)
+    sm.coverage_l1_active = False
+    sm._state.findings = [old_ordinary, old_sliced]
+    sm._append_round_snapshot(0, [], [old_ordinary, old_sliced])
+    row = sm._state.round_history[0]
+    assert row["dispositions"] == {"shared-anchor": "STYLE"}
+    if old_snapshot:
+        row.pop("unsliced_dispositions", None)
+    # A gap leaves the persisted snapshot as the only evidence.
+    sm._state.findings = []
+    current = _F("shared-anchor", Disposition.CONFIRMED)
+    sm._apply_dismissed_stickiness([current])
+    assert current.disposition is (Disposition.CONFIRMED if old_snapshot else Disposition.DISMISSED)
+
+
+def test_sliced_live_state_cannot_override_unsliced_history(tmp_path):
+    old_ordinary = _F("shared-anchor", Disposition.CONFIRMED)
+    sm = _make_sm(tmp_path)
+    sm.coverage_l1_active = False
+    sm._state.findings = [old_ordinary]
+    sm._append_round_snapshot(0, [], [old_ordinary])
+    live_sliced = _F("shared-anchor", Disposition.DISMISSED)
+    live_sliced.id = "qodo-1-slice-group1"
+    sm._state.findings = [live_sliced]
+    current = _F("shared-anchor", Disposition.CONFIRMED)
+    sm._apply_dismissed_stickiness([current])
+    assert current.disposition is Disposition.CONFIRMED
+
+
+@pytest.mark.parametrize("prior_sliced", [True, False], ids=["sliced", "ordinary"])
+def test_unsliced_promotion_uses_only_unsliced_history(tmp_path, prior_sliced):
+    old = _F("shared-anchor", Disposition.UNCERTAIN)
+    if prior_sliced:
+        old.id = "qodo-1-slice-group1"
+    sm = _make_sm(tmp_path)
+    sm.coverage_l1_active = False
+    sm._state.findings = [old]
+    sm._state.fix_attempts[old.fingerprint] = sm.max_fix_attempts
+    sm._append_round_snapshot(0, [], [old])
+    current = _F("shared-anchor", Disposition.CONFIRMED)
+    sm._apply_promotion_stickiness([current])
+    assert current.disposition is (Disposition.CONFIRMED if prior_sliced else Disposition.UNCERTAIN)
+
+
+@pytest.mark.parametrize(
+    "prior_unsliced", [None, Disposition.CONFIRMED, Disposition.FIXED], ids=["new", "recurring", "fixed"]
+)
+def test_unsliced_l1_fixpoint_uses_unsliced_history(tmp_path, prior_unsliced):
+    sliced = _F("shared-anchor", Disposition.CONFIRMED)
+    sliced.id = "qodo-1-slice-group1"
+    sliced.description = "P3: different sliced claim"
+    old = [sliced]
+    if prior_unsliced is not None:
+        old.append(_F("shared-anchor", prior_unsliced))
+    current = _F("shared-anchor", Disposition.CONFIRMED)
+    sm = _sm_with_sequence(tmp_path, [old, [current]], cap=2)
+    sm.run()
+    recovered = load_state(tmp_path / ".code-forge" / "state.json")
+    assert recovered is not None
+    assert len(recovered.round_history) == 2
+    assert recovered.round_history[0]["dispositions"] == {"shared-anchor": "CONFIRMED"}
+    assert recovered.findings[0].disposition is Disposition.CONFIRMED
+    expected = "CLEAN" if prior_unsliced is Disposition.CONFIRMED else "RESET"
+    assert recovered.round_history[-1]["fixpoint"] == expected
+
+
+def test_unsliced_inheritance_resumes_in_new_process(tmp_path):
+    sliced = _F("shared-anchor", Disposition.STYLE)
+    sliced.id = "qodo-1-slice-chunk1"
+    ordinary = _F("shared-anchor", Disposition.DISMISSED)
+    # Leave a gap so current findings cannot mask loss of persisted history.
+    _sm_with_sequence(tmp_path, [[sliced, ordinary], []], cap=2).run()
+    state_path = tmp_path / ".code-forge" / "state.json"
+    saved = load_state(state_path)
+    assert saved is not None and not saved.findings
+    assert saved.round_history[0]["dispositions"] == {"shared-anchor": "STYLE"}
+    assert saved.round_history[0]["unsliced_dispositions"] == {"shared-anchor": "DISMISSED"}
+    root = Path(__file__).resolve().parents[1]
+    subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            "from pathlib import Path; import sys; "
+            "from tests.test_fixpoint_novelty import _F, _sm_with_sequence, Disposition; "
+            "finding = _F('shared-anchor', Disposition.CONFIRMED); "
+            "_sm_with_sequence(Path(sys.argv[1]), [[finding]], cap=1).run()",
+            str(tmp_path),
+        ],
+        cwd=root,
+        env={**os.environ, "PYTHONPATH": str(root / "src")},
+        check=True,
+        timeout=20,
+    )
+    resumed = load_state(state_path)
+    assert resumed is not None
+    assert len(resumed.round_history) == 3
+    assert resumed.findings[0].disposition is Disposition.DISMISSED
+
+
+@pytest.mark.parametrize("old_mixed", [False, True], ids=["empty-round", "old-mixed-round"])
+def test_unsliced_dismissal_cannot_cross_ambiguous_snapshot(tmp_path, old_mixed):
+    dismissed = _F("shared-anchor", Disposition.DISMISSED)
+    other = _F("shared-anchor", Disposition.CONFIRMED)
+    other.id = "qodo-1-slice-chunk1"
+    other.description = "P3: different sliced claim"
+    _sm_with_sequence(tmp_path, [[dismissed], [other] if old_mixed else []], cap=2).run()
+    path = tmp_path / ".code-forge" / "state.json"
+    saved = json.loads(path.read_text())
+    assert len(saved["round_history"]) == 2
+    assert saved["round_history"][0]["dispositions"] == {"shared-anchor": "DISMISSED"}
+    middle = saved["round_history"][1]
+    assert middle["dispositions"] == ({"shared-anchor": "CONFIRMED"} if old_mixed else {})
+    if old_mixed:
+        assert middle["slice_candidate_dispositions"]
+        del middle["unsliced_dispositions"]
+    saved.update(findings=[], dispositions={})
+    path.write_text(json.dumps(saved))
+
+    current = _F("shared-anchor", Disposition.CONFIRMED)
+    _sm_with_sequence(tmp_path, [[current]], cap=1).run()
+    resumed = load_state(path)
+    assert resumed is not None and len(resumed.round_history) == 3
+    expected = Disposition.CONFIRMED if old_mixed else Disposition.DISMISSED
+    assert resumed.findings[0].disposition is expected
+
+
+def test_unsliced_lookup_rejects_null_protocol_history_in_legacy_row(tmp_path):
+    old = _F("shared-anchor", Disposition.UNCERTAIN)
+    _sm_with_sequence(tmp_path, [[old]], cap=1).run()
+    path = tmp_path / ".code-forge" / "state.json"
+    saved = json.loads(path.read_text())
+    saved["round_history"][0].update(
+        falsify_protocol_failures=None, unsliced_falsify_protocol_failures=["shared-anchor"]
+    )
+    path.write_text(json.dumps(saved))
+
+    current = _F("shared-anchor", Disposition.CONFIRMED)
+    with pytest.raises(CorruptedStateError, match="invalid falsifier protocol failure identity"):
+        _sm_with_sequence(tmp_path, [[current]], cap=1).run()
 
 
 def _replay_live_sets(state_path: Path) -> list[list[str]]:

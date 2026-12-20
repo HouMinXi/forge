@@ -60,3 +60,7 @@ class ComponentsConfigError(Exception):
 
 class CoverageConfigError(Exception):
     """Raised when .code-forge/coverage.yaml fails schema validation."""
+
+
+class ConventionsConfigError(Exception):
+    """Raised when .code-forge/conventions.yaml has an invalid same_repo section."""

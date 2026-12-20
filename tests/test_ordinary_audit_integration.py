@@ -791,7 +791,7 @@ def isolated_cli(monkeypatch, tmp_path, api_backend):
     monkeypatch.setattr(cli, "load_registry", lambda _: {})
     monkeypatch.setattr(cli, "resolve_baseline", lambda *_: resolved())
     monkeypatch.setattr(cli, "_paths", lambda *_args, **_kwargs: [Path("sample.py")])
-    monkeypatch.setattr(cli, "_assemble_post_image", lambda *_: ("", ""))
+    monkeypatch.setattr(cli, "_assemble_post_image", lambda *_args, **_kwargs: ("", ""))
     monkeypatch.setattr(gate_check, "trusted_gate_data_or_error", lambda **_: {})
     monkeypatch.setattr(
         context_sources, "gather", lambda *_args, **_kwargs: context_sources.GatherResult()

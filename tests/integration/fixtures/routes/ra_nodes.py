@@ -232,7 +232,9 @@ context = ExecutionContext(
     config_digest=sha(b"c"),
     execution_policy_digest=sha(b"e"),
     toolchain_fingerprint=sha(native.read_bytes()),
-    cgroup_root="/sys/fs/cgroup/user.slice/user-1000.slice/user@1000.service",
+    cgroup_root=os.environ.get(
+        "FORGE_NATIVE_TEST_CGROUP_ROOT", "/sys/fs/cgroup/user.slice/user-1000.slice/user@1000.service"
+    ),
     state_root=str(root / "state"),
     approved_python=str(native),
     memory_mb=1024,

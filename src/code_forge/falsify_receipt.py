@@ -71,7 +71,7 @@ _BEHAVIOURAL_CLAIM_PATTERNS = (
     r"(?<![\w.])(?!this\b|the\b|it\b|_)"
     r"(?:[a-z][\w]*\.[\w.]+|[a-z][a-z0-9_]{2,})"
     r"\b[^.!?\n]{0,60}?"
-    r"\b(?:registers|is registered|inherits from|implements|"
+    r"\b(?:(?P<registration>registers)|is registered|inherits from|implements|"
     r"is a subclass|subclasses|coerces|promotes|deprecates?|deprecating)\b",
     # Unlike "deprecates", "deprecated" can qualify a noun anywhere in
     # a sentence ("the deprecated label"). Require a predicate with an
@@ -138,6 +138,27 @@ _COMPILED = tuple(
 )
 
 
+# Exempt only a directly stated local subject registering a local test hook.
+# In "pytest_cov in the file registers ...", "the file" is not that subject.
+# Do not treat an unpunctuated conjunction as proof of a new local subject.
+_LOCAL_HOOK_REGISTRATION = re.compile(
+    r"(?:^|[.!?;:\n][ \t]*|,[ \t]*(?:and|but|while|whereas)[ \t]+)"
+    r"(?:here[ \t]+)?(?:the|this)[ \t]+(?:file|test[ \t]+module)[ \t]+"
+    r"(?P<verb>registers)[ \t]+(?:a|an)[ \t]+(?:top-level[ \t]+)?"
+    r"(?:(?P<ticks>\x60)?[A-Za-z_]\w*\(\)(?(ticks)\x60)[ \t]+hook|cleanup[ \t]+handler)\b"
+    # A local subject alone is not enough: the same verb can take a third-party
+    # target. Allow a plain source-line reference, not a description of the
+    # hook body or any qualifier whose scope is not established by this rule.
+    r"(?:[ \t]+at[ \t]+lines?[ \t]+\d+(?:-\d+)?)?"
+    # A comma is not a closing boundary unless a separate registration
+    # clause follows. In particular, ", via <package>" is still the same verb.
+    r"(?=[ \t]*(?:[.!?](?=\s|\Z)|\Z|,[ \t]*(?:and|but|while|whereas)[ \t]+"
+    r"[A-Za-z_][\w.]*\b[^.!?;\n]{0,60}?\bregisters\b))",
+    re.IGNORECASE,
+)
+_COORDINATE_CLAUSE = re.compile(r",[ \t]*(?:and|but|while|whereas)[ \t]+", re.IGNORECASE)
+
+
 @dataclass(frozen=True)
 class ReceiptCheck:
     """Outcome of asking whether a finding needs, and has, a receipt."""
@@ -160,10 +181,28 @@ def asserts_library_behaviour(description: str) -> Optional[str]:
     """
     if not description:
         return None
+    local_verbs = {m.start("verb") for m in _LOCAL_HOOK_REGISTRATION.finditer(description)}
     for pattern in _COMPILED:
-        m = pattern.search(description)
-        if m:
-            return m.group(0)[:120]
+        if "registration" not in pattern.groupindex:
+            match = pattern.search(description)
+            if match:
+                return match.group(0)[:120]
+            continue
+
+        for match in pattern.finditer(description):
+            verb = match.start("registration")
+            if verb in local_verbs:
+                # Skip this token, not its sentence or subsequent claims.
+                continue
+            if verb >= 0:
+                # Prefer the external clause itself when a broad match borrowed
+                # words from the clause before it. Classification is unchanged
+                # if the new clause cannot independently match.
+                for split in _COORDINATE_CLAUSE.finditer(description, match.start(), verb):
+                    own_clause = pattern.search(description, split.end(), match.end())
+                    if own_clause is not None and own_clause.start("registration") == verb:
+                        match = own_clause
+            return match.group(0)[:120]
     return None
 
 

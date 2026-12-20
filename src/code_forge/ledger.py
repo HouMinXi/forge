@@ -377,6 +377,33 @@ def known_terminal_fingerprints(root: Path) -> set[str]:
     return {fp for fp, (state, _) in latest.items() if state in _SUPPRESSIBLE_TERMINAL_STATES}
 
 
+def ci_suppression_authority(root: Path) -> tuple[set[str], set[tuple[str, str]]]:
+    """Read legacy bucket rulings and exact claim rulings from one ledger scan.
+
+    Exact decisions are last-write-wins per nonempty key. Without a key,
+    ESCAPED reopens the whole bucket; other legacy rows cannot authorize L1
+    suppression or overrule an exact decision.
+    """
+    latest_by_fp: dict[str, str] = {}
+    exact_by_fp: dict[str, dict[str, str]] = {}
+    for row in iter_rows(root):
+        fp, key, state = row.fingerprint, row.suppression_key, row.terminal_state.value
+        latest_by_fp[fp] = state
+        if key:
+            exact_by_fp.setdefault(fp, {})[key] = state
+        elif state == TerminalState.ESCAPED.value:
+            exact_by_fp.pop(fp, None)
+
+    legacy = {fp for fp, state in latest_by_fp.items() if state in _SUPPRESSIBLE_TERMINAL_STATES}
+    scoped = {
+        (fp, key)
+        for fp, claims in exact_by_fp.items()
+        for key, state in claims.items()
+        if state in _SUPPRESSIBLE_TERMINAL_STATES
+    }
+    return legacy, scoped
+
+
 def finding_suppression_key(
     *,
     base_sha: str | None,

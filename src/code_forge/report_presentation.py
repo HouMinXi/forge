@@ -1341,13 +1341,22 @@ def add_host_attribution_counts(stdout: str, counts: dict[str, int]) -> str:
     In particular, never replace a previously available classification with
     a fallback just to make room for this optional metadata.
     """
+    return _add_companion(stdout, "hostAttribution", counts)
+
+
+def add_change_analysis(stdout: str, analysis: dict[str, Any]) -> str:
+    """Give native output, classification and attribution priority over analysis."""
+    return _add_companion(stdout, "change_analysis", analysis)
+
+
+def _add_companion(stdout: str, name: str, value: dict[str, Any]) -> str:
     accepted, doc = _legacy_envelope_accepted(stdout)
     if not accepted or doc is None:
         return stdout
     props = doc["runs"][0].setdefault("properties", {})
-    if "hostAttribution" in props:
+    if name in props:
         return stdout
-    props["hostAttribution"] = counts
+    props[name] = value
     candidate = _serialize_stdout(doc)
     return candidate if _block_fits(stdout, candidate) else stdout
 

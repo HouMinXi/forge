@@ -125,6 +125,7 @@ def _prepare_main(monkeypatch, repo: Path, outlet: str, verdict: Verdict) -> Non
     ],
 )
 def test_assertion_phase_reports_actual_outcome(monkeypatch, capsys, kind, expected):
+    monkeypatch.delenv("FORGE_TEST_ASSERTION_METRICS", raising=False)
     calls = []
 
     def invoke(*args, **kwargs):
@@ -137,7 +138,9 @@ def test_assertion_phase_reports_actual_outcome(monkeypatch, capsys, kind, expec
 
     monkeypatch.setattr("code_forge.llm_invoke.llm_invoke", invoke)
     cli._run_test_assertion_phase(CODE_DIFF if kind == "no-tests" else TEST_DIFF)
-    lines = capsys.readouterr().err.splitlines()
+    stderr = capsys.readouterr().err
+    assert _assertion_metrics(stderr) == []
+    lines = stderr.splitlines()
     assert len(lines) == 2
     assert "test-assertion phase start" in lines[0]
     assert expected in lines[1]
@@ -145,9 +148,43 @@ def test_assertion_phase_reports_actual_outcome(monkeypatch, capsys, kind, expec
     assert len(calls) == (0 if kind == "no-tests" else 1)
 
 
+def _assertion_metrics(stderr):
+    tag = " test-assertion-metrics "
+    return [json.loads(line.split(tag, 1)[1]) for line in stderr.splitlines() if tag in line]
+
+
+def test_assertion_metrics_preserve_sub_millisecond_timing(monkeypatch, capsys):
+    monkeypatch.setenv("FORGE_TEST_ASSERTION_METRICS", "1")
+    clock = iter((0, 0.00025))
+    monkeypatch.setattr(cli, "time", SimpleNamespace(monotonic=lambda: next(clock)))
+    cli._run_test_assertion_phase(CODE_DIFF)
+    cli._skip_test_assertion_phase(cli.AssertionKind.NO_GIT_DIFF)
+    output = capsys.readouterr()
+    assert output.out == ""
+    assert _assertion_metrics(output.err) == [
+        {
+            "schema": 1,
+            "status": "not_applicable",
+            "finding_count": 0,
+            "stage": "eligibility",
+            "kind": "no_test_files",
+            "elapsed_ms": 0.25,
+        },
+        {
+            "schema": 1,
+            "status": "skipped",
+            "finding_count": None,
+            "stage": "eligibility",
+            "kind": "no_git_diff",
+            "elapsed_ms": None,
+        },
+    ]
+
+
 @pytest.mark.parametrize("outlet", ["subprocess", "subagent"])
 @pytest.mark.parametrize("verdict", [Verdict.PASS, Verdict.FAIL])
 def test_both_outlets_finish_after_assertion(monkeypatch, tmp_path, capsys, outlet, verdict):
+    monkeypatch.setenv("FORGE_TEST_ASSERTION_METRICS", "1")
     repo = _review_repo(tmp_path)
     _prepare_main(monkeypatch, repo, outlet, verdict)
     monkeypatch.setattr(
@@ -155,7 +192,11 @@ def test_both_outlets_finish_after_assertion(monkeypatch, tmp_path, capsys, outl
         lambda *args, **kwargs: SimpleNamespace(content=VALID_REVIEW),
     )
     exit_code = cli.main()
-    lines = capsys.readouterr().err.splitlines()
+    stderr = capsys.readouterr().err
+    (metric,) = _assertion_metrics(stderr)
+    assert metric.pop("elapsed_ms") >= 0
+    assert metric == {"schema": 1, "status": "completed_empty", "finding_count": 0}
+    lines = stderr.splitlines()
     starts = [i for i, line in enumerate(lines) if "test-assertion phase start" in line]
     ends = [i for i, line in enumerate(lines) if "test-assertion phase done" in line]
     terminals = [i for i, line in enumerate(lines) if "command done:" in line]
@@ -163,6 +204,40 @@ def test_both_outlets_finish_after_assertion(monkeypatch, tmp_path, capsys, outl
     assert starts[0] < ends[0] < terminals[0]
     assert f"verdict={verdict.value} exit={exit_code}" in lines[terminals[0]]
     assert exit_code == (0 if verdict == Verdict.PASS else 1)
+
+
+@pytest.mark.parametrize("verdict", [Verdict.PASS, Verdict.FAIL])
+def test_assertion_metric_broken_stderr_preserves_main_exit(monkeypatch, tmp_path, capsys, verdict):
+    monkeypatch.setenv("FORGE_TEST_ASSERTION_METRICS", "1")
+    repo = _review_repo(tmp_path)
+    _prepare_main(monkeypatch, repo, "subprocess", verdict)
+    calls = []
+
+    def invoke(*args, **kwargs):
+        calls.append(1)
+        return SimpleNamespace(content=VALID_REVIEW)
+
+    monkeypatch.setattr("code_forge.llm_invoke.llm_invoke", invoke)
+    write = sys.stderr.write
+    attempts = []
+
+    def write_without_metrics(line):
+        if " test-assertion-metrics " in line:
+            attempts.append(line)
+            raise BrokenPipeError("injected metric-only write failure")
+        return write(line)
+
+    monkeypatch.setattr(sys.stderr, "write", write_without_metrics)
+    exit_code = cli.main()
+    stderr = capsys.readouterr().err
+    assert exit_code == (0 if verdict == Verdict.PASS else 1)
+    assert len(calls) == len(attempts) == 1
+    (metric,) = _assertion_metrics(attempts[0])
+    assert metric["status"] == "completed_empty"
+    assert _assertion_metrics(stderr) == []
+    assert stderr.index("test-assertion phase done") < stderr.index(
+        f"command done: verdict={verdict.value} exit={exit_code}"
+    )
 
 
 def test_slow_assertion_keeps_command_open(monkeypatch, tmp_path, capsys):
@@ -205,6 +280,7 @@ def test_slow_assertion_keeps_command_open(monkeypatch, tmp_path, capsys):
 def test_advisory_failure_preserves_main_verdict(
     monkeypatch, tmp_path, capsys, outlet, verdict, failure, status
 ):
+    monkeypatch.setenv("FORGE_TEST_ASSERTION_METRICS", "1")
     repo = _review_repo(tmp_path)
     _prepare_main(monkeypatch, repo, outlet, verdict)
 
@@ -217,6 +293,15 @@ def test_advisory_failure_preserves_main_verdict(
     exit_code = cli.main()
     stderr = capsys.readouterr().err
     assert "test-assertion phase " + status in stderr
+    (metric,) = _assertion_metrics(stderr)
+    assert metric.pop("elapsed_ms") >= 0
+    assert metric == {
+        "schema": 1,
+        "status": "failed",
+        "finding_count": None,
+        "stage": "invocation",
+        "kind": "timeout" if failure == "timeout" else "error",
+    }
     assert f"command done: verdict={verdict.value} exit={exit_code}" in stderr
     assert exit_code == (0 if verdict == Verdict.PASS else 1)
 
@@ -236,6 +321,8 @@ def test_no_test_file_skips_phase_before_terminal(monkeypatch, tmp_path, capsys)
 
 
 def test_memory_error_aborts_phase_without_claiming_success(monkeypatch, capsys):
+    monkeypatch.setenv("FORGE_TEST_ASSERTION_METRICS", "1")
+
     def fail(*args, **kwargs):
         raise MemoryError("injected")
 
@@ -251,6 +338,7 @@ def test_memory_error_aborts_phase_without_claiming_success(monkeypatch, capsys)
         == 1
     )
     assert "test-assertion phase done" not in stderr
+    assert _assertion_metrics(stderr) == []
 
 
 def test_advisory_output_precedes_phase_end(monkeypatch, capsys):
@@ -309,6 +397,7 @@ def test_offline_cli_subprocess_stays_live_during_post_review(tmp_path):
             "PYTHONDONTWRITEBYTECODE": "1",
             "FORGE_CONFIG_DIR": str(config_dir),
             "XDG_CACHE_HOME": str(cache_dir),
+            "FORGE_TEST_ASSERTION_METRICS": "1",
             "FORGE_TEST_ENTERED": str(entered),
             "FORGE_TEST_RELEASE": str(release),
             "FORGE_TEST_REVIEW_JSON": VALID_REVIEW,
@@ -333,6 +422,7 @@ def test_offline_cli_subprocess_stays_live_during_post_review(tmp_path):
             live_log = log.read_text()
             assert "test-assertion phase start" in live_log
             assert "command done:" not in live_log
+            assert _assertion_metrics(live_log) == []
         finally:
             release.write_text("release")
             try:
@@ -343,6 +433,9 @@ def test_offline_cli_subprocess_stays_live_during_post_review(tmp_path):
                 raise
     assert proc.returncode == 1
     final_log = log.read_text()
+    (metric,) = _assertion_metrics(final_log)
+    assert metric.pop("elapsed_ms") > 0
+    assert metric == {"schema": 1, "status": "completed_empty", "finding_count": 0}
     assert final_log.index("test-assertion phase done") < final_log.index(
         "command done: verdict=FAIL exit=1"
     )

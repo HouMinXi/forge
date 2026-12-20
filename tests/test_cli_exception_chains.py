@@ -9,6 +9,7 @@ import pytest
 import yaml
 
 from code_forge import cli
+from code_forge.cli import _run_hold_loop as run_hold_loop
 from code_forge.backend import BackendConfig
 from code_forge.baseline import BaselineResolutionError, ResolvedReview
 from code_forge.errors import CliError, CoverageConfigError
@@ -1051,6 +1052,142 @@ def test_cli_review_completion_separates_truncation_from_code(pipeline, monkeypa
         assert "fixture-private-details" not in report.read_text()
 
 
+@pytest.mark.parametrize("stale", [False, True], ids=["current", "stale"])
+def test_default_ci_review_keeps_current_receipt_checklist(pipeline, monkeypatch, capsys, stale):
+    from code_forge.review_recovery import RecordedL1Receipts
+    from code_forge.state import Mode, save_state
+    from tests.test_host_attributed_view import _interrupt, _state
+
+    root, args = pipeline
+    args.mode = "ci"
+    args.report_version = None
+
+    class SettledMachine:
+        host_attribution = None
+
+        def __init__(self, *, mode, capture_report_state, **kwargs):
+            assert mode is Mode.CI and capture_report_state
+
+        def run(self):
+            state = _state([_interrupt("qodo", kind="truncated")])
+            state.source_hash = "a" * 64
+            self.report_l1_receipts = RecordedL1Receipts(
+                state.round + 1,
+                state.source_hash,
+                (("error", False), ("completed", True), ("completed", True)),
+            )
+            path = root / ".code-forge" / "state.json"
+            self.host_attribution_state_sha256 = save_state(state, path, capture_sha256=True)
+            if stale:
+                state.round += 1
+                save_state(state, path)
+            return Verdict.FAIL
+
+    monkeypatch.setattr(cli, "_run_hold_loop", run_hold_loop)
+    monkeypatch.setattr(cli, "StateMachine", SettledMachine)
+    assert args.change_analysis is None
+    assert cli._run(args, {"FORGE_PROJECT_DIR": str(root)}, root) is Verdict.FAIL
+    (summary,) = (
+        line
+        for line in capsys.readouterr().err.splitlines()
+        if line.startswith("code-forge: CI review summary ")
+    )
+    if stale:
+        assert "selective-rerun=" not in summary
+    else:
+        assert "retained-receipts=expert,adversarial missing-results=qodo:error" in summary
+        assert "selective-rerun=not-authorized" in summary
+
+
+@pytest.mark.parametrize("replaced", ["commit", "blob"])
+def test_ci_change_analysis_review_and_evidence_ignore_git_replacements(
+    pipeline, tmp_path, monkeypatch, capsys, replaced
+):
+    import json
+
+    from code_forge import change_analysis
+    from code_forge.git import git_diff
+    from code_forge.state import Mode, State, save_state
+    from tests.test_change_analysis_export import git, repository, semantic_response
+
+    root, args = pipeline
+    monkeypatch.delenv("GIT_NO_REPLACE_OBJECTS", raising=False)
+    monkeypatch.delenv("GIT_REPLACE_REF_BASE", raising=False)
+    repo, base, head = repository(tmp_path)
+    pristine = git_diff(base, head, [], repo)
+    literal_tree = git(repo, "rev-parse", head + "^{tree}")
+    (repo / "svc.py").write_text("def serve(n):\n    return n + 9000\n")
+    git(repo, "add", "svc.py")
+    if replaced == "commit":
+        fake = git(
+            repo,
+            "-c",
+            "commit.gpgsign=false",
+            "commit-tree",
+            git(repo, "write-tree"),
+            "-p",
+            base,
+            "-m",
+            "replacement",
+        )
+        git(repo, "replace", head, fake)
+    else:
+        git(repo, "replace", git(repo, "rev-parse", head + ":svc.py"), git(repo, "rev-parse", ":svc.py"))
+    assert "+    return n + 9000" in git_diff(base, head, [], repo)
+    git(repo, "--no-replace-objects", "reset", "--hard", head)
+
+    args.mode = "ci"
+    args.paths = ["svc.py"]
+    args.registry = str(root / "custom.yaml")
+    args.baseline, args.head = base, head
+    args.change_analysis = "fixture/repo"
+    monkeypatch.chdir(repo)
+    calls = []
+
+    def invoke(prompt, **kwargs):
+        data = json.loads(prompt.split("\nINPUT_JSON\n", 1)[1])
+        calls.append(data)
+        return SimpleNamespace(
+            content=semantic_response(data["packet"], data.get("native_findings", [])),
+            duration_s=0.01,
+            is_truncated=False,
+        )
+
+    class PendingMachine:
+        host_attribution = None
+
+        def __init__(self, *, resolved_review, mode, capture_report_state, **kwargs):
+            assert mode is Mode.CI and capture_report_state
+            assert resolved_review.head_sha == head
+            assert resolved_review.subject_tree == literal_tree
+            assert resolved_review.git_diff == pristine
+
+        def run(self):
+            self.host_attribution_state_sha256 = save_state(
+                State(mode=Mode.CI, verdict=Verdict.PENDING),
+                repo / ".code-forge" / "state.json",
+                capture_sha256=True,
+            )
+            return Verdict.PENDING
+
+    monkeypatch.setattr(change_analysis, "llm_invoke", invoke, raising=False)
+    monkeypatch.setattr(cli, "_run_hold_loop", run_hold_loop)
+    monkeypatch.setattr(cli, "StateMachine", PendingMachine)
+    assert cli._run(args, {"FORGE_PROJECT_DIR": str(repo)}, repo) is Verdict.PENDING
+    output = capsys.readouterr()
+    report = json.loads(output.out)["runs"][0]["properties"]["change_analysis"]
+    assert len(calls) == 2
+    assert report["repository"]["head"] == head
+    source = [
+        row["excerpt"]
+        for row in report["evidence"]
+        if row["kind"] == "source" and row["revision"] == head
+    ]
+    assert source
+    assert any("return n + 2" in excerpt for excerpt in source)
+    assert all("9000" not in excerpt for excerpt in source)
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("queued", [False, True], ids=["direct", "queued"])
 @pytest.mark.parametrize("stale", [False, True], ids=["current", "stale"])
@@ -1101,6 +1238,10 @@ async def test_mcp_local_summary_from_cli_state(pipeline, monkeypatch, queued, s
         paths.append(path)
         stdout, stderr = io.StringIO(), io.StringIO()
         with monkeypatch.context() as patch:
+            from code_forge.local_review_report import LOCAL_NEXT_ACTION_CAPTURE_ENV
+
+            assert kwargs["env"][LOCAL_NEXT_ACTION_CAPTURE_ENV] == str(path)
+            patch.setenv(LOCAL_NEXT_ACTION_CAPTURE_ENV, str(path))
             patch.setattr(sys, "argv", ["code-forge", *args, "--registry", "custom.yaml", "a.py"])
             with redirect_stdout(stdout), redirect_stderr(stderr):
                 exit_code = cli.main()
@@ -1153,6 +1294,7 @@ async def test_mcp_local_summary_from_cli_state(pipeline, monkeypatch, queued, s
             assert report["summary"] is None
         else:
             assert report["summary"]["confirmedCodeFindingRecords"] == 1
+            assert report["summary"]["l1NextAction"] == "fresh-review-for-new-verdict"
             assert report["summary"]["l1RerunChecklist"] == {
                 "cycle": 4,
                 "retainedPasses": ["adversarial"],
@@ -1167,3 +1309,105 @@ async def test_mcp_local_summary_from_cli_state(pipeline, monkeypatch, queued, s
                 "qodo": "check-output-budget",
                 "expert": "cause-unknown",
             }
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="supplement preparation requires POSIX")
+@pytest.mark.asyncio
+@pytest.mark.parametrize("queued", [False, True], ids=["direct", "queued"])
+async def test_mcp_local_summary_with_issued_origin(tmp_path, queued):
+    """Exercise the real CLI origin writer and both MCP delivery paths."""
+    import asyncio
+    import shlex
+    import sqlite3
+    import threading
+    from contextlib import closing
+    from datetime import timedelta
+    from http.server import ThreadingHTTPServer
+    from pathlib import Path
+
+    from mcp import ClientSession, StdioServerParameters
+    from mcp.client.stdio import stdio_client
+
+    from scripts.check_l1_supplement import ORIGIN, Recorder, setup
+
+    source = Path(__file__).parents[1] / "src"
+    bindir = tmp_path / "bin"
+    bindir.mkdir()
+    launcher = bindir / "code-forge"
+    launcher.write_text(
+        "#!/bin/sh\n"
+        f"exec env PYTHONPATH={shlex.quote(str(source))} "
+        f'{shlex.quote(sys.executable)} -m code_forge "$@"\n'
+    )
+    launcher.chmod(0o700)
+
+    recorder = Recorder()
+    name = "prepared"
+    with ThreadingHTTPServer(("127.0.0.1", 0), recorder.handler()) as httpd:
+        thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+        thread.start()
+        try:
+            cwd, env = setup(tmp_path, name, bindir, httpd.server_port)
+            args = ["-m", "code_forge.mcp_server"]
+            if queued:
+                # Force the real background dispatch without a long sleep.
+                args = [
+                    "-c",
+                    "from functools import partial;"
+                    "from code_forge import mcp_server as s;"
+                    "s._run_cli_budgeted = partial(s._run_cli_budgeted, budget=0);"
+                    "s.main()",
+                ]
+            params = StdioServerParameters(
+                command=sys.executable, args=args, env={**env, "PYTHONPATH": str(source)}, cwd=str(cwd)
+            )
+            async with (
+                stdio_client(params, errlog=sys.stderr) as (reader, writer),
+                ClientSession(reader, writer, read_timeout_seconds=timedelta(seconds=30)) as session,
+            ):
+                await session.initialize()
+                response = await session.call_tool(
+                    "forge_review",
+                    {
+                        "project_dir": str(cwd),
+                        "backend": "fixture",
+                        "allow_main": True,
+                        "report_version": "local-summary-v1",
+                        "prepare_l1_supplement": True,
+                        "timeout_s": 25,
+                    },
+                )
+                assert not response.isError, response.content
+                result = response.structuredContent
+                if queued:
+                    job_id = result["job_id"]
+                    async with asyncio.timeout(25):
+                        while True:
+                            response = await session.call_tool("forge_job_status", {"job_id": job_id})
+                            assert not response.isError, response.content
+                            if response.structuredContent["result"] is not None:
+                                result = response.structuredContent["result"]
+                                break
+                            await asyncio.sleep(0.05)
+                else:
+                    assert "job_id" not in result
+                assert (result["verdict"], result["exit_code"]) == ("FAIL", 1)
+                origins = ORIGIN.findall(result["output"])
+                registry = (
+                    Path(env["XDG_STATE_HOME"]) / "code-forge" / "l1-supplements-v1" / "local.sqlite3"
+                )
+                with closing(sqlite3.connect(f"{registry.as_uri()}?mode=ro", uri=True)) as db:
+                    grants = db.execute("SELECT id, spent FROM grants").fetchall()
+                assert len(grants) == 1
+                assert len(origins) == 1 and grants == [(origins[0], 0)]
+                summary = result["local_report"]["summary"]
+                assert summary.get("l1NextAction") == "manual-supplement-candidate-only"
+                assert summary["l1RerunChecklist"]["selectiveRerun"] == "not-authorized"
+                with recorder.mutex:
+                    requests = sorted(lane for lane, _ in recorder.calls[name])
+                # Three L1 calls and the existing test-assertion request; no supplement POST.
+                assert requests == ["adversarial", "expert", "qodo", "unexpected"]
+        finally:
+            httpd.shutdown()
+            thread.join(timeout=5)
+        assert not thread.is_alive()

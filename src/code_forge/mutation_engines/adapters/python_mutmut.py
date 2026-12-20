@@ -61,6 +61,7 @@ from code_forge.mutation_engines.targets import TargetSelection, _glob_to_regex
 ADAPTER_ID = "python-mutmut"
 ADAPTER_VERSION = "1"
 SUPPORTED_MUTMUT_VERSION = "3.8.0"
+_SUPPORTED_MUTMUT_VERSIONS = frozenset((SUPPORTED_MUTMUT_VERSION, "3.10.0"))
 
 _PLUGIN_MODULE = "code_forge.mutation_engines.pytest_report_plugin"
 _PLUGIN_SRC_ROOT = str(Path(__file__).resolve().parents[3])
@@ -484,7 +485,7 @@ class MutmutAdapter:
                 errors=tuple(errors),
             )
         evidence.append("mutmut " + version)
-        if version != SUPPORTED_MUTMUT_VERSION:
+        if version not in _SUPPORTED_MUTMUT_VERSIONS:
             return CapabilityReport(
                 state=CapabilityState.UNSUPPORTED_VERSION,
                 resolved_tool_version=version,
@@ -619,6 +620,18 @@ class MutmutAdapter:
         receipts: list[CommandReceipt] = []
         artifacts: list[ArtifactReference] = []
         infra_errors: list[InfrastructureError] = []
+        # Record the selected installation instead of stamping every run as 3.8.0.
+        from code_forge._mutation_native_compat import (
+            _installed_mutmut_version,
+            _native_installation_root,
+        )
+
+        python = Path(shutil.which(context.approved_python) or context.approved_python)
+        try:
+            version = _installed_mutmut_version(_native_installation_root(python))
+        except (OSError, ValueError):
+            version = None
+        tool_version = version or SUPPORTED_MUTMUT_VERSION
         identity = RunIdentity(
             run_id=context.run_id,
             reviewed_source_id=snapshot.reviewed_source_id,
@@ -630,7 +643,7 @@ class MutmutAdapter:
             target_id=target.id,
             adapter_id=ADAPTER_ID,
             adapter_version=ADAPTER_VERSION,
-            tool_version=SUPPORTED_MUTMUT_VERSION,
+            tool_version=tool_version,
         )
 
         registered = self._capture_registered(target, selection, snapshot, context, run_directory)
@@ -738,7 +751,7 @@ class MutmutAdapter:
                     target_id=target.id,
                     adapter_id=ADAPTER_ID,
                     adapter_version=ADAPTER_VERSION,
-                    tool_version=SUPPORTED_MUTMUT_VERSION,
+                    tool_version=tool_version,
                     run_state=RunState.COMPLETE,
                     reason_code="baseline-not-passed",
                     baseline=baseline_record,
@@ -827,7 +840,7 @@ class MutmutAdapter:
                     target_id=target.id,
                     adapter_id=ADAPTER_ID,
                     adapter_version=ADAPTER_VERSION,
-                    tool_version=SUPPORTED_MUTMUT_VERSION,
+                    tool_version=tool_version,
                     run_state=RunState.INCOMPLETE,
                     reason_code=reason,
                     baseline=baseline_record,
@@ -960,7 +973,7 @@ class MutmutAdapter:
                 target_id=target.id,
                 adapter_id=ADAPTER_ID,
                 adapter_version=ADAPTER_VERSION,
-                tool_version=SUPPORTED_MUTMUT_VERSION,
+                tool_version=tool_version,
                 run_state=RunState.INCOMPLETE
                 if missing_meta or native_incomplete
                 else RunState.COMPLETE,

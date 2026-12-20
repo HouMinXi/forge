@@ -22,6 +22,8 @@ import sqlite3
 import subprocess
 import sys
 import tempfile
+from collections.abc import Iterable
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from contextlib import closing
 from dataclasses import dataclass, field, replace
 from pathlib import Path
@@ -109,6 +111,8 @@ class SemAcquisition:
     diagnostic: str = ""
     capability: Optional[SemCapability] = None
     impact_complete: Optional[bool] = None
+    skipped_deleted_count: int = 0
+    scope_note: str = ""
 
     @property
     def completed(self) -> bool:
@@ -293,6 +297,14 @@ def _run_sem(diff_text: str, repo_root: Path) -> SemAcquisition:
                         diagnostic="sem entity %d has invalid %s" % (index, key),
                         capability=capability,
                     )
+            if "entityId" in entity and (
+                not isinstance(entity["entityId"], str) or not entity["entityId"].strip()
+            ):
+                return SemAcquisition(
+                    "schema_error",
+                    diagnostic="sem entity %d requires a nonempty entityId" % index,
+                    capability=capability,
+                )
             for key in ("startLine", "endLine"):
                 value = entity.get(key)
                 if value is not None and (type(value) is not int or value < 0):
@@ -325,6 +337,8 @@ def _get_sem_impact(
     entity_name: str,
     file_path: str,
     repo_root: Path,
+    *,
+    entity_id: Optional[str] = None,
 ) -> dict:
     """Run sem impact for a single entity.
 
@@ -338,8 +352,13 @@ def _get_sem_impact(
     """
     fallback = {"impact": {"total": 0}, "dependents": []}
     try:
+        cmd = (
+            ["sem", "impact", "--entity-id", entity_id, "--json"]
+            if entity_id
+            else ["sem", "impact", entity_name, "--file", file_path, "--json"]
+        )
         result = subprocess.run(
-            ["sem", "impact", entity_name, "--file", file_path, "--json"],
+            cmd,
             capture_output=True,
             text=True,
             encoding="utf-8",
@@ -588,6 +607,9 @@ def find_entity_dependents(
 # GraphTriageRunner
 # ---------------------------------------------------------------------------
 
+_SEM_IMPACT_WORKERS: int = 4
+"""Bounded read-only concurrency for per-entity sem impact queries."""
+
 
 class GraphTriageRunner:
     """Advisory axis: system-level blast-radius ranking.
@@ -758,25 +780,97 @@ class GraphTriageRunner:
             self._cached_findings = []
             return []
 
-        # Filter unnamed entities + collect impact.
-        # Circuit breaker: if any entity's impact call TIMES OUT
-        # (_timed_out marker from _get_sem_impact), sem has no usable
-        # index for this repo.  Skip all remaining entities instead of
-        # accumulating N x 15s hangs.
-        ranked: list[dict] = []
+        # Filter unnamed + deleted entities first so we preserve deterministic
+        # ordering across bounded read-only concurrent sem impact queries.
+        targets: list[tuple[str, str, Optional[str], int, int]] = []
+        skipped_deleted = 0
         for entity in entities:
             name = entity.get("entityName", "")
             if _is_unnamed(name):
                 continue
 
-            file_path = entity.get("filePath", "")
-            impact = _get_sem_impact(name, file_path, repo_root)
+            if entity.get("changeType") == "deleted":
+                skipped_deleted += 1
+                continue
 
+            file_path = entity.get("filePath", "")
+            raw_entity_id = entity.get("entityId")
+            entity_id = raw_entity_id if isinstance(raw_entity_id, str) and raw_entity_id else None
+            targets.append(
+                (
+                    name,
+                    file_path,
+                    entity_id,
+                    entity.get("startLine", 0),
+                    entity.get("endLine", 0),
+                )
+            )
+
+        queried_count = len(targets)
+
+        def _query_target(target: tuple[str, str, Optional[str], int, int]) -> dict:
+            name, file_path, entity_id, _start, _end = target
+            if entity_id:
+                return _get_sem_impact(name, file_path, repo_root, entity_id=entity_id)
+            return _get_sem_impact(name, file_path, repo_root)
+
+        ranked: list[dict] = []
+        parallel = os.environ.get("FORGE_SEM_PARALLEL_IMPACT", "1") == "1"
+        impacts: Iterable[tuple[tuple[str, str, Optional[str], int, int], dict]]
+        if not parallel or queried_count <= 1:
+            # Keep the serial path lazy: the first failed lookup must prevent
+            # any later sem query from starting.
+            impacts = ((target, _query_target(target)) for target in targets)
+        else:
+            limit = min(_SEM_IMPACT_WORKERS, queried_count)
+            queued = iter(enumerate(targets))
+            results: dict[int, dict] = {}
+            failures: dict[int, dict] = {}
+            with ThreadPoolExecutor(max_workers=limit) as pool:
+                pending = {pool.submit(_query_target, targets[index]): index for index in range(limit)}
+                for _ in range(limit):
+                    next(queued)
+
+                while pending:
+                    done, _ = wait(pending, return_when=FIRST_COMPLETED)
+                    for future in done:
+                        index = pending.pop(future)
+                        impact = future.result()
+                        if impact.get("_status") or impact.get("_timed_out"):
+                            failures[index] = impact
+                        else:
+                            results[index] = {
+                                "impact": {"total": impact.get("impact", {}).get("total", 0)},
+                                "dependents": impact.get("dependents", [])[:5],
+                            }
+                    # Drain launched work for a deterministic diagnostic, but stop
+                    # replenishing the window the moment a failure is observed.
+                    if failures:
+                        continue
+                    for _ in range(limit - len(pending)):
+                        item = next(queued, None)
+                        if item is None:
+                            break
+                        index, target = item
+                        pending[pool.submit(_query_target, target)] = index
+
+            if failures:
+                index = min(failures)
+                impacts = [(targets[index], failures[index])]
+            else:
+                impacts = [(target, results[index]) for index, target in enumerate(targets)]
+
+        for target, impact in impacts:
+            name, file_path, _entity_id, start_line, end_line = target
             if impact.get("_status") or impact.get("_timed_out"):
                 detail = impact.get("_error", "sem impact timed out")
                 message = "GraphTriageRunner: incomplete impact for %r: %s" % (name, detail)
                 self.acquisition_outcome = replace(
-                    outcome, status="impact_incomplete", diagnostic=message, impact_complete=False
+                    outcome,
+                    status="impact_incomplete",
+                    diagnostic=message,
+                    impact_complete=False,
+                    skipped_deleted_count=skipped_deleted,
                 )
                 self.infra_errors.append(message)
                 print(message, file=sys.stderr)
@@ -793,15 +887,43 @@ class GraphTriageRunner:
                     "file": file_path,
                     "total": total,
                     "top_dependents": dep_list[:5],
-                    "start_line": entity.get("startLine", 0),
-                    "end_line": entity.get("endLine", 0),
+                    "start_line": start_line,
+                    "end_line": end_line,
                 }
             )
+
+        scope_note = ""
+        if skipped_deleted > 0:
+            scope_note = (
+                "Impact covers HEAD entities only (%d deleted entities skipped)." % skipped_deleted
+            )
+            print("GraphTriageRunner: %s" % scope_note, file=sys.stderr)
+
+        if skipped_deleted > 0 and queried_count == 0:
+            self.acquisition_outcome = replace(
+                outcome,
+                status="completed_empty",
+                diagnostic=scope_note,
+                impact_complete=False,
+                skipped_deleted_count=skipped_deleted,
+                scope_note=scope_note,
+            )
+            self._cached_findings = []
+            return []
 
         # Sort descending by impact total.
         ranked.sort(key=lambda e: e.get("total", 0), reverse=True)
         findings = _build_findings(ranked, "sem")
-        self.acquisition_outcome = replace(outcome, impact_complete=True)
+        if skipped_deleted > 0:
+            self.acquisition_outcome = replace(
+                outcome,
+                impact_complete=True,
+                diagnostic=scope_note,
+                skipped_deleted_count=skipped_deleted,
+                scope_note=scope_note,
+            )
+        else:
+            self.acquisition_outcome = replace(outcome, impact_complete=True)
         self._cached_findings = findings
         return findings
 

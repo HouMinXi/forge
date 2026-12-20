@@ -31,7 +31,7 @@ FATAL_ERRORS = [MemoryError, KeyboardInterrupt, SystemExit, asyncio.CancelledErr
 def prepare_dispatch(monkeypatch, tmp_path, *, verdict=Verdict.PASS, diff=TEST_DIFF):
     """Isolate primary review machinery, retaining the real dispatch boundary."""
     calls = []
-    monkeypatch.setattr(cli, "_assemble_post_image", lambda *args: ("", ""))
+    monkeypatch.setattr(cli, "_assemble_post_image", lambda *args, **kwargs: ("", ""))
     monkeypatch.setattr(cli, "_make_subagent_spawn", lambda *args, **kwargs: object())
     monkeypatch.setattr(
         "code_forge.manifest.extract_manifest",
