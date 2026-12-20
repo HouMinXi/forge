@@ -1055,7 +1055,7 @@ def _extract_python_public_names(
         # Prune _SKIP_DIRS and opt-in same-repo excluded relative dirs in-place.
         if not exclude_rel_dirs:
             dirs[:] = [d for d in dirs if d not in _SKIP_DIRS]
-        else:
+        elif dirs:  # Parent resolution is only needed to prune child directories.
             root_path = Path(root)
             try:
                 logical_root_rel = root_path.relative_to(scan_root)

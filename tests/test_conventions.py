@@ -1802,3 +1802,30 @@ class TestSameRepoExcludeDirs:
         self._write_cfg(tmp_path, payload)
         with pytest.raises(ConventionsConfigError, match=pattern):
             get_same_repo_digest(tmp_path)
+
+
+
+def test_same_repo_exclusions_skip_resolving_leaf_directories(tmp_path, monkeypatch):
+    from code_forge import conventions
+
+    (tmp_path / "leaf").mkdir()
+    (tmp_path / "leaf" / "api.py").write_text("def kept(): pass\n")
+    (tmp_path / "pruned").mkdir()
+    (tmp_path / "pruned" / "bad.py").write_text("def pruned_name(): pass\n")
+    config = tmp_path / ".code-forge" / "conventions.yaml"
+    config.parent.mkdir()
+    config.write_text("same_repo:\n  exclude_dirs: [pruned]\n")
+    root = tmp_path.resolve()
+    calls = []
+    resolve_parent = conventions._physical_rel_to_root
+
+    def observe(path, scan_root):
+        calls.append(path)
+        return resolve_parent(path, scan_root)
+
+    monkeypatch.setattr(conventions, "_physical_rel_to_root", observe)
+    digest = conventions.get_same_repo_digest(tmp_path)
+    assert "kept" in digest
+    assert "pruned_name" not in digest
+    assert root in calls
+    assert root / "leaf" not in calls
