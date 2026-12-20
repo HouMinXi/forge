@@ -127,37 +127,15 @@ def test_cross_repo_never_passes_review_lenses():
         assert _kw(call, "review_lenses") is None
 
 
-def _args() -> MagicMock:
-    args = MagicMock()
+def _args():
+    args = cli._build_parser().parse_args(["review", "x"])
     args.report_version = "v1"
     args.quiet = True
-    # Match the parser default; MagicMock otherwise invents an enabled option.
-    args.scope_ticket_dir = None
-    args.diagnostic_ticket_dir = None
-    args.prepare_l1_supplement = False
-    args.supplement_l1 = None
-    args.change_analysis = None
-    args.backend = None
-    args.contract = None
-    args.registry = ".code-forge/tools.yaml"
-    args.mode = "auto"
     args.outlet = "subagent"
-    args.baseline = None
-    args.head = None
-    args.sandbox = False
     args.allow_main = True
-    args.whole_file = None
-    args.diff_tool = None
-    args.status = False
-    args.canary = False
     args.max_total_rounds = 3
     args.max_fix_attempts = 1
     args.falsification_engine = "stub"
-    args.backend_url = None
-    args.backend_format = None
-    args.backend_key_env = None
-    args.backend_model = None
-    args.focus = None
     return args
 
 
@@ -192,12 +170,9 @@ def _drive_run(tmp_path: Path, trusted: bool) -> MagicMock:
         patch("code_forge.cli._assemble_post_image", return_value=("", "")),
         patch("code_forge.cli._dispatch_inline_canary", return_value=None),
         patch("code_forge.trust.is_trusted_lenses", return_value=trusted),
-        patch("code_forge.cli._dispatch_subagent", return_value=None) as mock_disp,
+        patch("code_forge.cli._dispatch_subagent", return_value=cli.Verdict.PASS) as mock_disp,
     ):
-        try:
-            cli._run(_args(), {"FAKE_KEY_FOR_TEST": "sk-test"}, tmp_path)
-        except Exception:  # noqa: BLE001
-            pass  # downstream code needs real objects; the dispatch already happened
+        assert cli._run(_args(), {"FAKE_KEY_FOR_TEST": "sk-test"}, tmp_path) is cli.Verdict.PASS
     return mock_disp
 
 

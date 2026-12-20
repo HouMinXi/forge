@@ -131,6 +131,9 @@ def build_falsifier(
     backend=None,
     diff_text=None,
     context_rows=None,
+    *,
+    falsify_timeout_s: int = 0,
+    falsify_idle_timeout_s: int = 0,
 ) -> Falsifier:
     """STATE-10 engine factory.
 
@@ -146,14 +149,26 @@ def build_falsifier(
         try:
             from .falsify_real import RealFalsifier  # noqa: F401
 
-            return RealFalsifier(backend=backend, diff_text=diff_text, context_rows=context_rows)
+            return RealFalsifier(
+                backend=backend,
+                diff_text=diff_text,
+                context_rows=context_rows,
+                falsify_timeout_s=falsify_timeout_s,
+                falsify_idle_timeout_s=falsify_idle_timeout_s,
+            )
         except ImportError:
             return StubFalsifier()
     if engine == "real":
         try:
             from .falsify_real import RealFalsifier
 
-            return RealFalsifier(backend=backend, diff_text=diff_text, context_rows=context_rows)
+            return RealFalsifier(
+                backend=backend,
+                diff_text=diff_text,
+                context_rows=context_rows,
+                falsify_timeout_s=falsify_timeout_s,
+                falsify_idle_timeout_s=falsify_idle_timeout_s,
+            )
         except ImportError:
             raise NotImplementedError(
                 "--falsification-engine=real requires falsify_real.py "

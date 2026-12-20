@@ -65,6 +65,7 @@ from .factories import (
     build_e2e_checker,
     build_revert_fn,
 )
+from .falsify import MAX_FALSIFY_TIMEOUT_S, validate_falsify_timeout_seconds
 from .git import is_git_repo, machine_diff_command
 from .hold import HoldAborted, run_hold_ui
 from .local_assertion_report import (
@@ -831,6 +832,31 @@ def _load_canary_config(args: argparse.Namespace, gate_data: dict) -> dict | Non
     return None
 
 
+def _resolve_falsify_timeout_options(args, env: Mapping[str, str]) -> dict:
+    def _resolve_timeout(cli_val: int | None, env_key: str, flag_name: str) -> int:
+        option = flag_name if cli_val is not None else env_key
+        try:
+            value = cli_val if cli_val is not None else int((env.get(env_key) or "").strip() or "0", 10)
+            return validate_falsify_timeout_seconds(value, option)
+        except ValueError as exc:
+            raise CliError(
+                f"{option} must be an integer between 0 and {MAX_FALSIFY_TIMEOUT_S} seconds"
+            ) from exc
+
+    return {
+        "falsify_timeout_s": _resolve_timeout(
+            getattr(args, "falsify_timeout_s", None),
+            "FORGE_FALSIFY_TIMEOUT_S",
+            "--falsify-timeout-s",
+        ),
+        "falsify_idle_timeout_s": _resolve_timeout(
+            getattr(args, "falsify_idle_timeout_s", None),
+            "FORGE_FALSIFY_IDLE_TIMEOUT_S",
+            "--falsify-idle-timeout-s",
+        ),
+    }
+
+
 def _build_parser() -> argparse.ArgumentParser:
     """Build the argparse parser with subcommands.
 
@@ -991,6 +1017,26 @@ def _build_parser() -> argparse.ArgumentParser:
         choices=["auto", "stub", "real"],
         default=None,
         help="falsification engine (default: auto)",
+    )
+    review_parser.add_argument(
+        "--falsify-timeout-s",
+        type=int,
+        default=None,
+        help=(
+            "opt-in shared monotonic timeout budget in seconds across a RealFalsifier call's "
+            "post-DNS socket sends, retries, backoff sleeps, and reads "
+            f"(range: 0–{MAX_FALSIFY_TIMEOUT_S}; default: 0 = inherit backend per-send timeout; "
+            "unsupported on Vertex)"
+        ),
+    )
+    review_parser.add_argument(
+        "--falsify-idle-timeout-s",
+        type=int,
+        default=None,
+        help=(
+            "opt-in socket idle read timeout in seconds for RealFalsifier calls "
+            f"(range: 0–{MAX_FALSIFY_TIMEOUT_S}; default: 0 = inherit 900s)"
+        ),
     )
     review_parser.add_argument(
         "--sandbox",
@@ -4566,6 +4612,7 @@ def _dispatch_subagent(
     *,
     mode: Mode | None = None,
     test_config_root: Path | None = None,
+    falsify_options: dict | None = None,
 ) -> "Verdict | None":
     """Subagent outlet dispatch. Returns Verdict if outlet=='subagent',
     None otherwise (caller continues to subprocess path)."""
@@ -4654,6 +4701,7 @@ def _dispatch_subagent(
         backend=backend,
         engine=engine_choice,
         context_rows=_c_context_rows,
+        falsify_options=falsify_options,
         **l2_options,
         advisory_runners=[
             _c_taint,
@@ -5300,6 +5348,7 @@ def _run(args, env, cwd: Path, *, audit_diagnostics=None) -> Verdict:
     max_rounds = resolve_max_total_rounds(args.max_total_rounds, env)
     max_fix = resolve_max_fix_attempts(args.max_fix_attempts, env)
     engine_choice = resolve_falsification_engine(args.falsification_engine, env)
+    falsify_timeout_opts = _resolve_falsify_timeout_options(args, env)
 
     # Step 4: baseline / head (H4: two-phase paths resolution)
     baseline_spec, head_spec = _build_baseline_specs(args, cwd, warn=warn)
@@ -5405,6 +5454,7 @@ def _run(args, env, cwd: Path, *, audit_diagnostics=None) -> Verdict:
         review_lenses=review_lenses,
         mode=mode,
         test_config_root=test_config_root,
+        falsify_options=falsify_timeout_opts,
     )
     if _subagent_v is not None:
         return _subagent_v
@@ -5592,6 +5642,7 @@ def _run(args, env, cwd: Path, *, audit_diagnostics=None) -> Verdict:
         backend=backend,
         diff_text=resolved.git_diff,
         context_rows=[r for r in _context_rows if r.source != "kernel"],
+        **falsify_timeout_opts,
     )
     autofixer = build_autofixer(resolved)
     revert_fn = build_revert_fn(resolved, cwd)
