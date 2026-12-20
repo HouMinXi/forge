@@ -14,7 +14,10 @@ The original probe files are `scripts/dependency_snapshot.py`,
 **unchanged baseline dependency**: #378's
 `scripts/fixed_runner_metadata.py`, recovered from head `e8bd3e18b68414d6021bca43e6dd4ac1724cae98`, SHA-256
 `988503e24b9fd3c42d4ccd2f2a3616e6cbccfa33311a1789c14a56f178c1cfc3`.
-The adapter verifies that digest before importing source directly, without
+The Ruff 0.17.7 update rewrites only the `main()` exit handling to avoid returning
+from `finally`. The current reviewed dependency SHA-256 is
+`f3139f49cb3548eb4bde05d1ecddc2357a7eb129f609f0480b18f3311794a43a`.
+The adapter verifies the current digest before importing source directly, without
 reading bytecode. The source read requires a regular file, rejects final symlinks,
 uses nonblocking open and a 64-KiB size/read limit. Its module-level code only declares constants/functions;
 `main()` is guarded. The source snapshot was prepared before #378 merged; #378 is now merged.
