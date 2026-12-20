@@ -10578,6 +10578,8 @@
     "tests/test_falsify_timeouts.py::test_second_request_receives_only_remaining_shared_budget_and_preserves_ledger_usage",
     "tests/test_falsify_timeouts.py::test_shared_deadline_clamps_long_retry_after_header_sleep",
     "tests/test_falsify_timeouts.py::test_timeout_never_fabricates_disposition_from_partial_verdict_bytes",
+    "tests/test_falsify_timeouts.py::test_timeout_options_reject_out_of_range_at_each_entry_point[idle]",
+    "tests/test_falsify_timeouts.py::test_timeout_options_reject_out_of_range_at_each_entry_point[shared]",
     "tests/test_falsify_timeouts.py::test_vertex_shared_timeout_rejected_before_api_or_auth",
     "tests/test_fast_fail.py::TestApiKeyEnvGuard::test_env_var_present_passes",
     "tests/test_fast_fail.py::TestApiKeyEnvGuard::test_missing_env_var_raises",

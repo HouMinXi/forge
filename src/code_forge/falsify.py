@@ -19,6 +19,17 @@ from .disposition import Disposition
 from .state import StateFinding
 
 
+# Keep configured waits practical and safely representable by socket,
+# subprocess, and thread timers across platforms.
+MAX_FALSIFY_TIMEOUT_S = 86_400
+
+
+def validate_falsify_timeout_seconds(value: int, option: str) -> int:
+    if type(value) is not int or not 0 <= value <= MAX_FALSIFY_TIMEOUT_S:
+        raise ValueError(f"{option} must be an integer between 0 and {MAX_FALSIFY_TIMEOUT_S} seconds")
+    return value
+
+
 class Falsifier(ABC):
     """Abstract base for falsification engines.
 

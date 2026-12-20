@@ -15,7 +15,7 @@ import unidiff
 
 from .backend import BackendConfig
 from .disposition import Disposition
-from .falsify import Falsifier
+from .falsify import Falsifier, validate_falsify_timeout_seconds
 from .falsify_api_shape import asserts_external_api_shape
 from .falsify_receipt import check_receipt
 from .llm_invoke import FalsifyProtocolError, ReplyKeys, llm_invoke
@@ -233,18 +233,16 @@ class RealFalsifier(Falsifier):
         falsify_timeout_s: int = 0,
         falsify_idle_timeout_s: int = 0,
     ):
-        for _name, _val in (
-            ("falsify_timeout_s", falsify_timeout_s),
-            ("falsify_idle_timeout_s", falsify_idle_timeout_s),
-        ):
-            if type(_val) is not int or _val < 0:
-                raise ValueError(f"{_name} must be a non-negative int")
         # Trusted in-process callers only. No config, model, or CLI input can
         # enable this internal observer; it must be safe to call concurrently.
         self._observer = observer
         self._backend = backend
-        self._falsify_timeout_s = falsify_timeout_s
-        self._falsify_idle_timeout_s = falsify_idle_timeout_s
+        self._falsify_timeout_s = validate_falsify_timeout_seconds(
+            falsify_timeout_s, "falsify_timeout_s"
+        )
+        self._falsify_idle_timeout_s = validate_falsify_timeout_seconds(
+            falsify_idle_timeout_s, "falsify_idle_timeout_s"
+        )
         # FactRows from context sources (RemovedSymbolReaders today). The
         # A4-0 misses that remained were refactor-shaped changes whose
         # wrongness lives in a reader the hunk does not show; this hands

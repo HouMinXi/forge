@@ -65,6 +65,7 @@ from .factories import (
     build_e2e_checker,
     build_revert_fn,
 )
+from .falsify import MAX_FALSIFY_TIMEOUT_S, validate_falsify_timeout_seconds
 from .git import is_git_repo, machine_diff_command
 from .hold import HoldAborted, run_hold_ui
 from .local_assertion_report import (
@@ -832,29 +833,23 @@ def _load_canary_config(args: argparse.Namespace, gate_data: dict) -> dict | Non
 
 
 def _resolve_falsify_timeout_options(args, env: Mapping[str, str]) -> dict:
-    def _opt_nonneg_int(cli_val, env_key: str, flag_name: str) -> int:
-        if cli_val is not None:
-            if type(cli_val) is not int or cli_val < 0:
-                raise CliError(f"{flag_name} must be a non-negative integer")
-            return cli_val
-        raw = (env.get(env_key) or "").strip()
-        if not raw:
-            return 0
+    def _resolve_timeout(cli_val: int | None, env_key: str, flag_name: str) -> int:
+        option = flag_name if cli_val is not None else env_key
         try:
-            parsed = int(raw, 10)
+            value = cli_val if cli_val is not None else int((env.get(env_key) or "").strip() or "0", 10)
+            return validate_falsify_timeout_seconds(value, option)
         except ValueError as exc:
-            raise CliError(f"{env_key} must be a non-negative integer, got {raw!r}") from exc
-        if parsed < 0:
-            raise CliError(f"{env_key} must be >= 0, got {parsed}")
-        return parsed
+            raise CliError(
+                f"{option} must be an integer between 0 and {MAX_FALSIFY_TIMEOUT_S} seconds"
+            ) from exc
 
     return {
-        "falsify_timeout_s": _opt_nonneg_int(
+        "falsify_timeout_s": _resolve_timeout(
             getattr(args, "falsify_timeout_s", None),
             "FORGE_FALSIFY_TIMEOUT_S",
             "--falsify-timeout-s",
         ),
-        "falsify_idle_timeout_s": _opt_nonneg_int(
+        "falsify_idle_timeout_s": _resolve_timeout(
             getattr(args, "falsify_idle_timeout_s", None),
             "FORGE_FALSIFY_IDLE_TIMEOUT_S",
             "--falsify-idle-timeout-s",
@@ -1030,7 +1025,8 @@ def _build_parser() -> argparse.ArgumentParser:
         help=(
             "opt-in shared monotonic timeout budget in seconds across a RealFalsifier call's "
             "post-DNS socket sends, retries, backoff sleeps, and reads "
-            "(default: 0 = inherit backend per-send timeout; unsupported on Vertex)"
+            f"(range: 0–{MAX_FALSIFY_TIMEOUT_S}; default: 0 = inherit backend per-send timeout; "
+            "unsupported on Vertex)"
         ),
     )
     review_parser.add_argument(
@@ -1039,7 +1035,7 @@ def _build_parser() -> argparse.ArgumentParser:
         default=None,
         help=(
             "opt-in socket idle read timeout in seconds for RealFalsifier calls "
-            "(default: 0 = inherit 900s)"
+            f"(range: 0–{MAX_FALSIFY_TIMEOUT_S}; default: 0 = inherit 900s)"
         ),
     )
     review_parser.add_argument(

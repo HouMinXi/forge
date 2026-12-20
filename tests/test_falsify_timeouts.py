@@ -595,6 +595,33 @@ def test_cli_and_env_only_expose_two_timeout_knobs_defaulting_to_off():
         parser.parse_args(["review", "--falsify-safety-ceiling", "4096"])
 
 
+@pytest.mark.parametrize(
+    "flag, env_key, field",
+    [
+        ("--falsify-timeout-s", "FORGE_FALSIFY_TIMEOUT_S", "falsify_timeout_s"),
+        ("--falsify-idle-timeout-s", "FORGE_FALSIFY_IDLE_TIMEOUT_S", "falsify_idle_timeout_s"),
+    ],
+    ids=["shared", "idle"],
+)
+def test_timeout_options_reject_out_of_range_at_each_entry_point(flag, env_key, field):
+    parser = _build_parser()
+    review = parser.parse_args(["review"])
+    message = "integer between 0 and 86400 seconds"
+    for invalid in (-1, 86_401, 10**309):
+        with pytest.raises(CliError, match=message):
+            _resolve_falsify_timeout_options(parser.parse_args(["review", flag, str(invalid)]), {})
+        with pytest.raises(CliError, match=message):
+            _resolve_falsify_timeout_options(review, {env_key: str(invalid)})
+        with pytest.raises(ValueError, match=message):
+            RealFalsifier(**{field: invalid})
+
+    for valid in (0, 86_400):
+        args = parser.parse_args(["review", flag, str(valid)])
+        assert _resolve_falsify_timeout_options(args, {env_key: "180"})[field] == valid
+        assert _resolve_falsify_timeout_options(review, {env_key: str(valid)})[field] == valid
+        assert getattr(RealFalsifier(**{field: valid}), "_" + field) == valid
+
+
 def test_continuation_deadline_preserves_recorded_usage(monkeypatch):
     monkeypatch.setenv("NO_PROXY", "127.0.0.1")
     monkeypatch.setenv("LOCAL_C23_TIMEOUT_KEY", "dummy-key")
