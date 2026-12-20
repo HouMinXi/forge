@@ -631,7 +631,7 @@ class MutmutAdapter:
             version = _installed_mutmut_version(_native_installation_root(python))
         except (OSError, ValueError):
             version = None
-        tool_version = version or SUPPORTED_MUTMUT_VERSION
+        tool_version = version or "unknown"
         identity = RunIdentity(
             run_id=context.run_id,
             reviewed_source_id=snapshot.reviewed_source_id,

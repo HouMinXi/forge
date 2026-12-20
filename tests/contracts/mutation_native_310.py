@@ -146,3 +146,86 @@ def test_env_does_not_override_actual_imported_depth():
         check=True,
         timeout=15,
     )
+
+
+@pytest.mark.parametrize("metadata_versions", [(), ("3.8.0", "3.10.0")])
+def test_incomplete_run_does_not_claim_a_version_from_missing_or_ambiguous_metadata(
+    tmp_path, monkeypatch, metadata_versions
+):
+    from code_forge.mutation_engines import isolate
+    from code_forge.mutation_engines.adapters import python_mutmut as adapter
+    from code_forge.mutation_engines.adapters.base import ExecutionContext, InputEntry, InputSnapshot
+    from code_forge.mutation_engines.schemas import Budget, RunState, TargetDeclaration
+    from code_forge.mutation_engines.targets import TargetSelection
+
+    python = tmp_path / "venv/bin/python"
+    python.parent.mkdir(parents=True)
+    site = python.parent.parent / "lib/python3.14/site-packages"
+    package = site / "mutmut"
+    package.mkdir(parents=True)
+    (package / "__init__.py").write_text("", encoding="utf-8")
+    for release in metadata_versions:
+        info = site / f"mutmut-{release}.dist-info"
+        info.mkdir()
+        (info / "METADATA").write_text(
+            f"Metadata-Version: 2.1\nName: mutmut\nVersion: {release}\n", encoding="utf-8"
+        )
+    assert compat._native_installation_root(python) == package
+    assert compat._installed_mutmut_version(package) is None
+    monkeypatch.delenv("FORGE_MUTMUT_NATIVE_EXEC", raising=False)
+
+    def refuse_baseline(*args, **kwargs):
+        raise isolate.IsolationUnavailable("no delegated cgroup")
+
+    monkeypatch.setattr(adapter.MutmutAdapter, "_run_baseline", refuse_baseline)
+    original = tmp_path / "subject.py"
+    original.write_bytes(b"def canonical():\n    return 7\n")
+    snapshot = InputSnapshot(
+        reviewed_source_id="rev",
+        manifest_digest="m" * 64,
+        selection_digest="s" * 64,
+        root=str(tmp_path),
+        files=(InputEntry("subject.py", compat._artifact_digest(original), 0o644, None),),
+    )
+    result = adapter.MutmutAdapter().run(
+        TargetDeclaration(
+            id="t1",
+            adapter=adapter.ADAPTER_ID,
+            root=".",
+            sources=("subject.py",),
+            tests=("test_subject.py::test_value",),
+            inputs=(),
+            oracle="test",
+            command=("true",),
+            execution_profile="p",
+            environment="e",
+            budget=Budget(
+                total_seconds=60,
+                baseline_seconds=30,
+                mutant_seconds=30,
+                concurrency=1,
+                memory_mb=512,
+                processes=8,
+                workspace_mb=64,
+                evidence_mb=16,
+            ),
+        ),
+        TargetSelection("t1", "full", ("subject.py",), {}, ("source-change",)),
+        snapshot,
+        ExecutionContext(
+            run_id="run-a",
+            config_digest="c",
+            execution_policy_digest="e",
+            toolchain_fingerprint="t",
+            cgroup_root="/sys/fs/cgroup/forge",
+            state_root=str(tmp_path / "state"),
+            approved_python=str(python),
+            memory_mb=512,
+            pids=16,
+            workspace_mb=64,
+            process_headroom_mb=64,
+        ),
+    )
+    receipt = result.to_dict()
+    assert result.run_state is RunState.INCOMPLETE
+    assert receipt["tool_version"] == receipt["identity"]["tool_version"] == "unknown"
