@@ -284,6 +284,7 @@ def run_outlet_c(
     *,
     l2_runner: Callable | None = None,
     test_config_root: Path | None = None,
+    falsify_options: dict | None = None,
 ) -> Verdict:
     """Run Outlet C through StateMachine with reviewer excerpt passthrough.
 
@@ -303,6 +304,7 @@ def run_outlet_c(
             backend=backend,
             diff_text=resolved_review.git_diff,
             context_rows=context_rows,
+            **(falsify_options or {}),
         )
 
     def _l1_body(call) -> tuple[list[StateFinding], list[dict], Usage, float]:

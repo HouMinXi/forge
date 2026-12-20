@@ -163,6 +163,7 @@
     "tests/test_falsify_receipt.py": 0.032,
     "tests/test_falsify_sees_diff.py": 0.514,
     "tests/test_falsify_stub.py": 0.017,
+    "tests/test_falsify_timeouts.py": 12.0,
     "tests/test_fast_fail.py": 0.04,
     "tests/test_finding_severity.py": 0.024,
     "tests/test_findings.py": 0.006,
