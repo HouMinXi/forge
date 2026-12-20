@@ -7193,6 +7193,7 @@
     "tests/test_conventions.py::TestSameRepoExcludeDirs::test_cli_assemble_post_image_maps_invalid_config_to_cli_error",
     "tests/test_conventions.py::TestSameRepoExcludeDirs::test_default_without_config_unchanged",
     "tests/test_conventions.py::TestSameRepoExcludeDirs::test_directory_symlink_to_excluded_target_is_pruned_without_visiting",
+    "tests/test_conventions.py::TestSameRepoExcludeDirs::test_exclusion_component_match_preserves_pathlib_semantics",
     "tests/test_conventions.py::TestSameRepoExcludeDirs::test_explicit_duplicate_config_keys_stop_before_scan[exclude-dirs]",
     "tests/test_conventions.py::TestSameRepoExcludeDirs::test_explicit_duplicate_config_keys_stop_before_scan[same-repo]",
     "tests/test_conventions.py::TestSameRepoExcludeDirs::test_file_symlink_pointing_into_excluded_dir_is_not_read_or_extracted[bounce-through-excluded]",
