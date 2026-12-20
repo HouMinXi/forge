@@ -167,10 +167,15 @@ def test_concurrent_impact_any_failure_reports_impact_incomplete_deterministical
     assert len(runner.infra_errors) == 1
 
 
+@pytest.mark.parametrize("seed", ["0", "1"], ids=["fanout", "serial-first"])
 def test_later_failure_stops_refill_while_first_query_is_blocked(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, seed: str
 ) -> None:
     monkeypatch.setenv("FORGE_SEM_PARALLEL_IMPACT", "1")
+    monkeypatch.setenv("FORGE_SEM_SERIAL_FIRST", seed)
+    offset = int(seed)
+    fanout = {f"fn{i}" for i in range(offset, offset + _SEM_IMPACT_WORKERS)}
+    coordinator = threading.current_thread()
     entities = [
         {
             "entityName": f"fn{i}",
@@ -180,7 +185,7 @@ def test_later_failure_stops_refill_while_first_query_is_blocked(
         }
         for i in range(8)
     ]
-    first_batch = threading.Barrier(4, timeout=5)
+    first_batch = threading.Barrier(_SEM_IMPACT_WORKERS, timeout=5)
     allow_peers_to_finish = threading.Event()
     lock = threading.Lock()
     started = []
@@ -189,7 +194,11 @@ def test_later_failure_stops_refill_while_first_query_is_blocked(
     def fake_impact(name, *_args, **_kwargs):
         with lock:
             started.append(name)
-        if name in {"fn0", "fn1", "fn2", "fn3"}:
+        if seed == "1" and name == "fn0":
+            assert threading.current_thread() is coordinator
+            return {"impact": {"total": 7}, "dependents": [{"entityName": "seed_caller"}]}
+        assert threading.current_thread() is not coordinator
+        if name in fanout:
             first_batch.wait()
         if name == "fn1":
             return {"_status": "execution_error", "_error": "probe failure"}
@@ -200,8 +209,9 @@ def test_later_failure_stops_refill_while_first_query_is_blocked(
         nonlocal wait_calls
         wait_calls += 1
         if wait_calls == 2:
-            # The coordinator saw fn1 fail while fn0 was still blocked.
-            assert len(futures) == 3
+            # The coordinator observed fn1 fail. No new work may have been
+            # submitted, even though other first-window workers are blocked.
+            assert len(futures) == _SEM_IMPACT_WORKERS - 1
             allow_peers_to_finish.set()
         return wait_for_futures(futures, return_when=return_when)
 
@@ -214,7 +224,10 @@ def test_later_failure_stops_refill_while_first_query_is_blocked(
     ):
         assert runner._run_with_sem("diff", tmp_path) == []
 
-    assert Counter(started) == Counter(["fn0", "fn1", "fn2", "fn3"])
+    expected = fanout | {"fn0"} if seed == "1" else fanout
+    assert Counter(started) == Counter(expected)
+    assert wait_calls >= 2
+    assert runner._cached_findings is None
     assert runner.acquisition_outcome is not None
     assert runner.acquisition_outcome.status == "impact_incomplete"
     assert runner.acquisition_outcome.impact_complete is False
