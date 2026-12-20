@@ -1804,7 +1804,6 @@ class TestSameRepoExcludeDirs:
             get_same_repo_digest(tmp_path)
 
 
-
 def test_same_repo_exclusions_skip_resolving_leaf_directories(tmp_path, monkeypatch):
     from code_forge import conventions
 
