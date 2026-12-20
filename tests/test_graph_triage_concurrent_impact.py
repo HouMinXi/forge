@@ -247,3 +247,65 @@ def test_serial_override_stops_at_first_failure(
     assert runner.acquisition_outcome is not None
     assert runner.acquisition_outcome.status == "impact_incomplete"
     assert runner.acquisition_outcome.impact_complete is False
+
+
+@pytest.mark.parametrize(
+    ("parallel", "first_fails"),
+    [("1", False), ("1", True), ("0", True)],
+    ids=["seed-then-fanout", "seed-fails", "serial-override"],
+)
+def test_serial_first_impact_scheduling(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, parallel: str, first_fails: bool
+) -> None:
+    monkeypatch.setenv("FORGE_SEM_PARALLEL_IMPACT", parallel)
+    monkeypatch.setenv("FORGE_SEM_SERIAL_FIRST", "1")
+    entities = [
+        {
+            "entityId": f"src/m.ts::function::fn{i}",
+            "entityName": f"fn{i}",
+            "changeType": "modified",
+            "filePath": "src/m.ts",
+        }
+        for i in range(5)
+    ]
+    seeded = threading.Event()
+    fanout = threading.Barrier(4, timeout=5)
+    calls = []
+
+    def fake_impact(name, file_path, repo_root, *, entity_id=None):
+        assert file_path == "src/m.ts" and repo_root == tmp_path
+        assert entity_id == f"src/m.ts::function::{name}"
+        calls.append(name)
+        if name == "fn0":
+            if first_fails:
+                return {"_status": "timeout", "_error": "forced first-query timeout"}
+            seeded.set()
+        else:
+            assert seeded.is_set()
+            fanout.wait()
+        return {"impact": {"total": 1}, "dependents": []}
+
+    runner = GraphTriageRunner()
+    with (
+        patch(
+            "code_forge.graph_triage._run_sem",
+            return_value=SemAcquisition("completed", entities, capability=_ok_cap()),
+        ),
+        patch("code_forge.graph_triage._get_sem_impact", side_effect=fake_impact),
+    ):
+        findings = runner._run_with_sem("diff", tmp_path)
+    assert runner.acquisition_outcome is not None
+    assert calls[0] == "fn0"
+    if first_fails:
+        assert calls == ["fn0"]
+        assert not findings
+        assert runner.acquisition_outcome.status == "impact_incomplete"
+    else:
+        assert Counter(calls) == Counter(f"fn{i}" for i in range(5))
+        assert [f.description.split(" ", 1)[0] for f in findings] == list(calls[:1]) + [
+            "fn1",
+            "fn2",
+            "fn3",
+            "fn4",
+        ]
+        assert runner.acquisition_outcome.impact_complete
