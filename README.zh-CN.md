@@ -201,6 +201,31 @@ Forge 在评审前生成初稿，评审后再把解释与本次发现关联。�
 
 [报告格式](docs/forge-change-analysis.schema.json) · [部分覆盖示例](docs/examples/change-analysis-partial.json)
 
+## 评审提速开关
+
+| 开关 | 默认值与使用方式 |
+| --- | --- |
+| `FORGE_SEM_SERIAL_FIRST` | 默认关闭（`0`），首批直接并发。确定缓存是冷的时，可设 `1`，先完成首查再并发后续查询。 |
+| `FORGE_SEM_PARALLEL_IMPACT` | `1`：每次评审最多四路。设 `0` 则全串行，优先于首查串行。 |
+| `FORGE_L1_GROUP_CONCURRENCY` | `1`：分组 API 最多并跑两组。设 `0` 关闭跨组并发；`FORGE_L1_SERIAL=1` 优先强制 L1 串行。不改变 CLI 分组。 |
+| `--l2-clean-round-snapshot-reuse` | 默认关闭。仅复用同一次运行内符合条件的变异证据，每轮仍重判台账。只在测试输入受控时显式传入；去掉参数即关闭。 |
+| `--falsify-timeout-s`、`--falsify-idle-timeout-s` | 默认 `0`，不启用。对应环境变量为 `FORGE_FALSIFY_TIMEOUT_S`、`FORGE_FALSIFY_IDLE_TIMEOUT_S`；CLI 值（包括 `0`）优先。共享超时不支持 Vertex，也不约束同步 DNS。 |
+| `FORGE_TEST_ASSERTION_METRICS` | 默认关闭。设 `1` 在 stderr 记录评审后测试断言耗时，不改变 verdict，也不提速。 |
+
+将[示例配置](docs/examples/forge-performance.env)复制到自己的配置目录，
+启动 Forge 或 MCP 服务前手动加载。Forge 不会自动读取该文件，也不识别把这些变量写进后端 YAML 的做法。
+
+```sh
+. ~/.config/code-forge/performance.env
+code-forge review
+FORGE_SEM_SERIAL_FIRST=1 code-forge review       # 已知冷缓存：首查串行
+FORGE_SEM_SERIAL_FIRST=0 code-forge review       # 首批直接并发（默认）
+FORGE_SEM_PARALLEL_IMPACT=0 code-forge review   # 全串行
+```
+
+首查串行不探测缓存。在同一离线夹具中，冷缓存建图从四次降到一次，热缓存 CLI 却慢了约 0.45 秒。
+这是所测负载的取舍，不代表生产评审普遍提速。失败时仍不发布部分影响表。
+
 ## 后端配置
 
 后端也可以在 `~/.config/code-forge/config.yaml` 里一次配好，对所有项目

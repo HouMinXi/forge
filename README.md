@@ -229,20 +229,35 @@ they do not change the shared 1.0 contract:
 
 [Report schema](docs/forge-change-analysis.schema.json) · [Partial example](docs/examples/change-analysis-partial.json)
 
-## Semantic graph query concurrency
+## Review performance options
 
-When semantic graph triage uses `sem`, Forge runs up to four impact queries
-per review by default. To use serial lookup instead, set:
+| Option | Default and when to change it |
+| --- | --- |
+| `FORGE_SEM_SERIAL_FIRST` | Off (`0`): the first batch starts together. Set `1` to complete the first lookup before starting the others when you know the cache is cold. |
+| `FORGE_SEM_PARALLEL_IMPACT` | `1`: at most four concurrent lookups per review. Set `0` to run every lookup serially; this overrides serial-first. |
+| `FORGE_L1_GROUP_CONCURRENCY` | `1`: grouped API reviews may run up to two groups concurrently. Set `0` to disable group overlap; `FORGE_L1_SERIAL=1` forces serial L1 passes and takes precedence. Does not change CLI grouping. |
+| `--l2-clean-round-snapshot-reuse` | Off unless passed to `code-forge review`. Reuses eligible mutation evidence within the same run and reapplies the current ledger. Use only with controlled test inputs; omit the flag to run without reuse. |
+| `--falsify-timeout-s`, `--falsify-idle-timeout-s` | Off (`0`). Optional limits for real falsification, not L1. The corresponding environment variables are `FORGE_FALSIFY_TIMEOUT_S` and `FORGE_FALSIFY_IDLE_TIMEOUT_S`. CLI values, including `0`, override the environment. A shared timeout is unsupported on Vertex and does not bound synchronous DNS. |
+| `FORGE_TEST_ASSERTION_METRICS` | Off. Set `1` for post-review assertion timing on stderr; it does not change the verdict or make review faster. |
+
+Copy the [sample shell profile](docs/examples/forge-performance.env) into
+your own config directory if you want explicit values. Source it before
+launching Forge (or before starting the MCP server to pass on the environment).
+Forge does not automatically load this file or treat these settings as backend YAML.
 
 ```sh
-FORGE_SEM_PARALLEL_IMPACT=0 code-forge review
+. ~/.config/code-forge/performance.env
+code-forge review
+FORGE_SEM_SERIAL_FIRST=1 code-forge review       # known cold cache: first lookup first
+FORGE_SEM_SERIAL_FIRST=0 code-forge review       # immediate fanout (default)
+FORGE_SEM_PARALLEL_IMPACT=0 code-forge review   # all lookups serial
 ```
 
-The limit is per review, not shared across Forge processes. Overlapping
-reviews can use more memory. A failed lookup still withholds the impact table:
-once Forge observes the failure, it stops submitting queries and waits for
-work already started. Serial mode stops at the first failed lookup without
-starting later queries.
+Serial-first is a trade-off, not a cache probe. In a matched offline fixture it
+cut cold builds from four to one but made warm CLI runs about 0.45 s slower.
+The concurrency limit is per review, not shared across processes. A failed
+lookup still withholds the impact table; Forge stops submitting queries when
+it observes the failure and drains only those already started.
 
 ## Backend configuration
 
