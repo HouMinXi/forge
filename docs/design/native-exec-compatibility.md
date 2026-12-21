@@ -9,7 +9,7 @@ A present malformed or unsupported declaration is a refusal, not a fallback.
 | Legacy direct | Capture before baseline and native work; bind to the actual project and private evidence roots. |
 | Legacy detached | Capture at launch; forward the original text or explicit absence to the worker without reading the later environment. |
 | Registered adapter | Keep the existing sandbox namespace, configuration writer and process owner. No unfiltered host environment or host project path in the sandbox descriptor. |
-| Accepted native settings | Pinned mutmut 3.8.0 with measured native sources and Python 3.12. Require effective fork, no dependency tracking, depth settings -1 and no pre-generation line coverage. Reject explicitly unsupported requested/effective values. |
+| Accepted native settings | Exact mutmut 3.8.0 or 3.10.0, with measured native sources. The 3.10.0 course is tested on Linux with Python 3.14 and pytest 9.2.0. Require effective fork, no dependency tracking, depth settings -1 and no pre-generation line coverage. Reject explicitly unsupported requested/effective values. |
 | Configuration selection | Existing mutmut precedence: a pyproject mutmut table takes priority; otherwise setup.cfg. Keep selected disk bytes separate from the exact in-memory effective snapshot; do not edit the configuration writer. |
 | Ordinary baseline | Run ordinary pytest; child receipt binds the original source and native fields are absent or null as specified. A green exit alone is insufficient. |
 | Native result | Bind generated source, metadata and line spans to the actual submitted key; credit only a validated, waited child and exact test node. A missing/invalid receipt, stale config, setup or I/O error, or incomplete teardown is not KILLED. |
@@ -48,14 +48,30 @@ must match the issued prefix, and the interpreter's previous prefix is restored
 after pytest returns or raises. The bound pytest assertion, not a particular
 integer return value, determines whether a failed mutant earns credit.
 
-The native compatibility contract has a separate CI job pinned to mutmut
-3.8.0 so the ordinary Linux suite can retain its own dependency selection.
-In a fresh virtual environment, run:
+The 3.10.0 course uses its own release revision, source hashes and closed
+32-field Config snapshot. It requires the relative `mutants` directory and
+empty `disable_mutation_types`, `preload_modules`,
+`pytest_add_cli_args_clean_run` and `pytest_add_cli_args_stats_run`. It checks
+the actual trampoline depth as well as the inherited environment. It does not
+admit Windows spawn or xdist; the existing Linux fork owner, selected/effective
+config join and evidence/cleanup checks still apply.
 
-    python -m pip install -e '.[dev]' 'pytest==9.2.0' -c scripts/ci-native-contract-constraints.txt
-    python -m pytest tests/contracts/mutation_native_compat.py
+The separate CI job retains the frozen 3.8.0 contract and checks the 3.10.0
+contract in a different virtual environment. To reproduce the 3.10.0 contract:
 
-This job does not run opt-in route diagnostics or grant qualification.
+    python -m pip install -e '.[dev]' -c scripts/ci-native-contract-constraints.txt
+    python -m pytest tests/contracts/mutation_native_310.py
+
+For real Linux registration acceptance, use that virtual environment outside
+`/tmp`, with Bubblewrap and an **already delegated**, writable cgroup-v2 root.
+Set `FORGE_NATIVE_TEST_CGROUP_ROOT` to that root and run:
+
+    python -m pytest tests/contracts/mutation_native_310_registered.py
+
+The latter exercises the actual adapter, bwrap, baseline, stats, mutant and
+receipt/cleanup chain, including an unconsumed-child rejection. It is explicit
+because the ordinary CI runner is not assumed to delegate a cgroup to pytest.
+The contract tests are not a deployment or qualification grant.
 
 ### File-backed child entry
 

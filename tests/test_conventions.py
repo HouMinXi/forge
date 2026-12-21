@@ -12,7 +12,7 @@ import errno
 import os
 import stat
 import sys
-from pathlib import Path
+from pathlib import Path, PurePosixPath, PureWindowsPath
 
 import pytest
 
@@ -1539,6 +1539,31 @@ class TestSameRepoExcludeDirs:
         assert not any(p == Path(".worktrees") or Path(".worktrees") in p.parents for p in walk_visited)
         assert Path("tests/fixtures/.worktrees") in walk_visited
 
+    def test_exclusion_component_match_preserves_pathlib_semantics(self):
+        from code_forge.conventions import _matches_excluded_rel_dir
+
+        for path_type in (PurePosixPath, PureWindowsPath):
+            for raw in (
+                ".",
+                "src",
+                "src/generated",
+                "src/generated/child",
+                "src/generatedly/child",
+                "src/SUB/generated/child",
+                "SRC/GENERATED/child",
+                "Sib/generated/child",
+            ):
+                path = path_type(raw)
+                for dirs in (
+                    [],
+                    ["src/generated"],
+                    [".", "src/generated"],
+                    ["src/generated", "a", "b", "c", "d", "e"],
+                ):
+                    excluded = frozenset(map(path_type, dirs))
+                    expected = any(p.parts and p in excluded for p in (path, *path.parents))
+                    assert _matches_excluded_rel_dir(path, excluded) == expected
+
     def test_src_layout_prunes_repo_relative_subpath_without_traversal(self, tmp_path, monkeypatch):
         (tmp_path / "src" / "core").mkdir(parents=True)
         (tmp_path / "src" / "core" / "mod.py").write_text("def kept_src_fn(): pass\n")
@@ -1802,3 +1827,29 @@ class TestSameRepoExcludeDirs:
         self._write_cfg(tmp_path, payload)
         with pytest.raises(ConventionsConfigError, match=pattern):
             get_same_repo_digest(tmp_path)
+
+
+def test_same_repo_exclusions_skip_resolving_leaf_directories(tmp_path, monkeypatch):
+    from code_forge import conventions
+
+    (tmp_path / "leaf").mkdir()
+    (tmp_path / "leaf" / "api.py").write_text("def kept(): pass\n")
+    (tmp_path / "pruned").mkdir()
+    (tmp_path / "pruned" / "bad.py").write_text("def pruned_name(): pass\n")
+    config = tmp_path / ".code-forge" / "conventions.yaml"
+    config.parent.mkdir()
+    config.write_text("same_repo:\n  exclude_dirs: [pruned]\n")
+    root = tmp_path.resolve()
+    calls = []
+    resolve_parent = conventions._physical_rel_to_root
+
+    def observe(path, scan_root):
+        calls.append(path)
+        return resolve_parent(path, scan_root)
+
+    monkeypatch.setattr(conventions, "_physical_rel_to_root", observe)
+    digest = conventions.get_same_repo_digest(tmp_path)
+    assert "kept" in digest
+    assert "pruned_name" not in digest
+    assert root in calls
+    assert root / "leaf" not in calls

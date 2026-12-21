@@ -724,15 +724,16 @@ def main():
         fd = evidence_directory(args.output_dir)
         result = observe()
         save(fd, result)
-        return 0 if result["status"] == "OBSERVED" else 2
+        exit_status = 0 if result["status"] == "OBSERVED" else 2
     except Exception:  # noqa: BLE001 -- finite last-resort boundary; never print private exception data.
-        return 2
+        exit_status = 2
     finally:
         if fd is not None:
             try:
                 os.close(fd)
             except OSError:
-                return 2
+                exit_status = 2
+    return exit_status
 
 
 if __name__ == "__main__":
