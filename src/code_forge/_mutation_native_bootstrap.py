@@ -33,7 +33,7 @@ def _check_preimport(effective_ref) -> bool:
     if not isinstance(frozen, dict) or "fields" not in frozen:
         return False
     live = _readback_config()
-    if len(live) != 27 or live != frozen["fields"]:
+    if live != frozen["fields"]:
         return False
     rebuilt = dict(frozen)
     rebuilt["fields"] = live
@@ -300,7 +300,9 @@ def _run_child_command(*, descriptor, request_id, tail, effective_ref):
     from mutmut.core import MutmutProgrammaticFailException
 
     observed_mode = get_mutant_under_test()
-    dependency_depth = os.environ.get("MUTMUT_DEPENDENCY_DEPTH", "-1")
+    from code_forge._mutation_native_compat import _native_dependency_depth
+
+    dependency_depth = _native_dependency_depth()
     if (
         type(observed_mode) is not str
         or observed_mode != admitted["native_mode"]

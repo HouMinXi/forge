@@ -817,19 +817,27 @@ class GraphTriageRunner:
         ranked: list[dict] = []
         parallel = os.environ.get("FORGE_SEM_PARALLEL_IMPACT", "1") == "1"
         impacts: Iterable[tuple[tuple[str, str, Optional[str], int, int], dict]]
-        if not parallel or queried_count <= 1:
+        # One query can populate the cache before the other readers start. This
+        # is opt-in and does not infer freshness or serialize separate reviews.
+        seed = parallel and queried_count > 1 and os.environ.get("FORGE_SEM_SERIAL_FIRST") == "1"
+        first_impact = _query_target(targets[0]) if seed else None
+        if first_impact is not None and (first_impact.get("_status") or first_impact.get("_timed_out")):
+            impacts = [(targets[0], first_impact)]
+        elif not parallel or queried_count <= 1:
             # Keep the serial path lazy: the first failed lookup must prevent
             # any later sem query from starting.
             impacts = ((target, _query_target(target)) for target in targets)
         else:
-            limit = min(_SEM_IMPACT_WORKERS, queried_count)
-            queued = iter(enumerate(targets))
-            results: dict[int, dict] = {}
+            offset = int(seed)
+            limit = min(_SEM_IMPACT_WORKERS, queried_count - offset)
+            queued = iter(enumerate(targets[offset:], start=offset))
+            results: dict[int, dict] = {0: first_impact} if first_impact is not None else {}
             failures: dict[int, dict] = {}
             with ThreadPoolExecutor(max_workers=limit) as pool:
-                pending = {pool.submit(_query_target, targets[index]): index for index in range(limit)}
+                pending = {}
                 for _ in range(limit):
-                    next(queued)
+                    index, target = next(queued)
+                    pending[pool.submit(_query_target, target)] = index
 
                 while pending:
                     done, _ = wait(pending, return_when=FIRST_COMPLETED)

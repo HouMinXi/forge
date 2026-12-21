@@ -32,6 +32,16 @@ from typing import Any, NoReturn, cast
 UNSET = object()
 _NATIVE_PIN = "14a7230049a5c8abd90c2bb0f7438e30da6471f5"
 _CONFIG_SHA256 = "c9933b8da52e69604daf509ffb6f08904bdca408aefce3cfc3568c01ff6f1af7"
+_NATIVE_PIN_310 = "b533ee208f1c6e84e39f240e41c4d0d6b02ba002"
+_SOURCES_310 = {
+    "__main__.py": "fa4d8a2771274bd203c39a66453040e158b5c64e4fb1fcc6180073a6c973ad72",
+    "configuration.py": "fbeb6cde2c6894078a233f04b1228aa3e80e1925d9131b547010dbc6ac786221",
+    "mutation/trampoline.py": "4cde874fdaff0f765213f3546537e614eda58677b76397963bc1e68de59694e4",
+    "mutation/trampoline_templates.py": "f04173ac5b556efa288a5ae2e9ce3156c7ffcf5a3e7c8c46a16d4eb9dd00f010",
+    "runners/harness.py": "208c9bed6373c69daf51c4817c6e1902cf23edb92881186278ae55385a8af948",
+    "stats.py": "df6a273de2f4463c908af9f1d93af39096ef835341d00b8a489ec2d8398a725d",
+    "workers/isolation.py": "eade94aa5f4a2a70f2e2d89d9138a52f5dbda253decb499c846dd99035712393",
+}
 _SOURCE_NAMES = frozenset(
     (
         "configuration.py",
@@ -71,7 +81,7 @@ def measure_native_artifacts(python: Path, native_root: Path) -> dict:
     }
 
 
-def measure_native_installation(python: Path) -> dict:
+def _native_installation_root(python: Path) -> Path:
     """Find the supported venv layout without executing an interpreter outside its sandbox."""
     if not python.is_absolute() or python.parent.name != "bin":
         _refuse("artifact-mismatch", "interpreter is not an absolute venv entry")
@@ -84,7 +94,27 @@ def measure_native_installation(python: Path) -> dict:
     if len(candidates) != 1:
         _refuse("artifact-mismatch", "mutmut installation is missing or ambiguous")
     (native_root,) = candidates
-    return measure_native_artifacts(python, native_root)
+    return native_root
+
+
+def measure_native_installation(python: Path) -> dict:
+    native_root = _native_installation_root(python)
+    measured = measure_native_artifacts(python, native_root)
+    sources = measured["native_source_digests"]
+    if sources["configuration.py"] == _CONFIG_SHA256:
+        pin = _NATIVE_PIN
+    elif sources == _SOURCES_310 and _installed_mutmut_version(native_root) == "3.10.0":
+        pin = _NATIVE_PIN_310
+    else:
+        _refuse("artifact-mismatch", "unadmitted native mutmut installation")
+    return {**measured, "native_pin": pin}
+
+
+def _installed_mutmut_version(native_root: Path) -> str | None:
+    from importlib.metadata import distributions
+
+    versions = [dist.version for dist in distributions(path=[str(native_root.parent)], name="mutmut")]
+    return versions[0] if len(versions) == 1 else None
 
 
 def registered_owner_limits(
@@ -139,6 +169,11 @@ def verify_native_launch_artifacts(descriptor: Mapping, evidence: Path) -> None:
     for name, value in actual.items():
         if descriptor[name] != value:
             _refuse("artifact-mismatch", name)
+    if (
+        descriptor["native_pin"] == _NATIVE_PIN_310
+        and _installed_mutmut_version(Path(spec.origin).parent) != "3.10.0"
+    ):
+        _refuse("artifact-mismatch", "unexpected native distribution version")
     ref = descriptor["limits"]["owner_limits_ref"]
     path = evidence / _OWNER_LIMITS_NAME
     if ref["name"] != _OWNER_LIMITS_NAME or path.is_symlink() or not path.is_file():
@@ -287,6 +322,21 @@ _CONFIG_FIELDS = (
     | _ENUM_FIELDS.keys()
     | {"preload_modules_file"}
 )
+_NATIVE_310_EMPTY_ARRAYS = frozenset(
+    (
+        "disable_mutation_types",
+        "preload_modules",
+        "pytest_add_cli_args_clean_run",
+        "pytest_add_cli_args_stats_run",
+    )
+)
+_CONFIG_FIELDS_310 = _CONFIG_FIELDS | _NATIVE_310_EMPTY_ARRAYS | {"mutants_dir"}
+
+
+def _native_config_fields(vendor):
+    return _CONFIG_FIELDS_310 if "mutants_dir" in vendor.Config.__dataclass_fields__ else _CONFIG_FIELDS
+
+
 _SNAPSHOT_KEYS = frozenset(
     ("version", "native_pin", "phase", "project_root_id", "candidate_files", "selector", "fields")
 )
@@ -573,11 +623,16 @@ def _binding_inputs(
     for name in _IDENTITIES:
         if context[name] is not None or launcher == "registered":
             _text(context[name], reason)
-    if type(context["native_pin"]) is not str or context["native_pin"] != _NATIVE_PIN:
+    pin = context["native_pin"]
+    if type(pin) is not str or pin not in (_NATIVE_PIN, _NATIVE_PIN_310):
         _refuse(reason, "unadmitted native revision")
     sources = _closed(context["native_source_digests"], _SOURCE_NAMES, reason)
     for digest in sources.values():
         _digest(digest, reason)
+    if pin == _NATIVE_PIN_310 and sources != _SOURCES_310:
+        _refuse(reason, "3.10.0 source identities do not match the pinned release")
+    if pin == _NATIVE_PIN and sources["configuration.py"] == _SOURCES_310["configuration.py"]:
+        _refuse(reason, "3.10.0 cannot use the 3.8.0 revision")
     for name in ("implementation_digest", "interpreter_digest"):
         _digest(context[name], reason)
     for name in ("selected_config_ref", "effective_config_ref", "generation_ref"):
@@ -690,7 +745,7 @@ def validate_native_binding(binding: Mapping, *, roots: Mapping, phase_kind: str
     return copy.deepcopy(dict(binding))
 
 
-def _native_configuration() -> Any:
+def _native_configuration(*, expected_pin=None) -> Any:
     """Check the exact private implementation before relying on its schema."""
     vendor = importlib.import_module("mutmut.configuration")
     source = vendor.__file__
@@ -700,8 +755,22 @@ def _native_configuration() -> Any:
         raw = Path(source).read_bytes()
     except OSError as exc:
         raise ValueError("unsupported: native configuration source is unreadable") from exc
-    if hashlib.sha256(raw).hexdigest() != _CONFIG_SHA256:
+    digest = hashlib.sha256(raw).hexdigest()
+    if digest == _CONFIG_SHA256:
+        pin = _NATIVE_PIN
+    elif digest == _SOURCES_310["configuration.py"]:
+        pin = _NATIVE_PIN_310
+        root = Path(source).parent
+        if (
+            not sys.platform.startswith("linux")
+            or _installed_mutmut_version(root) != "3.10.0"
+            or any(_artifact_digest(root / name) != expected for name, expected in _SOURCES_310.items())
+        ):
+            _refuse("unsupported", "unadmitted 3.10.0 runtime")
+    else:
         _refuse("unsupported", "unadmitted native configuration source")
+    if expected_pin is not None and pin != expected_pin:
+        _refuse("config-mismatch", "runtime revision differs from descriptor")
     annotations = {
         **{name: "list[Path]" for name in _PATH_FIELDS},
         **{name: "list[str]" for name in _ARRAY_FIELDS},
@@ -712,13 +781,18 @@ def _native_configuration() -> Any:
         **_ENUM_FIELDS,
         "preload_modules_file": "str | None",
     }
+    expected_isolation = {"fork", "forkserver"}
+    if pin == _NATIVE_PIN_310:
+        annotations.update(dict.fromkeys(_NATIVE_310_EMPTY_ARRAYS, "list[str]"))
+        annotations["mutants_dir"] = "Path"
+        expected_isolation.add("spawn")
     try:
         actual = {field.name: field.type for field in fields(vendor.Config)}
     except TypeError as exc:
         raise ValueError("unsupported: unknown native Config dataclass") from exc
     if actual != annotations:
         _refuse("unsupported", "unknown native Config field schema")
-    if {item.value for item in vendor.ProcessIsolation} != {"fork", "forkserver"} or {
+    if {item.value for item in vendor.ProcessIsolation} != expected_isolation or {
         item.value for item in vendor.ForkServerWarmup
     } != {"collect", "import", "none"}:
         _refuse("unsupported", "unknown native Config enum schema")
@@ -924,6 +998,20 @@ def _expected_native_fields(selector: str, options: Mapping, vendor, *, replay=F
     expected["pytest_add_cli_args_test_selection"] = list(
         value("pytest_add_cli_args_test_selection")
     ) + list(value("tests_dir"))
+    if _native_config_fields(vendor) == _CONFIG_FIELDS_310:
+        if options.get("mutants_dir", "mutants") != "mutants" or any(
+            name in options
+            and not (selector == "pyproject" and type(options[name]) is list and not options[name])
+            for name in _NATIVE_310_EMPTY_ARRAYS
+        ):
+            _refuse(
+                "unsupported-setting",
+                "3.10.0 requires the default mutants directory and empty phase options",
+            )
+        if expected["process_isolation"] is vendor.ProcessIsolation.SPAWN:
+            _refuse("unsupported-setting", "spawn is outside the qualified Linux fork course")
+        expected.update({name: [] for name in _NATIVE_310_EMPTY_ARRAYS})
+        expected["mutants_dir"] = Path("mutants")
     if replay:
         return expected
     expected["also_copy"] = (
@@ -950,7 +1038,7 @@ def _join_captured_fields(config: object, selector: str, options: Mapping, vendo
     """Refuse a returned Config that the captured options and pinned defaults do not pin."""
     expected = _expected_native_fields(selector, options, vendor)
     config = cast(Any, config)
-    for name in _CONFIG_FIELDS:
+    for name in _native_config_fields(vendor):
         if not _typed_equal(getattr(config, name), expected[name]):
             _refuse("config-mismatch", f"native Config field {name} does not match captured options")
 
@@ -1020,13 +1108,22 @@ def _path_tag(path: Path, root: Path, reason: str) -> dict:
 
 
 def _project_config(config: object, vendor, root: Path, reason: str) -> dict:
-    if type(config) is not vendor.Config or set(vars(config)) != _CONFIG_FIELDS:
+    field_names = _native_config_fields(vendor)
+    if type(config) is not vendor.Config or set(vars(config)) != field_names:
         _refuse(reason, "actual native Config type or field inventory mismatch")
     result = {}
     config = cast(Any, config)
-    for name in sorted(_CONFIG_FIELDS):
+    for name in sorted(field_names):
         value = getattr(config, name)
-        if name in _PATH_FIELDS:
+        if name == "mutants_dir":
+            if not isinstance(value, Path) or value != Path("mutants"):
+                _refuse(reason, "native mutants_dir differs from the qualified relative directory")
+            result[name] = _path_tag(value, root, reason)
+        elif name in _NATIVE_310_EMPTY_ARRAYS:
+            if type(value) is not list or value:
+                _refuse(reason, "unadmitted 3.10.0 option is not an empty list")
+            result[name] = []
+        elif name in _PATH_FIELDS:
             if type(value) is not list:
                 _refuse(reason, "native Path array has an invalid type")
             result[name] = [_path_tag(item, root, reason) for item in value]
@@ -1051,6 +1148,12 @@ def _project_config(config: object, vendor, root: Path, reason: str) -> dict:
         elif name in _ENUM_FIELDS:
             if type(value) is not getattr(vendor, _ENUM_FIELDS[name]):
                 _refuse(reason, "native enum field is not the genuine enum type")
+            if (
+                field_names == _CONFIG_FIELDS_310
+                and name == "process_isolation"
+                and value.value == "spawn"
+            ):
+                _refuse(reason, "spawn is outside the qualified Linux fork course")
             result[name] = value.value
         elif name in _STRING_FIELDS:
             result[name] = _text(value, reason, empty=True)
@@ -1095,7 +1198,7 @@ def _snapshot(
     root = Path(descriptor["roots"]["project"]["absolute_path"])
     value = {
         "version": 1,
-        "native_pin": _NATIVE_PIN,
+        "native_pin": descriptor["native_pin"],
         "phase": phase,
         "project_root_id": descriptor["roots"]["project"]["custody_id"],
         "candidate_files": copy.deepcopy(dict(candidates)),
@@ -1126,10 +1229,12 @@ def select_requested_native_config(
         raise ValueError("config-mismatch: selector project root is unavailable") from exc
     if not correct_root:
         _refuse("config-mismatch", "selector argument, bound root and CWD differ")
-    vendor = _native_configuration()
+    vendor = _native_configuration(expected_pin=descriptor["native_pin"])
     candidates = tuple(_read_candidate(root / name) for name in ("pyproject.toml", "setup.cfg"))
     selector, options = _parsed_options(candidates)
     _check_disk_options(selector, options)
+    if descriptor["native_pin"] == _NATIVE_PIN_310:
+        _expected_native_fields(selector, options, vendor, replay=True)
     try:
         selected = vendor._load_config()
     except (ValueError, ConfigError, FileNotFoundError, OSError, UnicodeError, RecursionError) as exc:
@@ -1166,11 +1271,15 @@ def apply_requested_native_config(selected: object, *, requested_settings: Mappi
 def _decode_snapshot_fields(snapshot: Mapping, vendor, descriptor: Mapping) -> dict:
     """Validate wire types before reconstructing a temporary, uninstalled Config."""
     reason = "protocol-invalid"
-    values = _closed(snapshot["fields"], _CONFIG_FIELDS, reason)
+    values = _closed(snapshot["fields"], _native_config_fields(vendor), reason)
     root = Path(descriptor["roots"]["project"]["absolute_path"])
     decoded = {}
     for name, value in values.items():
-        if name in _PATH_FIELDS:
+        if name == "mutants_dir":
+            if not _typed_equal(value, {"form": "relative", "root": "project", "value": "mutants"}):
+                _refuse(reason, "unadmitted mutants_dir wire value")
+            decoded[name] = Path("mutants")
+        elif name in _PATH_FIELDS:
             if type(value) is not list:
                 _refuse(reason, "snapshot Path field is not an array")
             decoded[name] = []
@@ -1205,7 +1314,7 @@ def _selected_snapshot(value: object, vendor, descriptor: Mapping) -> Mapping:
     value = _closed(value, _SNAPSHOT_KEYS, reason)
     expected_header = {
         "version": 1,
-        "native_pin": _NATIVE_PIN,
+        "native_pin": descriptor["native_pin"],
         "phase": "selected",
         "project_root_id": descriptor["roots"]["project"]["custody_id"],
     }
@@ -1250,7 +1359,7 @@ def verify_effective_native_config(effective: object, *, selected: object, bindi
         _refuse(reason, "missing Config verification roots")
     checked = validate_native_binding(carrier, roots=descriptor["roots"], phase_kind="native")
     descriptor = checked["run_descriptor"]
-    vendor = _native_configuration()
+    vendor = _native_configuration(expected_pin=descriptor["native_pin"])
     snapshot = _selected_snapshot(binding["selected_snapshot"], vendor, descriptor)
     if vendor._config is not effective or effective is None:
         _refuse("config-mismatch", "retained effective Config is not the actual native cache")
@@ -1316,7 +1425,7 @@ def _field_readback_differs(live_value, frozen_value):
 
 
 def verify_config_chain(*, stage: str, snapshot: Mapping) -> Mapping:
-    """Reread config() and check identity, digest and all 27 fields."""
+    """Reread config() and check identity, digest and all pinned fields."""
     if stage not in ("preimport", "dispatch", "final"):
         raise ValueError(
             compatibility_diagnostic("protocol-invalid", context={"detail": "unknown stage"})
@@ -1331,7 +1440,7 @@ def verify_config_chain(*, stage: str, snapshot: Mapping) -> Mapping:
             compatibility_diagnostic("config-mismatch", context={"stage": stage, "check": "digest"})
         )
     fields = snapshot.get("fields", {})
-    if set(live) != set(fields) or len(live) != 27:
+    if set(live) != set(fields) or set(live) != _native_config_fields(_native_configuration()):
         raise ValueError(
             compatibility_diagnostic("config-mismatch", context={"stage": stage, "check": "fields"})
         )
@@ -1341,6 +1450,20 @@ def verify_config_chain(*, stage: str, snapshot: Mapping) -> Mapping:
                 compatibility_diagnostic("config-mismatch", context={"stage": stage, "field": name})
             )
     return {"stage": stage, "fields": len(live)}
+
+
+def _native_dependency_depth(*, recheck=False) -> str | None:
+    """Bind the environment sent to children and the actual 3.10.0 process-local state."""
+    depth = os.environ.get("MUTMUT_DEPENDENCY_DEPTH", "-1")
+    if _native_config_fields(_native_configuration()) == _CONFIG_FIELDS_310:
+        from mutmut.mutation.trampoline import get_dependency_tracking_depth
+
+        observed = get_dependency_tracking_depth()
+        if type(observed) is not int or str(observed) != depth:
+            return None
+    elif recheck:
+        return "-1"  # The legacy course only checked startup.
+    return depth
 
 
 def _child_native_hits(namespace):
@@ -1376,6 +1499,8 @@ def finalize_child_record(*, runtime: Mapping, outcome: Mapping) -> Mapping:
         retained = runtime["config"]
         if retained is None or vendor._config is not retained or vendor.config() is not retained:
             _refuse("config-mismatch", "final Config identity changed")
+        if _native_dependency_depth(recheck=True) != "-1":
+            _refuse("native-mode-mismatch", "final dependency depth")
         effective_digest = _observe_course_config(request)
         record = _serializable(
             {
@@ -2137,6 +2262,11 @@ def verify_baseline_launch_artifacts(descriptor, evidence, slot):
     measured = measure_native_artifacts(Path(sys.executable), Path(spec.origin).parent)
     if any(descriptor[key] != value for key, value in measured.items()):
         _refuse("artifact-mismatch", "baseline interpreter or source identity")
+    if (
+        descriptor["native_pin"] == _NATIVE_PIN_310
+        and _installed_mutmut_version(Path(spec.origin).parent) != "3.10.0"
+    ):
+        _refuse("artifact-mismatch", "unexpected baseline distribution version")
     budget = _read_course_ref(
         evidence,
         descriptor["limits"]["owner_limits_ref"],
@@ -2250,7 +2380,7 @@ def issue_baseline(
             **(identities or {}),
             **measured,
             "run_id": run_id,
-            "native_pin": _NATIVE_PIN,
+            "native_pin": measured.get("native_pin", _NATIVE_PIN),
             "selected_config_ref": None,
             "effective_config_ref": None,
             "generation_ref": None,
@@ -3627,7 +3757,7 @@ def _load_course_config(evidence, request):
     effective = _read_course_ref(
         evidence, admission["effective_ref"], name="config-effective-child-000000.json", cap=262144
     )
-    vendor = _native_configuration()
+    vendor = _native_configuration(expected_pin=run["native_pin"])
     _selected_snapshot(selected, vendor, run)
     selector, options = _parsed_options(_read_config_candidates(evidence, selected))
     _check_disk_options(selector, options)
@@ -3635,7 +3765,12 @@ def _load_course_config(evidence, request):
         _refuse("config-mismatch", "raw config precedence differs from selected snapshot")
     pinned_fields = _expected_native_fields(selector, options, vendor, replay=True)
     for field, value in pinned_fields.items():
-        wire_value = value.value if field in _ENUM_FIELDS else value
+        if field == "mutants_dir":
+            wire_value = _path_tag(
+                value, Path(run["roots"]["project"]["absolute_path"]), "config-mismatch"
+            )
+        else:
+            wire_value = value.value if field in _ENUM_FIELDS else value
         if not _typed_equal(wire_value, selected["fields"][field]):
             _refuse("config-mismatch", "raw config values differ from selected snapshot")
     expected = copy.deepcopy(selected)
@@ -3997,7 +4132,11 @@ def compat_wrap_in_trampoline(mutants_dict, is_classmethod=False):
             if original.__code__.co_name != original_name:
                 _refuse("unknown-function", "original body is not bound to the original slot")
             mode = get_mutant_under_test()
-            if type(mode) is not str or mode != request["native_mode"]:
+            if (
+                type(mode) is not str
+                or mode != request["native_mode"]
+                or _native_dependency_depth(recheck=True) != "-1"
+            ):
                 _refuse("native-mode-mismatch", "dispatch")
             check = {"function_name": canonical, "observed_mode": mode, "body_index": None}
             checks.append(check)
@@ -4226,7 +4365,8 @@ def _verify_native_child_course(*, descriptor, evidence_root: Path) -> dict:
         if (
             not isinstance(req.get("effective_ref"), dict)
             or not isinstance(receipt.get("config_readback"), dict)
-            or len(receipt["config_readback"]) != 27
+            or set(receipt["config_readback"])
+            != (_CONFIG_FIELDS_310 if run["native_pin"] == _NATIVE_PIN_310 else _CONFIG_FIELDS)
             or not _typed_equal(receipt["config_readback"], req["effective_ref"]["snapshot"]["fields"])
             or hashlib.sha256(_json_bytes({"fields": receipt["config_readback"]}) + b"\n").hexdigest()
             != req["effective_ref"]["digest"]
@@ -5985,7 +6125,7 @@ def _registered_request_mappings(evidence, binding, claimed):
         raise ValueError(compatibility_diagnostic("missing-child-lease", context={}))
     lease, child_ref = child
     snapshot = {"fields": json.loads(_json_bytes(_readback_config()))}
-    if len(snapshot["fields"]) != 27:
+    if set(snapshot["fields"]) != _native_config_fields(_native_configuration()):
         raise ValueError(
             compatibility_diagnostic("config-mismatch", context={"stage": "parent-snapshot"})
         )
