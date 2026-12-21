@@ -12739,6 +12739,7 @@
     "tests/test_graph_triage_concurrent_impact.py::test_concurrent_impact_preserves_deterministic_order_and_bounds_workers[explicit]",
     "tests/test_graph_triage_concurrent_impact.py::test_later_failure_stops_refill_while_first_query_is_blocked[fanout]",
     "tests/test_graph_triage_concurrent_impact.py::test_later_failure_stops_refill_while_first_query_is_blocked[serial-first]",
+    "tests/test_graph_triage_concurrent_impact.py::test_serial_first_impact_scheduling[default-seed]",
     "tests/test_graph_triage_concurrent_impact.py::test_serial_first_impact_scheduling[seed-fails]",
     "tests/test_graph_triage_concurrent_impact.py::test_serial_first_impact_scheduling[seed-then-fanout]",
     "tests/test_graph_triage_concurrent_impact.py::test_serial_first_impact_scheduling[serial-override]",
