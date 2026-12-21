@@ -21,7 +21,7 @@ import hashlib
 import os
 import stat
 import sys
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Optional
 
 import yaml
@@ -865,7 +865,18 @@ def _load_same_repo_exclude_dirs(cwd: Path) -> frozenset[Path]:
 
 
 def _matches_excluded_rel_dir(rel_path: Path, exclude_rel_dirs: frozenset[Path]) -> bool:
-    if not rel_path.parts:
+    parts = rel_path.parts
+    if not parts:
+        return False
+    # Compare whole POSIX components for small exclusion sets instead of
+    # allocating a Path per ancestor. Keep the ancestor walk for larger
+    # sets and preserve pathlib's case-folding on Windows.
+    if len(exclude_rel_dirs) <= len(parts) and isinstance(rel_path, PurePosixPath):
+        for excluded in exclude_rel_dirs:
+            if isinstance(excluded, PurePosixPath):
+                prefix = excluded.parts
+                if prefix and parts[: len(prefix)] == prefix:
+                    return True
         return False
     if rel_path in exclude_rel_dirs:
         return True
