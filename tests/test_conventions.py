@@ -12,7 +12,7 @@ import errno
 import os
 import stat
 import sys
-from pathlib import Path
+from pathlib import Path, PurePosixPath, PureWindowsPath
 
 import pytest
 
@@ -1538,6 +1538,31 @@ class TestSameRepoExcludeDirs:
         assert scandir_hits == []
         assert not any(p == Path(".worktrees") or Path(".worktrees") in p.parents for p in walk_visited)
         assert Path("tests/fixtures/.worktrees") in walk_visited
+
+    def test_exclusion_component_match_preserves_pathlib_semantics(self):
+        from code_forge.conventions import _matches_excluded_rel_dir
+
+        for path_type in (PurePosixPath, PureWindowsPath):
+            for raw in (
+                ".",
+                "src",
+                "src/generated",
+                "src/generated/child",
+                "src/generatedly/child",
+                "src/SUB/generated/child",
+                "SRC/GENERATED/child",
+                "Sib/generated/child",
+            ):
+                path = path_type(raw)
+                for dirs in (
+                    [],
+                    ["src/generated"],
+                    [".", "src/generated"],
+                    ["src/generated", "a", "b", "c", "d", "e"],
+                ):
+                    excluded = frozenset(map(path_type, dirs))
+                    expected = any(p.parts and p in excluded for p in (path, *path.parents))
+                    assert _matches_excluded_rel_dir(path, excluded) == expected
 
     def test_src_layout_prunes_repo_relative_subpath_without_traversal(self, tmp_path, monkeypatch):
         (tmp_path / "src" / "core").mkdir(parents=True)
