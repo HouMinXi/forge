@@ -817,9 +817,9 @@ class GraphTriageRunner:
         ranked: list[dict] = []
         parallel = os.environ.get("FORGE_SEM_PARALLEL_IMPACT", "1") == "1"
         impacts: Iterable[tuple[tuple[str, str, Optional[str], int, int], dict]]
-        # Start one query first to avoid redundant cold builds. The caller can
-        # restore immediate fanout for known warm caches without any cache guess.
-        seed = parallel and queried_count > 1 and os.environ.get("FORGE_SEM_SERIAL_FIRST", "1") == "1"
+        # One query can populate the cache before the other readers start. This
+        # is opt-in and does not infer freshness or serialize separate reviews.
+        seed = parallel and queried_count > 1 and os.environ.get("FORGE_SEM_SERIAL_FIRST") == "1"
         first_impact = _query_target(targets[0]) if seed else None
         if first_impact is not None and (first_impact.get("_status") or first_impact.get("_timed_out")):
             impacts = [(targets[0], first_impact)]

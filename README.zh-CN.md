@@ -205,7 +205,7 @@ Forge 在评审前生成初稿，评审后再把解释与本次发现关联。�
 
 | 开关 | 默认值与使用方式 |
 | --- | --- |
-| `FORGE_SEM_SERIAL_FIRST` | `1`：有多个 sem 影响查询时，先完成首查，再并发后续查询。稳定热缓存可设 `0`，直接并发首批。 |
+| `FORGE_SEM_SERIAL_FIRST` | 默认关闭（`0`），首批直接并发。确定缓存是冷的时，可设 `1`，先完成首查再并发后续查询。 |
 | `FORGE_SEM_PARALLEL_IMPACT` | `1`：每次评审最多四路。设 `0` 则全串行，优先于首查串行。 |
 | `FORGE_L1_GROUP_CONCURRENCY` | `1`：分组 API 最多并跑两组。设 `0` 关闭跨组并发；`FORGE_L1_SERIAL=1` 优先强制 L1 串行。不改变 CLI 分组。 |
 | `--l2-clean-round-snapshot-reuse` | 默认关闭。仅复用同一次运行内符合条件的变异证据，每轮仍重判台账。只在测试输入受控时显式传入；去掉参数即关闭。 |
@@ -218,7 +218,8 @@ Forge 在评审前生成初稿，评审后再把解释与本次发现关联。�
 ```sh
 . ~/.config/code-forge/performance.env
 code-forge review
-FORGE_SEM_SERIAL_FIRST=0 code-forge review       # 热缓存直接并发
+FORGE_SEM_SERIAL_FIRST=1 code-forge review       # 已知冷缓存：首查串行
+FORGE_SEM_SERIAL_FIRST=0 code-forge review       # 首批直接并发（默认）
 FORGE_SEM_PARALLEL_IMPACT=0 code-forge review   # 全串行
 ```
 

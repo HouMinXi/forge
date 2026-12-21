@@ -33,7 +33,6 @@ def test_concurrent_impact_preserves_deterministic_order_and_bounds_workers(
         monkeypatch.delenv("FORGE_SEM_PARALLEL_IMPACT", raising=False)
     else:
         monkeypatch.setenv("FORGE_SEM_PARALLEL_IMPACT", flag)
-    monkeypatch.setenv("FORGE_SEM_SERIAL_FIRST", "0")
     assert _SEM_IMPACT_WORKERS == 4
 
     entities = [
@@ -264,18 +263,15 @@ def test_serial_override_stops_at_first_failure(
 
 
 @pytest.mark.parametrize(
-    ("parallel", "first_fails", "seed"),
-    [("1", False, None), ("1", False, "1"), ("1", True, "1"), ("0", True, None)],
-    ids=["default-seed", "seed-then-fanout", "seed-fails", "serial-override"],
+    ("parallel", "first_fails"),
+    [("1", False), ("1", True), ("0", True)],
+    ids=["seed-then-fanout", "seed-fails", "serial-override"],
 )
 def test_serial_first_impact_scheduling(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, parallel: str, first_fails: bool, seed: str | None
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, parallel: str, first_fails: bool
 ) -> None:
     monkeypatch.setenv("FORGE_SEM_PARALLEL_IMPACT", parallel)
-    if seed is None:
-        monkeypatch.delenv("FORGE_SEM_SERIAL_FIRST", raising=False)
-    else:
-        monkeypatch.setenv("FORGE_SEM_SERIAL_FIRST", seed)
+    monkeypatch.setenv("FORGE_SEM_SERIAL_FIRST", "1")
     entities = [
         {
             "entityId": f"src/m.ts::function::fn{i}",

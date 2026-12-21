@@ -233,7 +233,7 @@ they do not change the shared 1.0 contract:
 
 | Option | Default and when to change it |
 | --- | --- |
-| `FORGE_SEM_SERIAL_FIRST` | `1`: for multiple `sem` impact targets, complete the first lookup before starting the others. Set `0` to start the first batch together, especially for reliably warm caches. |
+| `FORGE_SEM_SERIAL_FIRST` | Off (`0`): the first batch starts together. Set `1` to complete the first lookup before starting the others when you know the cache is cold. |
 | `FORGE_SEM_PARALLEL_IMPACT` | `1`: at most four concurrent lookups per review. Set `0` to run every lookup serially; this overrides serial-first. |
 | `FORGE_L1_GROUP_CONCURRENCY` | `1`: grouped API reviews may run up to two groups concurrently. Set `0` to disable group overlap; `FORGE_L1_SERIAL=1` forces serial L1 passes and takes precedence. Does not change CLI grouping. |
 | `--l2-clean-round-snapshot-reuse` | Off unless passed to `code-forge review`. Reuses eligible mutation evidence within the same run and reapplies the current ledger. Use only with controlled test inputs; omit the flag to run without reuse. |
@@ -248,7 +248,8 @@ Forge does not automatically load this file or treat these settings as backend Y
 ```sh
 . ~/.config/code-forge/performance.env
 code-forge review
-FORGE_SEM_SERIAL_FIRST=0 code-forge review       # warm cache: immediate fanout
+FORGE_SEM_SERIAL_FIRST=1 code-forge review       # known cold cache: first lookup first
+FORGE_SEM_SERIAL_FIRST=0 code-forge review       # immediate fanout (default)
 FORGE_SEM_PARALLEL_IMPACT=0 code-forge review   # all lookups serial
 ```
 
