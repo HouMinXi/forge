@@ -119,16 +119,20 @@ def enumerate_worktree_closure_paths(
     return sorted(rel for rel in rel_set if not _is_excluded_runtime_artifact(rel))
 
 
-def _read_worktree_file(root: Path, rel: str) -> tuple[int, bytes] | None:
-    """Read an admitted file without following symlinks at any path component."""
-    parts = _validate_rel_parts(rel)
+def _open_worktree_root(root: Path) -> int:
+    return os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+
+
+def _read_worktree_file_at(root_fd: int, parts: list[str]) -> tuple[int, bytes] | None:
+    """Read from a pinned root, opening each child directory without following links."""
     flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
-    fd = os.open(root, flags)
+    fd = root_fd
     try:
         try:
             for part in parts[:-1]:
                 successor = os.open(part, flags, dir_fd=fd)
-                os.close(fd)
+                if fd != root_fd:
+                    os.close(fd)
                 fd = successor
             file_fd = os.open(parts[-1], os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=fd)
         except FileNotFoundError:
@@ -142,22 +146,44 @@ def _read_worktree_file(root: Path, rel: str) -> tuple[int, bytes] | None:
                 raise ValueError("working tree file changed while reading")
         return stat.S_IMODE(info.st_mode), data
     finally:
+        if fd != root_fd:
+            os.close(fd)
+
+
+def _read_worktree_file(root: Path, rel: str) -> tuple[int, bytes] | None:
+    """Read one admitted file without following symlinks."""
+    parts = _validate_rel_parts(rel)
+    fd = _open_worktree_root(root)
+    try:
+        return _read_worktree_file_at(fd, parts)
+    finally:
         os.close(fd)
 
 
 def _worktree_manifest_digest(root: Path, rel_paths: list[str]) -> tuple[str, int] | None:
     """Canonical digest shared by the live closure and its materialized copy."""
+    paths = sorted(set(rel_paths))
     records = []
-    try:
-        for rel in sorted(set(rel_paths)):
-            entry = _read_worktree_file(root, rel)
-            if entry is None:
-                records.append(("missing", rel))
-            else:
-                mode, data = entry
-                records.append(("file", rel, mode, len(data), hashlib.sha256(data).hexdigest()))
-    except (OSError, ValueError):
-        return None
+    if paths:
+        try:
+            root_fd = _open_worktree_root(root)
+            try:
+                root_generation = _file_generation(os.fstat(root_fd))
+                for rel in paths:
+                    entry = _read_worktree_file_at(root_fd, _validate_rel_parts(rel))
+                    if entry is None:
+                        records.append(("missing", rel))
+                    else:
+                        mode, data = entry
+                        records.append(("file", rel, mode, len(data), hashlib.sha256(data).hexdigest()))
+                # A renamed/replaced root must not authorize reuse of the tree
+                # kept alive by our descriptor. Atime alone is not a change.
+                if _file_generation(root.lstat()) != root_generation:
+                    return None
+            finally:
+                os.close(root_fd)
+        except (OSError, ValueError):
+            return None
     serialized = json.dumps(records, separators=(",", ":"), ensure_ascii=True)
     return hashlib.sha256(serialized.encode()).hexdigest(), len(records)
 
