@@ -3069,18 +3069,30 @@ class StateMachine:
         from .review_send_admission import admission_lane, capture_admission
 
         binding = capture_admission()
+        pipeline = None
+        completed = False
         try:
             if binding is None:
                 return self._run_l1_phase_body(audit_round)
             binding.controller.begin_review()
-            with admission_lane("review"):
-                return self._run_l1_phase_body(audit_round)
+            from .review_pipeline import make_pipeline, pipeline_context
+
+            pipeline = make_pipeline(
+                self.l1_provider, self.falsifier, _falsify_workers(sys.maxsize, self.falsifier), self.invocation_audit
+            )
+            with admission_lane("review"), pipeline_context(pipeline):
+                result = self._run_l1_phase_body(audit_round)
+            completed = True
+            return result
         except BaseException as primary:  # noqa: BLE001 - main-thread escaping identity
             if binding is not None:
                 binding.controller.cancel()
             if audit_round is not None:
                 audit_round.note_escape(primary)
             raise
+        finally:
+            if pipeline is not None:
+                pipeline.close(aborted=not completed)
 
     def _run_l1_phase_body(self, audit_round=None) -> tuple[list[StateFinding], list[dict]]:
         """STATE-08 L1 detect phase. Runs AFTER L0 autofix in LOCAL mode.
@@ -3111,21 +3123,27 @@ class StateMachine:
         from .l1_adjudication import adjudicate_candidates
 
         from .review_send_admission import admission_lane, capture_admission
+        from .review_pipeline import current_pipeline
 
         binding = capture_admission()
+        pipeline = current_pipeline()
+        if pipeline is not None:
+            pipeline.finish_acquisition()
         if binding is not None:
             binding.controller.finish_review()
+        use_pipeline = pipeline is not None and pipeline.prepare(l1_candidates)
         with admission_lane("falsify"):
             batch = adjudicate_candidates(
                 l1_candidates,
                 self.falsifier,
                 review_diff=self.resolved_review.git_diff,
                 cwd=self.cwd,
-                workers=_falsify_workers(len(l1_candidates), self.falsifier),
+                workers=1 if use_pipeline else _falsify_workers(len(l1_candidates), self.falsifier),
                 audit_round=audit_round,
                 protocol_findings=self._falsify_protocol_findings,
                 failed_findings=self._falsify_failed_findings,
                 infra_errors=self._state.infra_errors,
+                verdict_override=pipeline.verdict if use_pipeline else None,
             )
         self._check_falsify_can_still_converge(batch.infra_failures)
         self._check_evidence_can_still_converge(batch.evidence_incomplete)

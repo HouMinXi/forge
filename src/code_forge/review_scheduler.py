@@ -29,6 +29,7 @@ def run_ordered_window(
     cancel_admissions: Callable[[], object],
     seal: Callable[[], None],
     thread_name_prefix: str,
+    on_fatal_observed: Callable[[], None] | None = None,
 ) -> None:
     """Run a bounded prefix window and fold results on the coordinator thread.
 
@@ -63,6 +64,13 @@ def run_ordered_window(
     next_to_submit = 0
     folded_cursor = 0
     stop_latch = False
+    fatal_notified = False
+
+    def notify_fatal():
+        nonlocal fatal_notified
+        if not fatal_notified and on_fatal_observed is not None:
+            fatal_notified = True
+            on_fatal_observed()
 
     def replenish() -> None:
         nonlocal inflight_count, next_to_submit, stop_latch
@@ -93,6 +101,7 @@ def run_ordered_window(
             outcomes[index] = (kind, payload)
             if kind == "err":
                 stop_latch = True
+                notify_fatal()
 
             while folded_cursor in outcomes:
                 o_kind, o_payload = outcomes[folded_cursor]
@@ -104,6 +113,14 @@ def run_ordered_window(
                 if stop_admission():
                     stop_latch = True
             replenish()
+    except BaseException:
+        # A fold/preflight error or SIGINT is also a fatal observation. Fence
+        # speculative admissions before the caller's send gate/lease cleanup.
+        try:
+            notify_fatal()
+        except BaseException:  # noqa: BLE001, S110 - preserve the active escape
+            pass
+        raise
     finally:
         cancel_admissions()
         cancel_flag.set()

@@ -40,6 +40,7 @@ def adjudicate_candidates(
     protocol_findings: list[StateFinding],
     failed_findings: list[StateFinding],
     infra_errors: list[str],
+    verdict_override=None,
 ) -> AdjudicationBatch:
     """Adjudicate a frozen, ordered admission batch; leave convergence to the caller."""
     l1_findings: list[StateFinding] = []
@@ -71,8 +72,12 @@ def adjudicate_candidates(
         progress.emit("falsify %d/%d: %s:%s (%s)" % (i, total, f.file, f.line_range, f.fingerprint))
         t_falsify = time.monotonic()
         try:
-            returned = falsifier.falsify(
-                f, **({"host_audit": audit_scope} if audit_scope is not None else {})
+            returned = (
+                verdict_override(f)
+                if verdict_override is not None
+                else falsifier.falsify(
+                    f, **({"host_audit": audit_scope} if audit_scope is not None else {})
+                )
             )
             from .verify import bound_excerpt_disposition, finding_excerpt_binding
 

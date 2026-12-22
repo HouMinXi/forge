@@ -1,0 +1,351 @@
+# SPDX-License-Identifier: Apache-2.0
+# ruff: noqa: F811 - imported pytest fixture is intentionally shared by name
+"""Native grouped L1 -> protected early raw verdict -> ordinary adjudicator."""
+
+from __future__ import annotations
+
+from collections import Counter
+from dataclasses import asdict
+from pathlib import Path
+import re
+import threading
+
+import pytest
+
+from code_forge import factories, llm_invoke as invoke
+from code_forge.baseline import ResolvedReview
+from code_forge.falsify_real import RealFalsifier
+from code_forge.review_send_admission import ReviewProtection, ReviewSendLimits, review_send_admission
+from tests.test_grouped_api_concurrency import _c_file_diff
+from tests.test_review_send_admission import server, wait_for  # noqa: F401
+from tests.test_runtime_machine import _make_sm
+
+VERDICT = {"verdict": "DISMISSED", "reasoning": "fixed fixture verdict"}
+
+
+def _limits(*, early=True, sends=16, review_sends=12, spec=3, review_bytes=800_000):
+    return ReviewSendLimits(
+        max_inflight=6,
+        max_sends=sends,
+        max_output_tokens=128 * sends,
+        max_request_bytes=1_000_000,
+        deadline_s=20,
+        max_speculative_sends=spec if early else 0,
+        review_protection=ReviewProtection(review_sends, 128 * review_sends, review_bytes),
+        speculative_pipeline=early,
+    )
+
+
+def _workspace(root, backend, *, duplicate=False, max_attempts=1):
+    root.mkdir(exist_ok=True)
+    files = ["alpha.c", "beta.c", "gamma.c", "delta.c"]
+    if duplicate:
+        files[1] = files[0]
+    lines = {f: (f"int {f.split('.')[0]}(int x) {{", "    return x + 1; }") for f in files}
+    diffs = {f: _c_file_diff(f, *lines[f]) for f in lines}
+    for f, ls in lines.items():
+        (root / f).write_text("\n".join(ls) + "\n")
+    specs = [
+        {
+            "name": f"g{i}",
+            "resolved": ResolvedReview([Path(f)], None, diffs[f], "git"),
+            "post_image": "\n".join(lines[f]),
+            "split_context": f"pipeline-fixture:g{i}",
+        }
+        for i, f in enumerate(files)
+    ]
+    sm = _make_sm(root, git_diff="".join(diffs.values()))
+    sm.l1_provider = factories.build_grouped_l1_provider(
+        "auto", specs, backend=backend, max_attempts=max_attempts, initial_delay_s=0
+    )
+    sm.falsifier = RealFalsifier(backend=backend, diff_text="".join(diffs.values()))
+    return sm, files, lines
+
+
+def _is_falsify(prompt):
+    return prompt.startswith("You are a code review verifier.")
+
+
+def _group(prompt):
+    return int(re.search(r"pipeline-fixture:g([0-3])", prompt).group(1))
+
+
+def _response(prompt, files, lines, *, tail_clean=False, dense=False):
+    i = _group(prompt)
+    f = files[i]
+    findings = []
+    if "structural code reviewer" in prompt and not (tail_clean and i == 3):
+        findings = [
+            {
+                "file": f,
+                "line": 2,
+                "severity": "P2",
+                "description": "synthetic fixture",
+                "excerpt": lines[f][1],
+            }
+        ]
+    if dense and findings:
+        findings.append(
+            {
+                "file": f,
+                "line": 1,
+                "severity": "P2",
+                "description": "second synthetic fixture",
+                "excerpt": lines[f][0],
+            }
+        )
+    return {
+        "findings": findings,
+        "code_excerpts": [{"file": f, "start_line": 1, "end_line": 2, "content": "\n".join(lines[f])}],
+    }
+
+
+@pytest.mark.parametrize("duplicate", [False, True])
+@pytest.mark.parametrize("mode", ["dismissed", "confirmed", "protocol"])
+def test_native_pipeline_finishes_prefix_while_last_group_is_live_and_preserves_order(
+    server,
+    tmp_path,
+    duplicate,
+    mode,  # noqa: F811
+):  # noqa: F811
+    def arm(early):
+        first_f = threading.Event()
+        tail_returned = threading.Event()
+        early_at_wire = []
+
+        def respond(prompt, _):
+            if _is_falsify(prompt):
+                early_at_wire.append(not tail_returned.is_set())
+                first_f.set()
+                if mode == "confirmed":
+                    return 200, {"verdict": "CONFIRMED", "reasoning": "fixture control flow"}
+                if mode == "protocol" and "File: alpha.c" in prompt:
+                    return 200, {"verdict": "FIXED", "reasoning": "invalid verdict fixture"}
+                return 200, VERDICT
+            if _group(prompt) == 3:
+                if early:
+                    assert first_f.wait(5), "no early request before tail release"
+                tail_returned.set()
+            return 200, _response(prompt, files, lines)
+
+        with server(respond) as (be, wire), review_send_admission(_limits(early=early)) as ctl:
+            sm, files, lines = _workspace(tmp_path / str(early), be, duplicate=duplicate)
+            findings, excerpts = sm._run_l1_phase()
+            snap = ctl.snapshot()
+            assert snap["entered_by_lane"] == {"review": 12, "falsify": 3 if duplicate else 4}
+            assert snap["active"] == 0 and snap["reserved"] == snap["settled"] == len(wire)
+            assert snap["peak_active"] <= 6
+            assert 1 <= snap["speculative_reserved"] <= 3 if early else snap["speculative_reserved"] == 0
+            assert any(early_at_wire) is early
+            assert snap["speculative_entered"] <= snap["speculative_reserved"]
+            assert (snap["speculative_entered"] > 0) is early
+            return (
+                Counter(wire),
+                [asdict(f) for f in findings],
+                excerpts,
+                sm._state.infra_errors,
+                [f.id for f in sm._falsify_protocol_findings],
+                [f.id for f in sm._falsify_failed_findings],
+                (sm._round_input_tokens, sm._round_output_tokens, sm._round_cached_tokens),
+            )
+
+    assert arm(False) == arm(True)
+
+
+def test_protection_defers_untouched_candidate_without_replay(server, tmp_path):  # noqa: F811
+    def respond(prompt, _):
+        if _is_falsify(prompt):
+            return 200, VERDICT
+        if _group(prompt) == 3:
+            wait_for(lambda: ctl.snapshot()["deferred_before_reservation"] > 0)
+        return 200, _response(prompt, files, lines)
+
+    with server(respond) as (be, wire), review_send_admission(_limits(review_bytes=999_999)) as ctl:
+        sm, files, lines = _workspace(tmp_path, be)
+        findings, _ = sm._run_l1_phase()
+        assert len(findings) == 4
+        snap = ctl.snapshot()
+        assert snap["entered_by_lane"] == {"review": 12, "falsify": 4}
+        assert snap["speculative_reserved"] == 0
+        assert snap["deferred_before_reservation"] >= 1
+        assert all(not _is_falsify(x[0]) for x in wire[:12])
+
+
+def test_early_retry_waits_for_barrier_without_replaying_logical_call(server, tmp_path, monkeypatch):  # noqa: F811
+    monkeypatch.setattr(invoke, "_retry_delay_s", lambda *_: 0)
+    first = threading.Event()
+    f_calls = []
+
+    def respond(prompt, _):
+        if _is_falsify(prompt):
+            f_calls.append(prompt)
+            if len(f_calls) == 1:
+                first.set()
+                return 503, {"error": "retry fixture"}
+            return 200, VERDICT
+        if _group(prompt) == 3:
+            assert first.wait(5)
+            wait_for(lambda: ctl.snapshot()["waiting_by_lane"]["falsify"] > 0)
+        return 200, _response(prompt, files, lines)
+
+    with server(respond) as (be, wire), review_send_admission(_limits(sends=17, spec=1)) as ctl:
+        sm, files, lines = _workspace(tmp_path, be)
+        findings, _ = sm._run_l1_phase()
+        assert len(findings) == 4
+        snap = ctl.snapshot()
+        assert snap["speculative_reserved"] == 1
+        assert snap["entered_by_lane"] == {"review": 12, "falsify": 5}
+        assert snap["reserved"] == snap["settled"] == len(wire) == 17
+        assert sorted(Counter(f_calls).values()) == [1, 1, 1, 2]
+
+
+def test_review_retry_consumes_its_protected_partition_after_early_sends(server, tmp_path, monkeypatch):  # noqa: F811
+    monkeypatch.setattr(invoke, "_retry_delay_s", lambda *_: 0)
+    first = threading.Event()
+    qodo_retries = []
+
+    def respond(prompt, _):
+        if _is_falsify(prompt):
+            first.set()
+            return 200, VERDICT
+        if _group(prompt) == 3:
+            assert first.wait(5)
+            if "structural code reviewer" in prompt:
+                qodo_retries.append(prompt)
+                if len(qodo_retries) == 1:
+                    return 503, {"error": "retry fixture"}
+        return 200, _response(prompt, files, lines, tail_clean=True)
+
+    with server(respond) as (be, wire), review_send_admission(_limits(sends=16, review_sends=13)) as ctl:
+        sm, files, lines = _workspace(tmp_path, be, max_attempts=2)
+        findings, _ = sm._run_l1_phase()
+        assert len(findings) == 3
+        snap = ctl.snapshot()
+        assert snap["entered_by_lane"] == {"review": 13, "falsify": 3}
+        assert 1 <= snap["speculative_reserved"] <= 3
+        assert snap["reserved"] == snap["settled"] == len(wire) == 16
+        assert len(qodo_retries) == 2 and qodo_retries[0] == qodo_retries[1]
+
+
+@pytest.mark.parametrize("out_of_order", [False, True])
+def test_fatal_group_never_publishes_early_verdict_or_dispatches_after_observation(
+    server,
+    tmp_path,
+    monkeypatch,
+    out_of_order,  # noqa: F811
+):  # noqa: F811
+    first = threading.Event()
+    fatal_seen = threading.Event()
+    fatal = RuntimeError("fixture fatal acquisition")
+    native = factories.build_l1_provider
+
+    def wrap(*args, **kwargs):
+        result = native(*args, **kwargs)
+        if kwargs.get("split_context") == "pipeline-fixture:g3":
+            body = result._body
+
+            def fail(call):
+                body(call)
+                raise fatal
+
+            result._body = fail
+        return result
+
+    monkeypatch.setattr(factories, "build_l1_provider", wrap)
+
+    def respond(prompt, _):
+        if _is_falsify(prompt):
+            first.set()
+            return 200, VERDICT
+        i = _group(prompt)
+        if out_of_order and i == 2:
+            assert fatal_seen.wait(5)
+        if not out_of_order and i == 3:
+            assert first.wait(5)
+        return 200, _response(prompt, files, lines)
+
+    with server(respond) as (be, wire), review_send_admission(_limits()) as ctl:
+        native_abort = ctl.abort_speculation
+
+        def abort():
+            native_abort()
+            fatal_seen.set()
+
+        monkeypatch.setattr(ctl, "abort_speculation", abort)
+        sm, files, lines = _workspace(tmp_path, be)
+        with pytest.raises(RuntimeError) as exc:
+            sm._run_l1_phase()
+        assert exc.value is fatal and fatal_seen.is_set()
+        wait_for(
+            lambda: ctl.snapshot()["active"] == 0 and not any(ctl.snapshot()["waiting_by_lane"].values())
+        )
+        snap = ctl.snapshot()
+        assert snap["cancelled"] and snap["speculation_aborted"]
+        assert snap["post_cancel_entries"] == snap["post_speculation_abort_entries"] == 0
+        assert snap["entered_by_lane"]["review"] == 12
+        assert snap["reserved"] == snap["settled"]
+        if out_of_order:
+            assert snap["entered_by_lane"]["falsify"] == 0
+        else:
+            assert 1 <= snap["entered_by_lane"]["falsify"] <= 3
+        assert not sm._state.findings and not sm._falsify_failed_findings
+
+
+def test_speculation_requires_explicit_protection_and_initial_floor(server, tmp_path):  # noqa: F811
+    with pytest.raises(ValueError, match="require explicit review protection"):
+        ReviewSendLimits(6, 16, 2048, 1_000_000, 20, max_speculative_sends=1, speculative_pipeline=True)
+    with (
+        server(lambda *_: (200, {"findings": [], "code_excerpts": []})) as (be, wire),
+        review_send_admission(_limits(review_sends=11)) as ctl,
+    ):
+        sm, _, _ = _workspace(tmp_path, be)
+        with pytest.raises(ValueError, match="cannot cover initial grouped passes"):
+            sm._run_l1_phase()
+        assert not wire and ctl.snapshot()["reserved"] == 0
+
+
+def test_dense_prefix_refills_spare_slots_before_tail_completes(server, tmp_path):  # noqa: F811
+    f_calls = []
+
+    def respond(prompt, _):
+        if _is_falsify(prompt):
+            f_calls.append(prompt)
+            return 200, VERDICT
+        if _group(prompt) == 3:
+            wait_for(lambda: len(f_calls) >= 6)
+        return 200, _response(prompt, files, lines, dense=True)
+
+    with server(respond) as (be, wire), review_send_admission(_limits(sends=20, spec=6)) as ctl:
+        sm, files, lines = _workspace(tmp_path, be)
+        findings, _ = sm._run_l1_phase()
+        assert len(findings) == 8
+        snap = ctl.snapshot()
+        assert snap["speculative_reserved"] == snap["speculative_entered"] == 6
+        assert snap["entered_by_lane"] == {"review": 12, "falsify": 8}
+        assert snap["peak_active"] <= 6
+        assert snap["reserved"] == snap["settled"] == len(wire) == 20
+        assert len(set(f_calls)) == 8
+
+
+def test_changed_falsifier_binding_fails_closed_without_replaying_raw_request(server, tmp_path):  # noqa: F811
+    first = threading.Event()
+
+    def respond(prompt, _):
+        if _is_falsify(prompt):
+            first.set()
+            return 200, VERDICT
+        if _group(prompt) == 3:
+            assert first.wait(5)
+            sm.falsifier._diff_text = "changed after speculative request"
+        return 200, _response(prompt, files, lines)
+
+    with server(respond) as (be, wire), review_send_admission(_limits()) as ctl:
+        sm, files, lines = _workspace(tmp_path, be)
+        with pytest.raises(RuntimeError, match="configuration changed"):
+            sm._run_l1_phase()
+        wait_for(lambda: ctl.snapshot()["active"] == 0)
+        assert 1 <= ctl.snapshot()["entered_by_lane"]["falsify"] <= 3
+        assert ctl.snapshot()["post_cancel_entries"] == 0
+        assert ctl.snapshot()["speculation_aborted"]
+        assert ctl.snapshot()["post_speculation_abort_entries"] == 0
+        assert not sm._state.findings

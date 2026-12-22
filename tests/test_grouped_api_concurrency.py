@@ -1872,3 +1872,33 @@ def test_extracted_ordered_window_late_fatal_preserves_prefix_and_escape(monkeyp
     assert sorted(entered) == [0, 1]
     assert folded == [(0, 0)]
     assert sealed == [True]
+
+
+def test_ordered_window_fold_fatal_fences_before_local_gate_cleanup():
+    from code_forge.review_scheduler import run_ordered_window
+
+    events = []
+    fatal = RuntimeError("fold fixture fatal")
+
+    def fold(_idx, _result):
+        raise fatal
+
+    def cancel():
+        assert events == ["observed"]
+        events.append("cancel")
+
+    with pytest.raises(RuntimeError) as exc:
+        run_ordered_window(
+            1,
+            1,
+            lambda idx: idx,
+            fold,
+            stop_admission=lambda: False,
+            gate_cancelled=lambda: False,
+            cancel_admissions=cancel,
+            seal=lambda: events.append("seal"),
+            thread_name_prefix="fold-fatal-fixture",
+            on_fatal_observed=lambda: events.append("observed"),
+        )
+    assert exc.value is fatal
+    assert events == ["observed", "cancel", "seal"]

@@ -49,6 +49,34 @@ def _denied(reason):
 
 
 @dataclass(frozen=True)
+class ReviewProtection:
+    """Declared hard L1 partition for one review generation."""
+
+    sends: int
+    output_tokens: int
+    request_bytes: int
+
+    def __post_init__(self):
+        if any(
+            type(n) is not int or n < 1 for n in (self.sends, self.output_tokens, self.request_bytes)
+        ):
+            raise ValueError("review protection requires positive integer budgets")
+
+
+@dataclass
+class SpeculativeTask:
+    """Private lifetime of a single early logical adjudication."""
+
+    reserved: int = 0
+
+
+def _deferred():
+    error = _denied("speculative admission deferred until L1 barrier")
+    error.review_speculation_deferred = True
+    return error
+
+
+@dataclass(frozen=True)
 class ReviewSendLimits:
     max_inflight: int
     max_sends: int
@@ -56,6 +84,8 @@ class ReviewSendLimits:
     max_request_bytes: int
     deadline_s: float
     max_speculative_sends: int = 0
+    review_protection: ReviewProtection | None = None
+    speculative_pipeline: bool = False
 
     def __post_init__(self):
         for value in (self.max_inflight, self.max_sends, self.max_output_tokens, self.max_request_bytes):
@@ -66,6 +96,20 @@ class ReviewSendLimits:
             or not 0 <= self.max_speculative_sends <= self.max_sends
         ):
             raise ValueError("invalid speculative send limit")
+        if type(self.speculative_pipeline) is not bool:
+            raise ValueError("speculative_pipeline must be bool")
+        if self.review_protection is not None:
+            p = self.review_protection
+            if type(p) is not ReviewProtection or (
+                p.sends > self.max_sends
+                or p.output_tokens > self.max_output_tokens
+                or p.request_bytes > self.max_request_bytes
+            ):
+                raise ValueError("review protection must fit the total budgets")
+        if self.max_speculative_sends and self.review_protection is None:
+            raise ValueError("speculative sends require explicit review protection")
+        if self.speculative_pipeline and not self.max_speculative_sends:
+            raise ValueError("speculative pipeline requires a positive speculative send budget")
         if (
             type(self.deadline_s) not in (int, float)
             or not 0 < self.deadline_s <= 86400
@@ -116,6 +160,14 @@ class ReviewSendController:
         self._reserved = {"review": 0, "falsify": 0}
         self._entered = {"review": 0, "falsify": 0}
         self._body_bytes = self._output_tokens = self._speculative = 0
+        self._lane_bytes = {"review": 0, "falsify": 0}
+        self._lane_tokens = {"review": 0, "falsify": 0}
+        self._active_by_lane = {"review": 0, "falsify": 0}
+        self._review_started = self._speculation_aborted = False
+        self._review_remaining = None
+        self._deferred = 0
+        self._speculative_entered = 0
+        self._entered_at_speculation_abort = None
         self._settled = self._active = self._peak = 0
         self._cancelled = self._review_complete = False
         self._entered_at_cancel = None
@@ -126,7 +178,26 @@ class ReviewSendController:
                 raise _cancelled()
             if self._active or any(self._waiting.values()):
                 raise _denied("previous review work is still active")
+            if self.limits.review_protection is not None and self._review_started:
+                raise _denied("protected review scope is single-generation")
+            self._review_started = True
             self._review_complete = False
+
+    def set_review_remaining(self, count):
+        """Conservative physical capacity floor: three passes per unfolded group."""
+        if type(count) is not int or count < 0:
+            raise ValueError("invalid remaining L1 task count")
+        with self._condition:
+            self._review_remaining = count
+            self._condition.notify_all()
+
+    def abort_speculation(self):
+        """Observe fatal acquisition before declaration-order exception selection."""
+        with self._condition:
+            if not self._speculation_aborted:
+                self._speculation_aborted = True
+                self._entered_at_speculation_abort = self._entered["falsify"]
+            self._condition.notify_all()
 
     def finish_review(self):
         with self._condition:
@@ -142,8 +213,8 @@ class ReviewSendController:
                 self._entered_at_cancel = sum(self._entered.values())
             self._condition.notify_all()
 
-    def _check(self, deadline, gate):
-        if self._cancelled:
+    def _check(self, deadline, gate, lane=None):
+        if self._cancelled or (lane == "falsify" and self._speculation_aborted):
             raise _cancelled()
         if gate is not None:
             from .llm_invoke import InvocationCancelledError
@@ -156,11 +227,11 @@ class ReviewSendController:
         if min(self.deadline, deadline) <= time.monotonic():
             raise _deadline()
 
-    def sleep_or_cancel(self, delay, gate):
+    def sleep_or_cancel(self, delay, gate, lane=None):
         end = time.monotonic() + max(0.0, delay)
         with self._condition:
             while True:
-                self._check(self.deadline, gate)
+                self._check(self.deadline, gate, lane)
                 if sum(self._reserved.values()) >= self.limits.max_sends:
                     raise _denied("reservation budget exhausted")
                 left = end - time.monotonic()
@@ -168,7 +239,7 @@ class ReviewSendController:
                     return
                 self._condition.wait(timeout=min(left, 0.05, max(0.0, self.deadline - time.monotonic())))
 
-    def reserve(self, lane, request, deadline, gate):
+    def reserve(self, lane, request, deadline, gate, task=None):
         if lane not in self._waiting:
             raise _denied("unknown task lane")
         size, cap, identity = _encoded_cost(request, self.limits.max_request_bytes)
@@ -178,29 +249,78 @@ class ReviewSendController:
             waiting.append(token)
             try:
                 while True:
-                    self._check(deadline, gate)
+                    self._check(deadline, gate, lane)
                     speculative = lane == "falsify" and not self._review_complete
+                    protection = self.limits.review_protection
                     if (
                         sum(self._reserved.values()) >= self.limits.max_sends
                         or self._body_bytes + size > self.limits.max_request_bytes
                         or self._output_tokens + cap > self.limits.max_output_tokens
-                        or (speculative and self._speculative >= self.limits.max_speculative_sends)
                     ):
                         raise _denied("reservation budget exhausted")
                     if (
+                        lane == "review"
+                        and protection is not None
+                        and (
+                            self._reserved[lane] + 1 > protection.sends
+                            or self._lane_bytes[lane] + size > protection.request_bytes
+                            or self._lane_tokens[lane] + cap > protection.output_tokens
+                        )
+                    ):
+                        raise _denied("protected L1 partition exhausted")
+                    # Charge reviewer work to its own hard partition. Early
+                    # falsification can consume only the unprotected remainder
+                    # of each dimension, even when L1 has not sent yet.
+                    speculative_blocked = speculative and (
+                        self._speculative >= self.limits.max_speculative_sends
+                        or protection is None
+                        or self._reserved[lane] + 1 > self.limits.max_sends - protection.sends
+                        or self._lane_bytes[lane] + size
+                        > self.limits.max_request_bytes - protection.request_bytes
+                        or self._lane_tokens[lane] + cap
+                        > self.limits.max_output_tokens - protection.output_tokens
+                        or (
+                            task is not None
+                            and (
+                                self._review_remaining is None
+                                or self._active_by_lane["falsify"] + self._review_remaining
+                                >= self.limits.max_inflight
+                            )
+                        )
+                    )
+                    available = (
                         self._active < self.limits.max_inflight
                         and waiting[0] is token
                         and (lane == "review" or not self._waiting["review"])
+                    )
+                    if speculative_blocked and task is None:
+                        raise _denied("speculative reservation budget exhausted")
+                    if (
+                        speculative
+                        and task is not None
+                        and task.reserved == 0
+                        and (speculative_blocked or not available)
                     ):
+                        # No POST and no reservation: an untouched logical call
+                        # can be submitted once at the ordinary barrier.
+                        self._deferred += 1
+                        raise _deferred()
+                    if not speculative_blocked and available:
                         self._reserved[lane] += 1
                         self._body_bytes += size
                         self._output_tokens += cap
+                        self._lane_bytes[lane] += size
+                        self._lane_tokens[lane] += cap
                         self._speculative += int(speculative)
                         self._active += 1
+                        self._active_by_lane[lane] += 1
                         self._peak = max(self._peak, self._active)
+                        if task is not None:
+                            task.reserved += 1
                         return _Grant(self, lane, deadline, gate, identity)
-                    # The controller wakes its own waiters immediately. The
-                    # independent grouped gate may close without notifying us.
+                    # After any reservation, never restart the logical call.
+                    # Recovery waits for spare allowance or the full barrier,
+                    # within its original deadline.
                     self._condition.wait(
                         timeout=min(0.05, max(0.0, min(deadline, self.deadline) - time.monotonic()))
                     )
@@ -219,6 +339,15 @@ class ReviewSendController:
                 "request_bytes_reserved": self._body_bytes,
                 "output_tokens_reserved": self._output_tokens,
                 "speculative_reserved": self._speculative,
+                "speculative_entered": self._speculative_entered,
+                "falsify_entered_at_speculation_abort": self._entered_at_speculation_abort,
+                "post_speculation_abort_entries": 0
+                if self._entered_at_speculation_abort is None
+                else self._entered["falsify"] - self._entered_at_speculation_abort,
+                "deferred_before_reservation": self._deferred,
+                "request_bytes_by_lane": dict(self._lane_bytes),
+                "output_tokens_by_lane": dict(self._lane_tokens),
+                "speculation_aborted": self._speculation_aborted,
                 "settled": self._settled,
                 "active": self._active,
                 "peak_active": self._peak,
@@ -242,7 +371,7 @@ class _Grant:
         with owner._condition:
             if self.entered or self.closed:
                 raise _denied("grant already consumed")
-            owner._check(self.deadline, self.gate)
+            owner._check(self.deadline, self.gate, self.lane)
             if self.gate is not None:
                 from .llm_invoke import InvocationCancelledError
 
@@ -255,6 +384,8 @@ class _Grant:
             if left <= 0:
                 raise _deadline()
             owner._entered[self.lane] += 1
+            if self.lane == "falsify" and not owner._review_complete:
+                owner._speculative_entered += 1
             self.entered = True
             return left
 
@@ -264,6 +395,7 @@ class _Grant:
             if not self.closed:
                 self.closed = True
                 owner._active -= 1
+                owner._active_by_lane[self.lane] -= 1
                 owner._settled += 1
                 owner._condition.notify_all()
 
@@ -272,6 +404,7 @@ class _Grant:
 class _Binding:
     controller: ReviewSendController
     lane: str
+    task: SpeculativeTask | None = None
 
 
 _ACTIVE: ContextVar[_Binding | None] = ContextVar("review_send_admission", default=None)
@@ -307,12 +440,12 @@ def run_with_admission(binding, function, *args):
 
 
 @contextmanager
-def admission_lane(lane):
+def admission_lane(lane, task=None):
     binding = _ACTIVE.get()
     if binding is None:
         yield
         return
-    token = _ACTIVE.set(_Binding(binding.controller, lane))
+    token = _ACTIVE.set(_Binding(binding.controller, lane, task))
     try:
         yield
     finally:
@@ -373,7 +506,7 @@ def reserve_physical_send(request, deadline, gate=None):
     if scope is None or scope.grant is not None:
         raise _denied("physical send scope missing or already reserved")
     end = min(deadline, scope.deadline) if scope.deadline is not None else deadline
-    scope.grant = binding.controller.reserve(binding.lane, request, end, gate)
+    scope.grant = binding.controller.reserve(binding.lane, request, end, gate, binding.task)
     return scope.grant
 
 

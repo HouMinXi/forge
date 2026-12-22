@@ -22,6 +22,7 @@ from code_forge.baseline import ResolvedReview
 from code_forge.falsify_real import RealFalsifier
 from code_forge.review_send_admission import (
     ReviewSendLimits,
+    ReviewProtection,
     admission_lane,
     capture_admission,
     review_send_admission,
@@ -186,7 +187,13 @@ def test_real_queue_prioritizes_l1_without_preempting_current_send(server):
 
     with (
         server(respond) as (be, wire),
-        review_send_admission(limits(max_inflight=1, max_speculative_sends=1)) as ctl,
+        review_send_admission(
+            limits(
+                max_inflight=1,
+                max_speculative_sends=1,
+                review_protection=ReviewProtection(10, 1280, 900_000),
+            )
+        ) as ctl,
     ):
         binding = capture_admission()
 

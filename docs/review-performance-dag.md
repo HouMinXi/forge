@@ -1,0 +1,83 @@
+# Protected L1-priority review pipeline (experimental host interface)
+
+The normal CLI and configuration continue to use the existing full-L1 barrier.
+For trusted in-process callers only, the ordered grouped API review provider
+can overlap raw falsification with unfinished L1 groups. The final
+StateMachine remains the sole publisher of findings, evidence, and convergence
+state. This is not a request to lower a review's coverage obligations.
+
+## Explicit per-round budget
+
+Use a new admission scope for **one** L1 generation. A protected scope cannot
+be reused for another round. For a four-group loopback fixture (twelve initial
+reviewer sends, each capped at 128 output tokens), an example is:
+
+```python
+from code_forge.review_send_admission import (
+    ReviewProtection,
+    ReviewSendLimits,
+    review_send_admission,
+)
+
+limits = ReviewSendLimits(
+    max_inflight=6,
+    max_sends=20,
+    max_output_tokens=20 * 128,
+    max_request_bytes=1_000_000,
+    deadline_s=20,
+    review_protection=ReviewProtection(
+        sends=12, output_tokens=12 * 128, request_bytes=800_000,
+    ),
+    max_speculative_sends=6,
+    speculative_pipeline=True,
+)
+with review_send_admission(limits) as admission:
+    findings, excerpts = machine._run_l1_phase()
+    receipt = admission.snapshot()
+```
+
+The example is a synthetic fixture, **not** a recommended live-model budget.
+For real inputs, the host must size the review partition for the actual group
+count, encoded bodies, output caps, and allowed recovery. At least three initial
+sends per group must fit. The protected review partition is a hard L1 ceiling
+whether or not early execution actually happens; an underfunded partition
+fails closed. Unused protected capacity becomes available after L1 finishes.
+These counters are reservations of physically admitted sends, encoded request
+bytes and *declared* output capacity, not actual input tokens or price.
+
+For an isolation control, retain the same review protection and total limits
+but set `max_speculative_sends=0, speculative_pipeline=False`.
+
+## Scheduling and evidence boundaries
+
+* Only ordered, prefix-committed, native grouped OpenAI API providers and an
+  exact OpenAI API RealFalsifier without an observer are eligible. Ordinary
+  audit mode, unsupported or serial acquisition, and non-native providers
+  retain the barrier. The controller itself supports OpenAI API POST only.
+* Each unfinished group reserves capacity for all three of its logical review
+  passes, including future retry/continuation. Early jobs fill only the spare
+  physical slots and non-protected quotas in all three budget dimensions.
+  Completion replenishes the spare raw-falsification slots within the explicit
+  speculative count. L1 queued sends have priority; already-entered sends are
+  not preempted.
+* Early tasks consume the same generation's exact admitted/deduplicated
+  candidates; they work on frozen copies. Their native raw verdict and
+  falsification reasoning are applied to the original object only after full
+  L1, via the existing adjudication/host evidence checks. Identity or backend
+  input changes fail closed rather than reusing mismatched evidence.
+* A task blocked before any reservation may be deferred and submitted once
+  through the ordinary barrier. After a reservation it is never logically
+  replayed; recovery that cannot consume speculative allowance waits for the
+  full barrier within its existing deadline.
+* A fatal group observation immediately stops speculative admission. On escape
+  or SIGINT, the controller cancels pending work and fences new physical
+  entries, while previously entered work has to settle. No partial verdict is
+  committed. Early requests issued **before** a fatal observation may have
+  consumed remote resources. This is why the feature is explicit opt-in.
+* This interface does not claim semantic equivalence between different live
+  model responses, nor forcibly interrupt synchronous DNS or already-entered
+  operations. A validated fixture and equal encoded requests are engineering
+  evidence, not real-model recall or deployment authorization.
+
+The opt-in is an internal trusted host API in this candidate; no environment
+variable or CLI flag silently enables speculative egress.

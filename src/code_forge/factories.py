@@ -1578,6 +1578,7 @@ def build_grouped_l1_provider(
                 _ACTIVE_GROUP_BREAKER_LEASE.reset(lease_tok)
         else:
             from .review_scheduler import run_ordered_window
+            from .review_pipeline import current_pipeline
             from contextlib import contextmanager
 
             send_gate = _InvocationSendGate()
@@ -1595,6 +1596,9 @@ def build_grouped_l1_provider(
             )
 
             _t0 = time.monotonic()
+            pipeline = current_pipeline()
+            if pipeline is not None:
+                pipeline.start_groups(len(providers))
 
             @contextmanager
             def group_context(index):
@@ -1622,6 +1626,7 @@ def build_grouped_l1_provider(
                     for method_name in lease.pop_events():
                         getattr(caller_breaker, method_name)()
                 scope, provider = providers[index]
+                prior = len(all_findings)
                 _fold_group_into_call(
                     call,
                     index + 1,
@@ -1634,6 +1639,8 @@ def build_grouped_l1_provider(
                     totals,
                     _dedup_across_slices,
                 )
+                if pipeline is not None:
+                    pipeline.fold_group(index + 1, all_findings[prior:])
 
             def stop_admission():
                 return caller_continuation_breaker is not None and getattr(
@@ -1657,6 +1664,7 @@ def build_grouped_l1_provider(
                 cancel_admissions=send_gate.cancel,
                 seal=seal,
                 thread_name_prefix="forge-c1-group",
+                on_fatal_observed=pipeline.fatal_observed if pipeline is not None else None,
             )
 
             totals[3] = time.monotonic() - _t0
@@ -1673,4 +1681,5 @@ def build_grouped_l1_provider(
 
     composite = _L1Call(_composite)
     composite.is_stub_l1 = engine == "stub"
+    composite._ordered_group_backend = backend if engine != "stub" else None
     return composite

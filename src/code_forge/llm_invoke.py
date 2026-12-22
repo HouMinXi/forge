@@ -272,7 +272,7 @@ def _sleep_with_invocation_send_gate(delay_s: float) -> None:
     gate = _ACTIVE_INVOCATION_SEND_GATE.get()
     binding = capture_admission()
     if binding is not None:
-        binding.controller.sleep_or_cancel(delay_s, gate)
+        binding.controller.sleep_or_cancel(delay_s, gate, binding.lane)
     elif gate is not None:
         gate.sleep_or_cancel(delay_s)
     else:
