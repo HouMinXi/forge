@@ -1692,3 +1692,55 @@ def test_worktree_manifest_preserves_parent_admission_and_byte_reads(tmp_path, m
 
     monkeypatch.setattr(os, "open", deny_read_of_first_parent)
     assert reuse._worktree_manifest_digest(tmp_path, [rel]) is None
+
+
+def test_materialized_inventory_refuses_unexpected_empty_directory_and_special_entries(tmp_path):
+    from code_forge import l2_snapshot_reuse as reuse
+
+    root = tmp_path / "copy"
+    root.mkdir()
+    (root / "input").write_bytes(b"actual input")
+    paths = ["input", "nested/missing"]
+    expected = reuse.materialized_worktree_digest(root, paths)
+    assert expected is not None
+    # An empty directory is admitted only when it is an ancestor of an admitted
+    # path. The walk still inspects every entry, even if the files hash equally.
+    (root / "nested").mkdir()
+    assert reuse.materialized_worktree_digest(root, paths) == expected
+    unexpected = root / "nested" / "extra"
+    unexpected.mkdir()
+    assert reuse.materialized_worktree_digest(root, paths) is None
+    unexpected.rmdir()
+
+    link = root / "nested" / "missing"
+    link.symlink_to(root / "input")
+    assert reuse.materialized_worktree_digest(root, paths) is None
+    link.unlink()
+    os.mkfifo(link)
+    assert reuse.materialized_worktree_digest(root, paths) is None
+    link.unlink()
+    assert reuse.materialized_worktree_digest(root, paths) == expected
+
+
+def test_materialized_inventory_requires_fresh_lstat_before_hashing(tmp_path, monkeypatch):
+    from code_forge import l2_snapshot_reuse as reuse
+
+    root = tmp_path / "copy"
+    root.mkdir()
+    (root / "input").write_bytes(b"actual input")
+    paths = ["input"]
+    assert reuse.materialized_worktree_digest(root, paths) is not None
+    original_lstat = os.lstat
+    checked = []
+
+    def deny_entry_lstat(path, *args, **kwargs):
+        if os.fspath(path) == os.fspath(root / "input"):
+            checked.append(path)
+            raise PermissionError("inventory entry cannot be inspected")
+        return original_lstat(path, *args, **kwargs)
+
+    monkeypatch.setattr(os, "lstat", deny_entry_lstat)
+    with patch.object(reuse, "_worktree_manifest_digest") as measure:
+        assert reuse.materialized_worktree_digest(root, paths) is None
+    assert len(checked) == 1
+    measure.assert_not_called()

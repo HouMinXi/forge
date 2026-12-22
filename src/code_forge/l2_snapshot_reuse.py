@@ -244,16 +244,20 @@ def materialized_worktree_digest(dest: Path, admitted_paths: list[str]) -> str |
     admitted = set(admitted_paths)
     parents = {p.as_posix() for rel in admitted for p in Path(rel).parents}
     try:
-        pending = [dest]
+        pending = [(os.fspath(dest), "")]
         while pending:
-            for entry in pending.pop().iterdir():
-                rel = entry.relative_to(dest).as_posix()
-                if stat.S_ISDIR(entry.lstat().st_mode):
-                    if rel not in parents:
+            directory, prefix = pending.pop()
+            with os.scandir(directory) as entries:
+                for entry in entries:
+                    rel = prefix + entry.name
+                    # Keep a fresh lstat for each entry; directory-entry type
+                    # hints alone are not a substitute for this check.
+                    if stat.S_ISDIR(os.lstat(entry.path).st_mode):
+                        if rel not in parents:
+                            return None
+                        pending.append((entry.path, rel + "/"))
+                    elif rel not in admitted:
                         return None
-                    pending.append(entry)
-                elif rel not in admitted:
-                    return None
         result = _worktree_manifest_digest(dest, admitted_paths)
         return result[0] if result is not None else None
     except OSError:
