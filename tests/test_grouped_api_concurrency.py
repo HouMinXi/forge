@@ -1778,3 +1778,97 @@ class TestGroupedApiConcurrencyAcceptance:
         assert tripped_to is True
         assert c_top == {"grp-alpha": 3, "grp-beta": 3}
         assert c_top["grp-gamma"] == 0 and c_top["grp-delta"] == 0
+
+
+def _observe_second_window_outcome(monkeypatch, event):
+    """Observe actual queue publication, not scheduler-dependent sleep."""
+    from code_forge import review_scheduler
+
+    original = review_scheduler.queue.SimpleQueue
+
+    class ObservableQueue:
+        def __init__(self):
+            self.inner = original()
+
+        def get(self, *args, **kwargs):
+            return self.inner.get(*args, **kwargs)
+
+        def put(self, item):
+            self.inner.put(item)
+            if isinstance(item, tuple) and item[0] == 1:
+                event.set()
+
+    monkeypatch.setattr(review_scheduler.queue, "SimpleQueue", ObservableQueue)
+
+
+def test_extracted_ordered_window_folds_only_committed_prefix(monkeypatch):
+    from code_forge.review_scheduler import run_ordered_window
+
+    second_reported = threading.Event()
+    _observe_second_window_outcome(monkeypatch, second_reported)
+    folded = []
+    sealed = []
+    cancelled = threading.Event()
+
+    def execute(index):
+        if index == 0:
+            assert second_reported.wait(5)
+        if index >= 2:
+            assert index - 2 in folded
+        return index
+
+    def fold(index, result):
+        assert index == result
+        folded.append(index)
+
+    run_ordered_window(
+        4,
+        2,
+        execute,
+        fold,
+        stop_admission=lambda: False,
+        gate_cancelled=cancelled.is_set,
+        cancel_admissions=cancelled.set,
+        seal=lambda: sealed.append(cancelled.is_set()),
+        thread_name_prefix="forge-window-test",
+    )
+    assert folded == [0, 1, 2, 3]
+    assert sealed == [True]
+
+
+def test_extracted_ordered_window_late_fatal_preserves_prefix_and_escape(monkeypatch):
+    from code_forge.review_scheduler import run_ordered_window
+
+    second_reported = threading.Event()
+    _observe_second_window_outcome(monkeypatch, second_reported)
+    entered = []
+    folded = []
+    sealed = []
+    cancelled = threading.Event()
+    fatal = RuntimeError("later group fatal")
+
+    def execute(index):
+        entered.append(index)
+        if index == 0:
+            assert second_reported.wait(5)
+            return index
+        if index == 1:
+            raise fatal
+        pytest.fail("a fatal outcome must stop replenishment")
+
+    with pytest.raises(RuntimeError) as exc:
+        run_ordered_window(
+            4,
+            2,
+            execute,
+            lambda i, result: folded.append((i, result)),
+            stop_admission=lambda: False,
+            gate_cancelled=cancelled.is_set,
+            cancel_admissions=cancelled.set,
+            seal=lambda: sealed.append(cancelled.is_set()),
+            thread_name_prefix="forge-window-test",
+        )
+    assert exc.value is fatal
+    assert sorted(entered) == [0, 1]
+    assert folded == [(0, 0)]
+    assert sealed == [True]
