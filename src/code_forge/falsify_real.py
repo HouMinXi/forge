@@ -345,7 +345,7 @@ class RealFalsifier(Falsifier):
             # test. It never resolves credentials or enters model routing.
             import json
 
-            from .llm_invoke import _invoke_openai_impl
+            from .llm_invoke import _invoke_openai
             from .numbered_response import _reject_constant, _unique_object
             from .visible_evidence import LocalReviewContext, VisibilityError
 
@@ -371,7 +371,8 @@ class RealFalsifier(Falsifier):
                 raise FalsifyProtocolError(
                     "explicit local required context incomplete", raw=None
                 ) from exc
-            text, _ = _invoke_openai_impl(
+            # Use the same physical send scope without entering model routing.
+            text, _ = _invoke_openai(
                 prepared,
                 effective_be,
                 "fixture-not-a-secret",

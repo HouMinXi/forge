@@ -1492,6 +1492,7 @@ def test_native_local_required_context_positive_and_refusal(tmp_path, case):
     from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
     import threading
 
+    import code_forge.llm_invoke as invoke_module
     from code_forge.backend import BackendConfig
     from code_forge.falsify_real import RealFalsifier
     from code_forge.frozen_source import FrozenSource
@@ -1549,6 +1550,12 @@ def test_native_local_required_context_positive_and_refusal(tmp_path, case):
         1 if case == "budget" else 16384,
     )
     captured = []
+    shared_transport_calls = []
+    original_transport = invoke_module._invoke_openai
+
+    def shared_transport(*args, **kwargs):
+        shared_transport_calls.append(True)
+        return original_transport(*args, **kwargs)
 
     class Handler(BaseHTTPRequestHandler):
         def do_POST(self):
@@ -1633,10 +1640,13 @@ def test_native_local_required_context_positive_and_refusal(tmp_path, case):
             diff_text=DIFF,
             local_fixture_context=prepared_context,
         )
-        verdict = machine.run()
+        with pytest.MonkeyPatch.context() as patch:
+            patch.setattr(invoke_module, "_invoke_openai", shared_transport)
+            verdict = machine.run()
         state = load_state(review / ".code-forge/state.json")
         if case in ("agree", "different", "missing_root"):
             assert len(captured) == 1
+            assert shared_transport_calls == [True]
             texts = [item["text"] for item in captured[0]]
             assert texts[1] == "Active evidence (explicit local fixture)"
             assert texts[3] == "Host required context (not active references)"
@@ -1659,6 +1669,8 @@ def test_native_local_required_context_positive_and_refusal(tmp_path, case):
                     assert receipt["code_excerpts"] == []
         else:
             assert captured == []
+            # The budget refusal occurs at final transport admission, before any wire send.
+            assert shared_transport_calls == ([True] if case == "budget" else [])
             assert verdict is Verdict.FAIL
             assert not state.converged and state.consecutive_clean_rounds == 0
             assert (
