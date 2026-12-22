@@ -1439,3 +1439,87 @@ def test_worktree_materialization_checks_modes_missing_entries_and_extras(tmp_pa
     assert materialized_worktree_digest(dest, paths) is None
     (repo / ".forge_l2_iso_out.json").write_bytes(b"")
     assert hash_worktree_closure(repo) is None
+
+
+def test_worktree_manifest_reuses_root_without_reusing_child_directory_opens(tmp_path, monkeypatch):
+    from code_forge import l2_snapshot_reuse as reuse
+
+    source = tmp_path / "nested"
+    source.mkdir()
+    a = source / "a"
+    a.write_bytes(b"first")
+    a.chmod(0o751)
+    (source / "b").write_bytes(b"second")
+    paths = ["nested/a", "nested/b", "nested/missing"]
+
+    copied = tmp_path / "copy"
+    copied.mkdir()
+    assert reuse.materialize_working_subset(tmp_path, paths, copied) == 2
+    copy_digest = reuse.materialized_worktree_digest(copied, paths)
+    counts = {"root": 0, "nested": 0}
+    native_open = os.open
+
+    def count_worktree_opens(path, *args, **kwargs):
+        if path == tmp_path:
+            counts["root"] += 1
+        elif path == "nested":
+            counts["nested"] += 1
+        return native_open(path, *args, **kwargs)
+
+    monkeypatch.setattr(os, "open", count_worktree_opens)
+    assert copy_digest is not None
+    assert reuse._worktree_manifest_digest(tmp_path, paths) == (copy_digest, 3)
+    assert counts == {"root": 1, "nested": 3}
+
+
+def test_worktree_manifest_rejects_rebound_root(tmp_path, monkeypatch):
+    from code_forge import l2_snapshot_reuse as reuse
+
+    root = tmp_path / "repo"
+    root.mkdir()
+    (root / "fixture").write_bytes(b"old")
+    native_read = reuse._read_worktree_file_at
+
+    def read_then_rebind(fd, parts):
+        result = native_read(fd, parts)
+        root.rename(tmp_path / "old")
+        root.mkdir()
+        (root / "fixture").write_bytes(b"new")
+        assert result is not None and result[1] == b"old"
+        return result
+
+    monkeypatch.setattr(reuse, "_read_worktree_file_at", read_then_rebind)
+    assert reuse._worktree_manifest_digest(root, ["fixture"]) is None
+    assert (root / "fixture").read_bytes() == b"new"
+
+
+def test_worktree_manifest_preserves_parent_admission_and_byte_reads(tmp_path, monkeypatch):
+    from code_forge import l2_snapshot_reuse as reuse
+
+    directory = tmp_path / "actual"
+    directory.mkdir()
+    (directory / "nested").mkdir()
+    path = directory / "nested" / "leaf"
+    path.write_bytes(b"ABCD")
+    original = path.stat()
+    rel = "actual/nested/leaf"
+    before = reuse._worktree_manifest_digest(tmp_path, [rel])
+    assert before is not None
+    path.write_bytes(b"BBCD")
+    os.utime(path, ns=(original.st_atime_ns, original.st_mtime_ns))
+    after = reuse._worktree_manifest_digest(tmp_path, [rel])
+    assert after is not None and after != before
+
+    (tmp_path / "parent-link").symlink_to(directory, target_is_directory=True)
+    for link in ("parent-link/nested/leaf", "parent-link/missing"):
+        assert reuse._worktree_manifest_digest(tmp_path, [link]) is None
+
+    native_open = os.open
+
+    def deny_read_of_first_parent(name, flags, *args, **kwargs):
+        if name == "actual" and flags & os.O_DIRECTORY:
+            raise PermissionError("the existing walker must open each parent for reading")
+        return native_open(name, flags, *args, **kwargs)
+
+    monkeypatch.setattr(os, "open", deny_read_of_first_parent)
+    assert reuse._worktree_manifest_digest(tmp_path, [rel]) is None
