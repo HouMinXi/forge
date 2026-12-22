@@ -5713,7 +5713,7 @@ def _run(args, env, cwd: Path, *, audit_diagnostics=None) -> Verdict:
         )
     else:
         from .graph_triage import _run_sem
-        from .diff import split_diff_for_files
+        from .diff import split_diff_for_groups
 
         _sem_outcome = _run_sem(resolved.git_diff or "", cwd)
         _changes = _sem_outcome.entities if _sem_outcome.completed else []
@@ -5778,11 +5778,10 @@ def _run(args, env, cwd: Path, *, audit_diagnostics=None) -> Verdict:
             import dataclasses as _dc
 
             _specs = []
-            for _g in _review_groups:
-                _gdiff = split_diff_for_files(
-                    resolved.git_diff or "",
-                    _g.members,
-                )
+            _group_diffs = split_diff_for_groups(
+                resolved.git_diff or "", (_g.members for _g in _review_groups)
+            )
+            for _g, _gdiff in zip(_review_groups, _group_diffs, strict=True):
                 # Reuse the outer conventions snapshot for this review run
                 # (including ""); mid-run worktree edits do not trigger
                 # per-group conventions rescans.
