@@ -1710,8 +1710,18 @@ def test_worktree_manifest_preserves_parent_admission_and_byte_reads(tmp_path, m
         ("eligible", 2, True),
         ("changed", 2, False),
         ("post-binding-missing", 2, False),
+        ("timeout-changed", 1, False),
+        ("timeout-post-binding-missing", 1, False),
     ],
-    ids=["timeout", "skipped", "eligible", "changed", "post-binding-missing"],
+    ids=[
+        "timeout",
+        "skipped",
+        "eligible",
+        "changed",
+        "post-binding-missing",
+        "timeout-changed",
+        "timeout-post-binding-missing",
+    ],
 )
 def test_post_capture_only_when_cache_can_be_written(
     tmp_path: Path, enable_bound_system_runtime, monkeypatch, kind, capture_count, writes_cache
@@ -1724,9 +1734,16 @@ def test_post_capture_only_when_cache_can_be_written(
     sm = _make_real_isolated_sm(repo, ext_cfg)
     native_id = "pkg.calc.x_add__mutmut_1"
     calls = []
+    is_timeout = kind.startswith("timeout")
+    combined_negative = kind in {"timeout-changed", "timeout-post-binding-missing"}
+    # Fixture-level captures use the imported original function and do not
+    # contribute to the phase-owned capture spy below.
+    initial = capture_l2_snapshot_binding(sm) if combined_negative else None
+    if combined_negative:
+        assert initial is not None
 
     def isolated(**kwargs):
-        inventory = {native_id: "timeout" if kind == "timeout" else "killed"}
+        inventory = {native_id: "timeout" if is_timeout else "killed"}
         evidence = {
             "completed_measurement": True,
             "baseline_passed": True,
@@ -1760,11 +1777,12 @@ def test_post_capture_only_when_cache_can_be_written(
                     description="one optional mutation was skipped",
                 )
             )
-        if kind == "changed":
-            fixture = repo / "tests/test_calc.py"
-            fixture.write_bytes(fixture.read_bytes() + b"\n# changed during measurement\n")
-        if kind == "post-binding-missing":
-            monkeypatch.delenv("FORGE_L2_SYSTEM_RUNTIME_ROOT")
+        if len(calls) == 1:
+            if kind in {"changed", "timeout-changed"}:
+                fixture = repo / "tests/test_calc.py"
+                fixture.write_bytes(fixture.read_bytes() + b"\n# changed during measurement\n")
+            if kind in {"post-binding-missing", "timeout-post-binding-missing"}:
+                monkeypatch.delenv("FORGE_L2_SYSTEM_RUNTIME_ROOT")
         return (
             findings,
             [],
@@ -1796,12 +1814,25 @@ def test_post_capture_only_when_cache_can_be_written(
         assert event["cache_written"] is writes_cache
         assert (sm._l2_snapshot_cache is not None) is writes_cache
         assert capture.call_count == capture_count
-        if kind == "timeout":
+        if is_timeout:
             assert [f.id for f in findings] == ["mutation-timeout-" + native_id]
             assert findings[0].disposition is Disposition.DISMISSED
         elif kind == "skipped":
             assert [f.id for f in findings] == ["MUTATION_SKIPPED"]
-        if kind in {"eligible", "timeout"}:
+        if kind == "timeout-changed":
+            after = capture_l2_snapshot_binding(sm)
+            assert after is not None
+            assert after["snapshot_digest"] != initial["snapshot_digest"]
+        elif kind == "timeout-post-binding-missing":
+            assert capture_l2_snapshot_binding(sm) is None
+            # Restore the same runtime before the next round. Its inability
+            # to hit is then due to the missing cache, not missing binding.
+            monkeypatch.setenv("FORGE_L2_SYSTEM_RUNTIME_ROOT", str(enable_bound_system_runtime))
+            restored = capture_l2_snapshot_binding(sm)
+            assert restored is not None
+            assert restored["snapshot_digest"] == initial["snapshot_digest"]
+        assert capture.call_count == capture_count
+        if kind == "eligible" or is_timeout:
             sm._state.consecutive_clean_rounds = 1
             sm._state.round_history = [
                 {"round": 0, "fixpoint": "CLEAN", "clean_credit_action": "earned"}
@@ -1815,3 +1846,10 @@ def test_post_capture_only_when_cache_can_be_written(
             assert len(calls) == (1 if writes_cache else 2)
             assert capture.call_count == capture_count + 1
             assert [f.id for f in second] == [f.id for f in findings]
+            if is_timeout:
+                assert not event["cache_written"]
+                assert sm._l2_snapshot_cache is None
+                assert event["dirs_removed_after_validation"]
+                assert all(not path.exists() for path in calls[-1])
+                assert [f.fingerprint for f in second] == [f.fingerprint for f in findings]
+                assert second[0].disposition is Disposition.DISMISSED

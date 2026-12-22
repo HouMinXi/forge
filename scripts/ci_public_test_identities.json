@@ -20059,6 +20059,8 @@
     "tests/test_l2_snapshot_reuse.py::test_post_capture_only_when_cache_can_be_written[eligible]",
     "tests/test_l2_snapshot_reuse.py::test_post_capture_only_when_cache_can_be_written[post-binding-missing]",
     "tests/test_l2_snapshot_reuse.py::test_post_capture_only_when_cache_can_be_written[skipped]",
+    "tests/test_l2_snapshot_reuse.py::test_post_capture_only_when_cache_can_be_written[timeout-changed]",
+    "tests/test_l2_snapshot_reuse.py::test_post_capture_only_when_cache_can_be_written[timeout-post-binding-missing]",
     "tests/test_l2_snapshot_reuse.py::test_post_capture_only_when_cache_can_be_written[timeout]",
     "tests/test_l2_snapshot_reuse.py::test_real_bwrap_subprocess_exit0_mismatch_and_timeout_process_group_cleanup",
     "tests/test_l2_snapshot_reuse.py::test_real_native_invalidation_external_trusted_gate_config_change",
