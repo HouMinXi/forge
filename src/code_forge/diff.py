@@ -11,7 +11,7 @@ the same working tree file state. Tools run on the actual files
 same files. Addresses LAYER0-03 and review Consensus #2.
 """
 
-from collections.abc import Iterator
+from collections.abc import Iterable, Iterator
 from io import StringIO
 import logging
 import re
@@ -415,6 +415,29 @@ def split_diff_for_files(diff_text: str, members: list[str]) -> str:
         return ""
     wanted = set(members)
     return "".join(text for path, text in iter_diff_sections(diff_text) if path in wanted)
+
+
+def split_diff_for_groups(diff_text: str, groups: Iterable[Iterable[str]]) -> Iterator[str]:
+    """Yield each group's raw file sections, parsing the full diff once.
+
+    Preserve original frame order, overlapping membership, and repeated
+    file sections. No worktree reads or sharing across different diffs.
+    """
+    parts: list[list[str]] = []
+    groups_by_file: dict[str, list[int]] = {}
+    for index, members in enumerate(groups):
+        parts.append([])
+        for member in set(members):
+            groups_by_file.setdefault(member, []).append(index)
+    if groups_by_file and diff_text:
+        for path, text in iter_diff_sections(diff_text):
+            if path is not None:
+                for index in groups_by_file.get(path, ()):
+                    parts[index].append(text)
+    for sections in parts:
+        text = "".join(sections)
+        sections.clear()
+        yield text
 
 
 def changed_files_in_order(diff_text: str) -> list[str]:

@@ -9147,6 +9147,7 @@
     "tests/test_diff.py::TestSplitDiffForFiles::test_all_members_round_trip",
     "tests/test_diff.py::TestSplitDiffForFiles::test_deleted_file_section_kept",
     "tests/test_diff.py::TestSplitDiffForFiles::test_empty_diff",
+    "tests/test_diff.py::TestSplitDiffForFiles::test_group_splits_reuse_frames_and_keep_overlapping_sections",
     "tests/test_diff.py::TestSplitDiffForFiles::test_multiple_members_preserve_diff_order",
     "tests/test_diff.py::TestSplitDiffForFiles::test_new_file_section_kept",
     "tests/test_diff.py::TestSplitDiffForFiles::test_single_member_returns_only_its_section",

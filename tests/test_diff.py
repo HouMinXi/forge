@@ -971,6 +971,31 @@ class TestSplitDiffForFiles:
 
         assert split_diff_for_files("", ["a.py"]) == ""
 
+    def test_group_splits_reuse_frames_and_keep_overlapping_sections(self, monkeypatch):
+        from code_forge import diff
+
+        # Hunkless metadata, repeated paths and overlapping groups preserve
+        # the same bytes and ordering as independent split calls.
+        metadata = "diff --git a/src/a.py b/src/a.py\nold mode 100644\nnew mode 100755\n"
+        text = self.DIFF + metadata
+        groups = [["README.md", "src/a.py", "src/a.py"], ["src/b.py", "src/a.py"], ["absent"], []]
+        expected = [diff.split_diff_for_files(text, group) for group in groups]
+        calls = []
+        original = diff.iter_diff_sections
+
+        def observed(value):
+            calls.append(value)
+            return original(value)
+
+        monkeypatch.setattr(diff, "iter_diff_sections", observed)
+        assert list(diff.split_diff_for_groups(text, iter(groups))) == expected
+        assert calls == [text]
+        assert expected[0].endswith(metadata) and expected[1].endswith(metadata)
+        assert list(diff.split_diff_for_groups("", groups)) == [""] * len(groups)
+        assert list(diff.split_diff_for_groups(text, [])) == []
+        assert list(diff.split_diff_for_groups(text, [[], []])) == ["", ""]
+        assert calls == [text]
+
     def test_deleted_file_section_kept(self):
         from code_forge.diff import split_diff_for_files
 
