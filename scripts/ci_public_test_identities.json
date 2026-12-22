@@ -18744,6 +18744,8 @@
     "tests/test_issue46_finding_evidence.py::test_path_normalization_binds[a/calc.py]",
     "tests/test_issue46_finding_evidence.py::test_path_normalization_binds[b/calc.py]",
     "tests/test_issue46_finding_evidence.py::test_path_normalization_binds[calc.py]",
+    "tests/test_issue46_finding_evidence.py::test_single_line_typescript_finding_can_omit_only_leading_indent",
+    "tests/test_issue46_finding_evidence.py::test_typescript_candidate_without_indent_can_reach_confirmed",
     "tests/test_issue46_finding_evidence.py::test_verify_downgrade_gate_explicit_outcomes",
     "tests/test_issue46_finding_evidence.py::test_verify_refuses_downgrade_on_every_path[kwargs0]",
     "tests/test_issue46_finding_evidence.py::test_verify_refuses_downgrade_on_every_path[kwargs1]",
