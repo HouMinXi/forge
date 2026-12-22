@@ -33,10 +33,18 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from . import host_idle
+from ._mutation_process import OWNED_COMMAND_TOTAL_GRACE_SECONDS
+from .baseline_guard import BASELINE_MAX_RUNS
 from .disposition import Disposition
 from .gate_check import config_root_is_outside_review
 from .git import resolve_git_ref, write_tree
-from .mutation import is_native_mutation_runner
+from .mutation import (
+    MUTATION_IMPORT_PROBE_TIMEOUT_S,
+    MUTATION_RESULTS_TIMEOUT_S,
+    is_native_mutation_runner,
+)
+from .mutation_config import DEFAULT_MUTATION_TIMEOUT
 from .mutation_dispatch import adapter_for_path
 from .mutation_engines.isolate import SandboxSpec, Supervisor
 from .mutation_findings import mutation_review_context
@@ -62,6 +70,40 @@ _EXCLUDED_RUNTIME_DIRS = (
     ".code-forge/mutation-empty-config",
     "mutants/",
 )
+
+
+# mutation.py bounds each mutmut import probe and the results read. Each owned
+# command can spend up to OWNED_COMMAND_TOTAL_GRACE_SECONDS past its own
+# timeout, including the interrupt drain. The final 30 s covers sandbox
+# startup and output reading.
+_ISOLATED_IMPORT_PROBES = 2
+_ISOLATED_STARTUP_READ_GRACE_S = 30.0
+
+
+def isolated_mutation_timeout_s(
+    baseline_timeout: int,
+    mutation_timeout: int | None = None,
+) -> float:
+    """Outer bwrap wall bound covering the configured inner mutation budget.
+
+    The inner run waits for an idle host, runs the baseline guard, probes and
+    runs mutmut, and reads its results. Each owned command can also spend up
+    to its total grace past its own timeout, including the interrupt drain.
+    The isolated environment has no VIRTUAL_ENV, so the baseline guard's
+    strip-and-retry path does not add a second set of baseline runs.
+    """
+    mutation_seconds = DEFAULT_MUTATION_TIMEOUT if mutation_timeout is None else mutation_timeout
+    # Baseline runs, two import probes, plus the mutmut run and results commands.
+    owned_commands = BASELINE_MAX_RUNS + _ISOLATED_IMPORT_PROBES + 2
+    return float(
+        BASELINE_MAX_RUNS * baseline_timeout
+        + mutation_seconds
+        + host_idle.DEFAULT_MAX_WAIT
+        + _ISOLATED_IMPORT_PROBES * MUTATION_IMPORT_PROBE_TIMEOUT_S
+        + MUTATION_RESULTS_TIMEOUT_S
+        + owned_commands * OWNED_COMMAND_TOTAL_GRACE_SECONDS
+        + _ISOLATED_STARTUP_READ_GRACE_S
+    )
 
 
 def _is_excluded_runtime_artifact(rel_posix: str) -> bool:
@@ -119,16 +161,20 @@ def enumerate_worktree_closure_paths(
     return sorted(rel for rel in rel_set if not _is_excluded_runtime_artifact(rel))
 
 
-def _read_worktree_file(root: Path, rel: str) -> tuple[int, bytes] | None:
-    """Read an admitted file without following symlinks at any path component."""
-    parts = _validate_rel_parts(rel)
+def _open_worktree_root(root: Path) -> int:
+    return os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+
+
+def _read_worktree_file_at(root_fd: int, parts: list[str]) -> tuple[int, bytes] | None:
+    """Read from a pinned root, opening each child directory without following links."""
     flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
-    fd = os.open(root, flags)
+    fd = root_fd
     try:
         try:
             for part in parts[:-1]:
                 successor = os.open(part, flags, dir_fd=fd)
-                os.close(fd)
+                if fd != root_fd:
+                    os.close(fd)
                 fd = successor
             file_fd = os.open(parts[-1], os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=fd)
         except FileNotFoundError:
@@ -142,22 +188,44 @@ def _read_worktree_file(root: Path, rel: str) -> tuple[int, bytes] | None:
                 raise ValueError("working tree file changed while reading")
         return stat.S_IMODE(info.st_mode), data
     finally:
+        if fd != root_fd:
+            os.close(fd)
+
+
+def _read_worktree_file(root: Path, rel: str) -> tuple[int, bytes] | None:
+    """Read one admitted file without following symlinks."""
+    parts = _validate_rel_parts(rel)
+    fd = _open_worktree_root(root)
+    try:
+        return _read_worktree_file_at(fd, parts)
+    finally:
         os.close(fd)
 
 
 def _worktree_manifest_digest(root: Path, rel_paths: list[str]) -> tuple[str, int] | None:
     """Canonical digest shared by the live closure and its materialized copy."""
+    paths = sorted(set(rel_paths))
     records = []
-    try:
-        for rel in sorted(set(rel_paths)):
-            entry = _read_worktree_file(root, rel)
-            if entry is None:
-                records.append(("missing", rel))
-            else:
-                mode, data = entry
-                records.append(("file", rel, mode, len(data), hashlib.sha256(data).hexdigest()))
-    except (OSError, ValueError):
-        return None
+    if paths:
+        try:
+            root_fd = _open_worktree_root(root)
+            try:
+                root_generation = _file_generation(os.fstat(root_fd))
+                for rel in paths:
+                    entry = _read_worktree_file_at(root_fd, _validate_rel_parts(rel))
+                    if entry is None:
+                        records.append(("missing", rel))
+                    else:
+                        mode, data = entry
+                        records.append(("file", rel, mode, len(data), hashlib.sha256(data).hexdigest()))
+                # A renamed/replaced root must not authorize reuse of the tree
+                # kept alive by our descriptor. Atime alone is not a change.
+                if _file_generation(root.lstat()) != root_generation:
+                    return None
+            finally:
+                os.close(root_fd)
+        except (OSError, ValueError):
+            return None
     serialized = json.dumps(records, separators=(",", ":"), ensure_ascii=True)
     return hashlib.sha256(serialized.encode()).hexdigest(), len(records)
 

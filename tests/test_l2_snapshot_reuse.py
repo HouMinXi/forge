@@ -16,15 +16,18 @@ import yaml
 import code_forge
 from code_forge.autofix import StubAutoFixer
 from code_forge.baseline import GitRefBaseline, resolve_baseline, serialize_baseline_spec
+from code_forge.baseline_guard import BASELINE_MAX_RUNS
 from code_forge.falsify import StubFalsifier
 from code_forge.l2_snapshot_reuse import (
     InRunL2SnapshotCache,
     capture_l2_snapshot_binding,
     enumerate_worktree_closure_paths,
     hash_worktree_closure,
+    isolated_mutation_timeout_s,
 )
 from code_forge.machine import StateMachine
 from code_forge.mutation import run_mutation
+from code_forge.mutation_config import DEFAULT_MUTATION_TIMEOUT
 from code_forge.source import compute_source_hash
 from code_forge.state import Mode
 
@@ -230,6 +233,7 @@ def test_run_l2_phase_fail_closed_falls_back_when_binding_none(tmp_path: Path) -
 
     assert len(calls) == 1
     assert sm._l2_snapshot_cache is None
+    assert sm._l2_infra_error is None
 
 
 def test_run_l2_phase_fail_closed_falls_back_when_decode_fails_on_hit(tmp_path: Path) -> None:
@@ -428,15 +432,28 @@ def test_isolated_failure_waits_for_child_exit_falls_back_to_host_and_next_round
     2. Even when host fallback succeeds with valid native carrier, cache_written == False.
     3. Next round misses cache (cache_hit == False).
     """
-    repo, _ = _init_repo(tmp_path, gate_cfg={"test": {"command": ["pytest", "-q"]}})
+    gate_cfg = {
+        "test": {
+            "command": ["/usr/bin/python3", "-m", "pytest", "-q"],
+            "timeout_seconds": 61,
+            "mutation_timeout_seconds": 901,
+        }
+    }
+    repo, _ = _init_repo(tmp_path, gate_cfg=gate_cfg)
     timeline: list[str] = []
     host_calls = 0
+    host_invalid = False
+    materialize_failed = False
+    iso_calls: list[dict] = []
 
     def _fake_host_native(diff_files, baseline_cmd, **kwargs):
         nonlocal host_calls
-        assert timeline and timeline[-1] == "isolated_children_exited"
+        if not materialize_failed:
+            assert timeline and timeline[-1] == "isolated_children_exited"
         timeline.append("host_fallback_ran")
         host_calls += 1
+        if host_invalid:
+            return ([], ["host failed"])
         ev = kwargs.get("_evidence")
         if isinstance(ev, dict):
             ev.update(
@@ -448,9 +465,15 @@ def test_isolated_failure_waits_for_child_exit_falls_back_to_host_and_next_round
             )
         return ([], [])
 
-    def _failing_bwrap(**_kwargs):
+    def _failing_bwrap(**kwargs):
         timeline.append("isolated_started")
         timeline.append("isolated_children_exited")
+        iso_calls.append(
+            {
+                "timeout_s": kwargs.get("timeout_s"),
+                "mutation_kwargs": dict(kwargs.get("mutation_kwargs") or {}),
+            }
+        )
         return (
             [],
             ["bwrap isolated mutation failed (rc=1): simulated failure"],
@@ -477,7 +500,7 @@ def test_isolated_failure_waits_for_child_exit_falls_back_to_host_and_next_round
         patch.object(
             sm,
             "_load_trusted_gate_config",
-            return_value={"test": {"command": ["/usr/bin/python3", "-m", "pytest", "-q"]}},
+            return_value=gate_cfg,
         ),
     ):
         # Round 0: isolated fails -> child exit confirmed -> host runs and succeeds -> NO cache written
@@ -491,6 +514,7 @@ def test_isolated_failure_waits_for_child_exit_falls_back_to_host_and_next_round
         assert ev0["native_receipt_valid"] is True
         assert ev0["cache_written"] is False
         assert sm._l2_snapshot_cache is None
+        assert sm._l2_infra_error is None
 
         # Round 1 after CLEAN settle: must NOT hit cache; runs again
         sm._state.consecutive_clean_rounds = 1
@@ -501,6 +525,67 @@ def test_isolated_failure_waits_for_child_exit_falls_back_to_host_and_next_round
         assert ev1["cache_hit"] is False
         assert ev1["cache_written"] is False
         assert sm._l2_snapshot_cache is None
+        assert sm._l2_infra_error is None
+
+        # Same isolated failure, but host fallback also returns invalid evidence.
+        host_invalid = True
+        sm._run_l2_phase()
+        assert host_calls == 3
+        assert timeline[-3:] == [
+            "isolated_started",
+            "isolated_children_exited",
+            "host_fallback_ran",
+        ]
+        ev2 = sm._l2_snapshot_events[-1]
+        assert ev2["isolated_attempted"] is True
+        assert ev2["child_cleanup_confirmed"] is True
+        assert ev2["fallback_to_host"] is True
+        assert ev2["native_receipt_valid"] is False
+        assert ev2["cache_hit"] is False
+        assert ev2["cache_written"] is False
+        assert sm._l2_snapshot_cache is None
+        assert sm._mutation_bound_failure is True
+        assert sm._mutation_measurement_eligible is False
+        assert sm._l2_infra_error is not None
+        assert "host failed" in sm._l2_infra_error
+
+        expected_isolated_timeout = isolated_mutation_timeout_s(61, 901)
+        # 7 owned commands each reserve 90 s normal wait grace plus 60 s
+        # interrupt drain; the final 30 s covers sandbox startup and output reading.
+        assert expected_isolated_timeout == (1800 + 3 * 61 + 901 + 2 * 30 + 10 + 7 * (90 + 60) + 30)
+        assert len(iso_calls) == 3
+        for call in iso_calls:
+            assert call["timeout_s"] == expected_isolated_timeout
+            assert call["mutation_kwargs"]["baseline_timeout"] == 61
+            assert call["mutation_kwargs"]["timeout"] == 901
+        assert isolated_mutation_timeout_s(120, None) == isolated_mutation_timeout_s(
+            120, DEFAULT_MUTATION_TIMEOUT
+        )
+        assert isolated_mutation_timeout_s(61, 902) - expected_isolated_timeout == 1
+        assert isolated_mutation_timeout_s(62, 901) - expected_isolated_timeout == BASELINE_MAX_RUNS
+
+        # Materialization failure falls back to host without attempting isolation.
+        materialize_failed = True
+        timeline_before = len(timeline)
+        with patch(
+            "code_forge.l2_snapshot_reuse.materialize_working_subset",
+            side_effect=OSError("materialize failed"),
+        ):
+            sm._run_l2_phase()
+        assert host_calls == 4
+        assert len(iso_calls) == 3
+        assert timeline[timeline_before:] == ["host_fallback_ran"]
+        ev3 = sm._l2_snapshot_events[-1]
+        assert ev3["isolated_attempted"] is False
+        assert ev3["fallback_to_host"] is True
+        assert ev3["native_receipt_valid"] is False
+        assert ev3["cache_hit"] is False
+        assert ev3["cache_written"] is False
+        assert sm._l2_snapshot_cache is None
+        assert sm._mutation_bound_failure is True
+        assert sm._mutation_measurement_eligible is False
+        assert sm._l2_infra_error is not None
+        assert "host failed" in sm._l2_infra_error
 
 
 def test_isolated_failure_refuses_host_fallback_if_children_not_exited(tmp_path: Path) -> None:
@@ -550,6 +635,9 @@ def test_isolated_failure_refuses_host_fallback_if_children_not_exited(tmp_path:
         assert ev0["fallback_to_host"] is False
         assert ev0["cache_written"] is False
         assert sm._l2_snapshot_cache is None
+        assert sm._mutation_bound_failure is True
+        assert sm._l2_infra_error is not None
+        assert "did not confirm exit" in sm._l2_infra_error
 
 
 def test_real_bwrap_subprocess_exit0_mismatch_and_timeout_process_group_cleanup(
@@ -1099,6 +1187,7 @@ def test_real_native_invalidation_external_trusted_gate_config_change(
         findings, infra, meta = orig_iso(**kwargs)
         iso_calls.append(
             {
+                "timeout_s": kwargs.get("timeout_s"),
                 "mutation_kwargs": dict(kwargs.get("mutation_kwargs") or {}),
                 "baseline_cmd": list(kwargs.get("baseline_cmd") or []),
                 "bwrap_rc": meta.get("bwrap_rc"),
@@ -1118,6 +1207,8 @@ def test_real_native_invalidation_external_trusted_gate_config_change(
         assert iso_calls[0]["results_parity_ok"] is True
         assert bool(iso_calls[0]["results_records"])
         assert iso_calls[0]["mutation_kwargs"].get("baseline_timeout") == 60
+        assert iso_calls[0]["timeout_s"] == isolated_mutation_timeout_s(60, 60)
+        assert iso_calls[0]["timeout_s"] > 360
         ev0 = sm._l2_snapshot_events[-1]
         assert ev0["cache_hit"] is False
         assert ev0["cache_written"] is True
@@ -1144,6 +1235,8 @@ def test_real_native_invalidation_external_trusted_gate_config_change(
         assert iso_calls[1]["results_parity_ok"] is True
         assert bool(iso_calls[1]["results_records"])
         assert iso_calls[1]["mutation_kwargs"].get("baseline_timeout") == 75
+        assert iso_calls[1]["timeout_s"] == isolated_mutation_timeout_s(75, 60)
+        assert iso_calls[1]["timeout_s"] > iso_calls[0]["timeout_s"]
         assert iso_calls[1]["mutation_kwargs"].get("mutation_skip_globs") == [
             "tests/**",
             "**/conftest.py",
@@ -1408,7 +1501,83 @@ def test_worktree_aba_rejects_wrong_materialization_before_measurement(
     assert event["dirs_removed_after_validation"] is True
     assert sm._l2_snapshot_cache is None
     assert sm._mutation_bound_failure is True
+    assert sm._l2_infra_error is not None
+    assert "materialized working tree does not match" in sm._l2_infra_error
     assert any("materialized working tree does not match" in msg for msg in sm._state.infra_errors)
+
+
+def test_local_parity_mismatch_yields_incomplete_zero_credit_no_cache_no_pass(
+    tmp_path: Path,
+) -> None:
+    import copy
+    from code_forge import factories, llm_invoke
+    from code_forge.backend import BackendConfig
+    from code_forge.state import Verdict
+
+    gate = {"test": {"command": ["/usr/bin/python3", "-m", "pytest", "-q"]}}
+    repo, _ = _init_repo(tmp_path, gate_cfg=gate)
+    sm = _make_sm(repo, enable_reuse=True)
+    sm.clean_round_threshold = 3
+    sm.max_total_rounds = 1
+    reply = {
+        "findings": [],
+        "code_excerpts": [
+            {
+                "file": "src/pkg/calc.py",
+                "start_line": 1,
+                "end_line": 2,
+                "content": (repo / "src/pkg/calc.py").read_text(encoding="utf-8").rstrip(),
+            }
+        ],
+    }
+
+    def fake_invoke(*args, **kwargs):
+        return llm_invoke.LLMResult(content=copy.deepcopy(reply), usage=llm_invoke.Usage(10, 10))
+
+    binding = {
+        "snapshot_digest": "fixture",
+        "components": {"worktree_and_test_files_closure": hash_worktree_closure(repo)[0]},
+        "admitted_paths": enumerate_worktree_closure_paths(repo),
+    }
+    meta = {
+        "isolated": True,
+        "isolated_ok": True,
+        "bwrap_rc": 0,
+        "child_cleanup_confirmed": True,
+        "results_parity_ok": False,
+    }
+    with (
+        patch.object(llm_invoke, "llm_invoke", side_effect=fake_invoke) as invoke,
+        patch("code_forge.l2_snapshot_reuse.capture_l2_snapshot_binding", return_value=binding),
+        patch(
+            "code_forge.l2_snapshot_reuse.run_mutation_isolated_bwrap",
+            return_value=([], ["bwrap isolated mutation output failed results parity"], meta),
+        ) as iso,
+        patch.object(sm, "_load_trusted_gate_config", return_value=gate),
+    ):
+        sm.l1_provider = factories.build_l1_provider(
+            "real",
+            sm.resolved_review,
+            backend=BackendConfig("probe", "api", "probe-model", format="openai"),
+            max_attempts=1,
+        )
+        result = sm.run()
+    passes = ("qodo", "expert", "adversarial")
+    assert invoke.call_count == len(passes)
+    assert sm.l1_provider.reviewer_responses == dict.fromkeys(passes, 1)
+    assert not sm.l1_provider.acquisition_failures
+    assert sm._excerpts_last_round == [dict(reply["code_excerpts"][0], pass_name=p) for p in passes]
+    iso.assert_called_once()
+    assert result is not Verdict.PASS and sm._state.verdict is not Verdict.PASS
+    assert sm._state.consecutive_clean_rounds == 0
+    assert sm._l2_infra_error is not None and sm._l2_snapshot_cache is None
+    row = sm._state.round_history[-1]
+    assert row["fixpoint"] == "INCOMPLETE" and row["clean_rounds_after"] == 0
+    assert row["clean_credit_action"] != "earned"
+    event = sm._l2_snapshot_events[-1]
+    assert event["results_parity_ok"] is False
+    assert event["native_receipt_valid"] is False
+    assert event["cache_written"] is False
 
 
 def test_worktree_materialization_checks_modes_missing_entries_and_extras(tmp_path: Path) -> None:
@@ -1439,3 +1608,87 @@ def test_worktree_materialization_checks_modes_missing_entries_and_extras(tmp_pa
     assert materialized_worktree_digest(dest, paths) is None
     (repo / ".forge_l2_iso_out.json").write_bytes(b"")
     assert hash_worktree_closure(repo) is None
+
+
+def test_worktree_manifest_reuses_root_without_reusing_child_directory_opens(tmp_path, monkeypatch):
+    from code_forge import l2_snapshot_reuse as reuse
+
+    source = tmp_path / "nested"
+    source.mkdir()
+    a = source / "a"
+    a.write_bytes(b"first")
+    a.chmod(0o751)
+    (source / "b").write_bytes(b"second")
+    paths = ["nested/a", "nested/b", "nested/missing"]
+
+    copied = tmp_path / "copy"
+    copied.mkdir()
+    assert reuse.materialize_working_subset(tmp_path, paths, copied) == 2
+    copy_digest = reuse.materialized_worktree_digest(copied, paths)
+    counts = {"root": 0, "nested": 0}
+    native_open = os.open
+
+    def count_worktree_opens(path, *args, **kwargs):
+        if path == tmp_path:
+            counts["root"] += 1
+        elif path == "nested":
+            counts["nested"] += 1
+        return native_open(path, *args, **kwargs)
+
+    monkeypatch.setattr(os, "open", count_worktree_opens)
+    assert copy_digest is not None
+    assert reuse._worktree_manifest_digest(tmp_path, paths) == (copy_digest, 3)
+    assert counts == {"root": 1, "nested": 3}
+
+
+def test_worktree_manifest_rejects_rebound_root(tmp_path, monkeypatch):
+    from code_forge import l2_snapshot_reuse as reuse
+
+    root = tmp_path / "repo"
+    root.mkdir()
+    (root / "fixture").write_bytes(b"old")
+    native_read = reuse._read_worktree_file_at
+
+    def read_then_rebind(fd, parts):
+        result = native_read(fd, parts)
+        root.rename(tmp_path / "old")
+        root.mkdir()
+        (root / "fixture").write_bytes(b"new")
+        assert result is not None and result[1] == b"old"
+        return result
+
+    monkeypatch.setattr(reuse, "_read_worktree_file_at", read_then_rebind)
+    assert reuse._worktree_manifest_digest(root, ["fixture"]) is None
+    assert (root / "fixture").read_bytes() == b"new"
+
+
+def test_worktree_manifest_preserves_parent_admission_and_byte_reads(tmp_path, monkeypatch):
+    from code_forge import l2_snapshot_reuse as reuse
+
+    directory = tmp_path / "actual"
+    directory.mkdir()
+    (directory / "nested").mkdir()
+    path = directory / "nested" / "leaf"
+    path.write_bytes(b"ABCD")
+    original = path.stat()
+    rel = "actual/nested/leaf"
+    before = reuse._worktree_manifest_digest(tmp_path, [rel])
+    assert before is not None
+    path.write_bytes(b"BBCD")
+    os.utime(path, ns=(original.st_atime_ns, original.st_mtime_ns))
+    after = reuse._worktree_manifest_digest(tmp_path, [rel])
+    assert after is not None and after != before
+
+    (tmp_path / "parent-link").symlink_to(directory, target_is_directory=True)
+    for link in ("parent-link/nested/leaf", "parent-link/missing"):
+        assert reuse._worktree_manifest_digest(tmp_path, [link]) is None
+
+    native_open = os.open
+
+    def deny_read_of_first_parent(name, flags, *args, **kwargs):
+        if name == "actual" and flags & os.O_DIRECTORY:
+            raise PermissionError("the existing walker must open each parent for reading")
+        return native_open(name, flags, *args, **kwargs)
+
+    monkeypatch.setattr(os, "open", deny_read_of_first_parent)
+    assert reuse._worktree_manifest_digest(tmp_path, [rel]) is None

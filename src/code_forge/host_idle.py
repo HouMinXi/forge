@@ -17,8 +17,10 @@ import time
 from dataclasses import dataclass, field
 from typing import Callable
 
+DEFAULT_MAX_WAIT = 1800.0
+
 _ENV = {
-    "max_wait": ("FORGE_MUTATION_IDLE_MAX_WAIT", 1800.0),
+    "max_wait": ("FORGE_MUTATION_IDLE_MAX_WAIT", DEFAULT_MAX_WAIT),
     "poll": ("FORGE_MUTATION_IDLE_POLL", 10.0),
     "settle": ("FORGE_MUTATION_IDLE_SETTLE", 3.0),
     "load": ("FORGE_MUTATION_IDLE_LOAD", 0.5),

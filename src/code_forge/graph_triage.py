@@ -29,6 +29,7 @@ from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Literal, Optional
 
+from . import _env_flags
 from .advisory import AdvisoryFinding
 from .dead_code import _live_callers
 from ._sqlite_uri import readonly_uri
@@ -166,6 +167,12 @@ def _sem_capability(repo_root: Path) -> SemCapability:
 def _sem_has_index(repo_root: Path) -> bool:
     """Preserve modern-version or legacy-index applicability."""
     return _sem_capability(repo_root).applicable
+
+
+def _sem_parallel_impact_enabled() -> bool:
+    """Default-on switch: unset keeps it on, empty or non-truthy turns it off."""
+    value = os.environ.get("FORGE_SEM_PARALLEL_IMPACT")
+    return value is None or _env_flags.truthy(value)
 
 
 def _detect_backend(
@@ -608,7 +615,18 @@ def find_entity_dependents(
 # ---------------------------------------------------------------------------
 
 _SEM_IMPACT_WORKERS: int = 4
-"""Bounded read-only concurrency for per-entity sem impact queries."""
+# Bounded read-only concurrency for per-entity sem impact queries.
+
+
+def _normalize_impact(impact: dict) -> dict:
+    """Keep ranking fields and the first five dependents for ranking.
+
+    Findings show only the first three dependents in their description.
+    """
+    return {
+        "impact": {"total": impact.get("impact", {}).get("total", 0)},
+        "dependents": impact.get("dependents", [])[:5],
+    }
 
 
 class GraphTriageRunner:
@@ -811,11 +829,15 @@ class GraphTriageRunner:
         def _query_target(target: tuple[str, str, Optional[str], int, int]) -> dict:
             name, file_path, entity_id, _start, _end = target
             if entity_id:
-                return _get_sem_impact(name, file_path, repo_root, entity_id=entity_id)
-            return _get_sem_impact(name, file_path, repo_root)
+                impact = _get_sem_impact(name, file_path, repo_root, entity_id=entity_id)
+            else:
+                impact = _get_sem_impact(name, file_path, repo_root)
+            if impact.get("_status") or impact.get("_timed_out"):
+                return impact
+            return _normalize_impact(impact)
 
         ranked: list[dict] = []
-        parallel = os.environ.get("FORGE_SEM_PARALLEL_IMPACT", "1") == "1"
+        parallel = _sem_parallel_impact_enabled()
         impacts: Iterable[tuple[tuple[str, str, Optional[str], int, int], dict]]
         # One query can populate the cache before the other readers start. This
         # is opt-in and does not infer freshness or serialize separate reviews.
@@ -847,10 +869,7 @@ class GraphTriageRunner:
                         if impact.get("_status") or impact.get("_timed_out"):
                             failures[index] = impact
                         else:
-                            results[index] = {
-                                "impact": {"total": impact.get("impact", {}).get("total", 0)},
-                                "dependents": impact.get("dependents", [])[:5],
-                            }
+                            results[index] = impact
                     # Drain launched work for a deterministic diagnostic, but stop
                     # replenishing the window the moment a failure is observed.
                     if failures:
@@ -894,7 +913,7 @@ class GraphTriageRunner:
                     "name": name,
                     "file": file_path,
                     "total": total,
-                    "top_dependents": dep_list[:5],
+                    "top_dependents": dep_list,
                     "start_line": start_line,
                     "end_line": end_line,
                 }

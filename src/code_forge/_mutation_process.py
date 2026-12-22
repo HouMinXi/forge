@@ -43,6 +43,8 @@ _OWNER_REPORT_SLACK = 30.0
 # covers with _OWNER_REPORT_SLACK, so the drain gets the same slack instead of
 # a 2s margin that reported "did not finish cleanup" for owners that finish.
 _INTERRUPT_DRAIN_SECONDS = _CLEANUP_MAX_SECONDS + _OWNER_REPORT_SLACK
+_NORMAL_WAIT_GRACE_SECONDS = 2 * _CLEANUP_MAX_SECONDS + _OWNER_REPORT_SLACK
+OWNED_COMMAND_TOTAL_GRACE_SECONDS = _NORMAL_WAIT_GRACE_SECONDS + _INTERRUPT_DRAIN_SECONDS
 _TERM_SECONDS = 0.25
 _POLL_SECONDS = 0.01
 
@@ -441,7 +443,7 @@ def run_owned_command(
         try:
             raw, diagnostic = helper.communicate(
                 json.dumps({"request": request, "authority": authority}).encode("utf-8"),
-                timeout=timeout + 2 * _CLEANUP_MAX_SECONDS + _OWNER_REPORT_SLACK,
+                timeout=timeout + _NORMAL_WAIT_GRACE_SECONDS,
             )
         except BaseException as exc:  # noqa: BLE001 - every interruption drains the private owner
             interruption = exc

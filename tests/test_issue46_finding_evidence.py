@@ -90,6 +90,53 @@ def test_binding(excerpt, expected):
     assert finding_excerpt_binding(DIFF, "calc.py", 2, excerpt) is expected
 
 
+def test_single_line_typescript_finding_can_omit_only_leading_indent():
+    diff = DIFF.replace("calc.py", "calc.ts")
+    for file, line, quote, expected in (
+        ("calc.ts", 2, "return max(a, b)", True),
+        ("calc.ts", 2, "    return max(a, b)", True),
+        ("calc.ts", 2, "  return max(a, b)", False),
+        ("calc.ts", 2, "return min(a, b)", False),
+        ("calc.ts", 1, "return max(a, b)", False),
+        ("calc.ts", 0, "return max(a, b)", False),
+        ("other.ts", 2, "return max(a, b)", False),
+        ("calc.ts", 2, "max(a, b)", False),
+        ("calc.ts", 2, "def minimum(a, b):\nreturn max(a, b)", False),
+        ("calc.ts", 2, "\u00a0return max(a, b)", False),
+    ):
+        assert finding_excerpt_binding(diff, file, line, quote) is expected
+    assert finding_excerpt_binding(DIFF, "calc.py", 2, "return max(a, b)") is False
+
+
+def test_typescript_candidate_without_indent_can_reach_confirmed(tmp_path, monkeypatch):
+    monkeypatch.setenv("FORGE_FALSIFY_WORKERS", "1")
+    diff = (
+        "diff --git a/calc.ts b/calc.ts\n"
+        "--- a/calc.ts\n"
+        "+++ b/calc.ts\n"
+        "@@ -1,2 +1,2 @@\n"
+        " function minimum(a: number, b: number) {\n"
+        "-  return Math.min(a, b); }\n"
+        "+  return Math.max(a, b); }\n"
+    )
+    m = _machine(tmp_path, diff=diff)
+    data = {
+        "findings": [
+            {
+                **ENVELOPE_ONLY["findings"][0],
+                "file": "calc.ts",
+                "excerpt": "return Math.max(a, b); }",
+            }
+        ]
+    }
+    cands = _json_to_state_findings(data, "qodo")
+    m.l1_provider = lambda: (cands, [], Usage(), 0.0)
+    result, _ = m._run_l1_phase()
+    assert result[0].disposition is Disposition.CONFIRMED
+    assert result[0].evidence_downgrade is None
+    assert m._state.rounds_with_evidence_incomplete == 0
+
+
 def test_binding_wrong_file():
     assert finding_excerpt_binding(DIFF, "other.py", 2, "    return max(a, b)") is False
 

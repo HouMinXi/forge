@@ -1710,9 +1710,13 @@ def finding_excerpt_binding(diff_text, file, line, excerpt, *, cwd=None):
     (line missing/0) binds when the quote matches contiguous post-image
     lines that overlap at least one diff hunk of that file; a negative
     line is invalid. Comparison is
-    NFC-normalized and ignores trailing whitespace only (so a
-    trailing-whitespace-only edit is not distinguishable); leading
-    indentation must match. False: missing, blank, wrong-file, invented
+    NFC-normalized and ignores trailing whitespace. Leading indentation
+    must match except for an unindented, complete single-line TypeScript
+    quote at an explicit line number. In that case only a leading ASCII
+    space/tab prefix may be absent from the quote; the host already has
+    the full original line at that exact coordinate. This exception does
+    not apply to receipt coverage excerpts.
+    False: missing, blank, wrong-file, invented
     or not covering the line. None: no frozen diff content to bind
     against (non-git/stub reviews, deletion/binary-only diffs); callers
     keep the older non-blank rule there. Envelope code_excerpts never
@@ -1748,6 +1752,10 @@ def finding_excerpt_binding(diff_text, file, line, excerpt, *, cwd=None):
 
     quoted = [norm(q) for q in excerpt.replace("\r\n", "\n").rstrip("\n").split("\n")]
     n = len(quoted)
+    if n == 1 and line > 0 and Path(path).suffix in {".ts", ".mts", ".cts"}:
+        physical_line = source.get(line)
+        if physical_line is not None and norm(physical_line).lstrip(" \t") == quoted[0]:
+            return True
     starts = range(max(1, line - n + 1), line + 1) if line >= 1 else sorted(source)
     for start in starts:
         if line < 1 and not any(h["start"] <= start + n - 1 and start <= h["end"] for h in hunks):

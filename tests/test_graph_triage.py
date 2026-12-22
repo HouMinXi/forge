@@ -13,6 +13,7 @@ import json
 import os
 import sqlite3
 import subprocess
+from collections import Counter
 from contextlib import closing
 from pathlib import Path
 from unittest.mock import MagicMock, patch
@@ -335,30 +336,63 @@ class TestSemBackend:
         assert "--json" in cmd
         assert "--file" in cmd
 
-    @patch("code_forge.graph_triage._get_sem_impact")
-    @patch("code_forge.graph_triage._run_sem")
-    @patch("code_forge.graph_triage._detect_backend", return_value=("sem", "/usr/bin/sem"))
-    def test_sem_ranking_top10(self, mock_detect, mock_sem, mock_impact):
-        """Given 15 entities, run() returns exactly 10 sorted descending."""
+    def _assert_sem_ranking(self, tmp_path, monkeypatch, parallel: str):
+        """Run the 15-entity ranking case on the requested scheduling path."""
+        from code_forge.graph_triage import _build_findings as real_build_findings
+
+        monkeypatch.setenv("FORGE_SEM_PARALLEL_IMPACT", parallel)
+        monkeypatch.delenv("FORGE_SEM_SERIAL_FIRST", raising=False)
         entities = [_make_entity("func_%d" % i, "src/f%d.py" % i) for i in range(15)]
-        mock_sem.return_value = SemAcquisition("completed", entities)
-        # Each entity has impact = 100 - i
-        mock_impact.side_effect = [
-            {
+        original_ids = {entity["entityName"]: entity["entityId"] for entity in entities}
+
+        # Each entity has impact = 100 - i, keyed by entity name: impact queries
+        # run concurrently, so a positional side_effect list would bind totals
+        # to call order instead of to the entity.
+        def impact_for(name, file_path, repo_root, *, entity_id=None):
+            i = int(name.split("_")[1])
+            return {
                 "impact": {"total": 100 - i},
-                "dependents": [
-                    {"entityId": "d%d" % j, "entityName": "d%d" % j} for j in range(min(100 - i, 5))
-                ],
+                "dependents": [{"entityId": "d%d" % j, "entityName": "d%d" % j} for j in range(6)],
             }
-            for i in range(15)
-        ]
+
         runner = GraphTriageRunner()
         diff = _make_diff(["src/f0.py"])
-        result = runner.run(diff, Path("/tmp"))
+        with (
+            patch("code_forge.graph_triage._detect_backend", return_value=("sem", "/usr/bin/sem")),
+            patch(
+                "code_forge.graph_triage._run_sem",
+                return_value=SemAcquisition("completed", entities),
+            ),
+            patch("code_forge.graph_triage._get_sem_impact", side_effect=impact_for) as impact_mock,
+            patch("code_forge.graph_triage._build_findings", wraps=real_build_findings) as spy,
+        ):
+            result = runner.run(diff, tmp_path)
         assert len(result) == 10
+        ranked = spy.call_args.args[0]
+        assert [entity["name"] for entity in ranked] == ["func_%d" % i for i in range(15)]
+        assert [entity["total"] for entity in ranked] == [100 - i for i in range(15)]
+        calls = [(call.args[0], call.kwargs.get("entity_id")) for call in impact_mock.call_args_list]
+        assert len(calls) == len(entities)
+        assert Counter(calls) == Counter(original_ids.items())
+        for entity in ranked:
+            assert [d["entityId"] for d in entity["top_dependents"]] == ["d%d" % j for j in range(5)]
+            assert [d["entityName"] for d in entity["top_dependents"]] == ["d%d" % j for j in range(5)]
         # Verify sorted descending by impact
         descriptions = [f.description for f in result]
-        assert "func_0" in descriptions[0]
+        assert [description.split(" ", 1)[0] for description in descriptions] == [
+            "func_%d" % i for i in range(10)
+        ]
+        assert "d0, d1, d2" in descriptions[0]
+        assert "d3" not in descriptions[0]
+        assert "d4" not in descriptions[0]
+
+    def test_sem_ranking_top10(self, tmp_path, monkeypatch):
+        """Given 15 entities, parallel run() returns exactly 10 sorted descending."""
+        self._assert_sem_ranking(tmp_path, monkeypatch, "1")
+
+    def test_sem_ranking_top10_serial(self, tmp_path, monkeypatch):
+        """Serial run() keeps the same ranking and dependent bounds."""
+        self._assert_sem_ranking(tmp_path, monkeypatch, "0")
 
     @patch("code_forge.graph_triage._get_sem_impact")
     @patch("code_forge.graph_triage._run_sem")

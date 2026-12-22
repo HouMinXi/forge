@@ -393,6 +393,8 @@ def _run_side(
 
             m.setattr("code_forge.report_projection.classify_report_records", _count_classify)
         if scenario == "ci_pass_stub":
+            # Both sides must use the test command committed in the fixture.
+            m.delenv("FORGE_TEST_CONFIG_ROOT", raising=False)
             # Self-contained main-worktree bypass: independent repro may not
             # inherit conftest's FORGE_SKIP_WORKTREE_CHECK into _run(env=os.environ).
             m.setenv("FORGE_ALLOW_MAIN", "1")

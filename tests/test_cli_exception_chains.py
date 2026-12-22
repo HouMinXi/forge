@@ -1257,6 +1257,8 @@ async def test_mcp_local_summary_from_cli_state(pipeline, monkeypatch, queued, s
 
     monkeypatch.setenv("FORGE_MODE", "ci")
     monkeypatch.setenv("FORGE_OUTLET", "subprocess")
+    monkeypatch.setattr(server, "_simple_calls_closing", False)
+    monkeypatch.setattr(server, "_mcp_cleanup_task", None)
     monkeypatch.setattr(cli, "_run_hold_loop", settle)
     monkeypatch.setattr(server, "_workspace_for", AsyncMock(return_value=root))
     monkeypatch.setattr(server, "_check_backend", lambda _: None)

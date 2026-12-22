@@ -952,7 +952,10 @@ def _dedup_by_fingerprint(
     *,
     response_local: bool = False,
 ) -> list:
-    """Fold exact L1 text within a bucket; other sources remain fingerprint-keyed.
+    """Fold L1 claims with identical evidence; keep other sources fingerprint-keyed.
+
+    Without an excerpt, preserve the legacy wording-and-bucket fold. With an
+    excerpt, retain its precise anchor so a weak copy cannot hide a proven one.
 
     Tag only colliding L1 claims in a single accepted response. The existing
     slice identity path then preserves their individual dispositions; a
@@ -963,7 +966,11 @@ def _dedup_by_fingerprint(
     kept = []
     l1_by_bucket: dict[str, list] = {}
     for f in findings:
-        key = ("l1", f.fingerprint, f.description) if f.source == "L1" else f.fingerprint
+        if f.source == "L1":
+            evidence = (f.file, tuple(f.line_range), f.excerpt) if f.excerpt is not None else None
+            key = ("l1", f.fingerprint, f.description, evidence)
+        else:
+            key = f.fingerprint
         if key in seen:
             continue
         seen.add(key)

@@ -21,7 +21,6 @@ import hashlib
 import json
 import re
 import sys
-import threading
 import tempfile
 import time
 import traceback
@@ -61,13 +60,7 @@ from .ledger import (
     append_row as ledger_append,
 )
 from .lenses import strip_lens_tag
-from .llm_invoke import (
-    FalsifyProtocolError,
-    InvalidJSONResponseError,
-    LLMInvokeError,
-    SendDeadlineError,
-    Usage,
-)
+from .llm_invoke import Usage
 from .mutation import OTHER_ADAPTER_INFRA as _OTHER_ADAPTER_INFRA
 from .mutation import (
     launch_detached_mutation,
@@ -3115,12 +3108,36 @@ class StateMachine:
             and self.l1_provider.supports_invocation_audit
         ):
             audit_round = self.invocation_audit.round(self._state.round)
+        from .review_send_admission import admission_lane, capture_admission
+
+        binding = capture_admission()
+        pipeline = None
+        completed = False
         try:
-            return self._run_l1_phase_body(audit_round)
+            if binding is None:
+                return self._run_l1_phase_body(audit_round)
+            binding.controller.begin_review()
+            from .review_pipeline import make_pipeline, pipeline_context
+
+            pipeline = make_pipeline(
+                self.l1_provider,
+                self.falsifier,
+                _falsify_workers(sys.maxsize, self.falsifier),
+                self.invocation_audit,
+            )
+            with admission_lane("review"), pipeline_context(pipeline):
+                result = self._run_l1_phase_body(audit_round)
+            completed = True
+            return result
         except BaseException as primary:  # noqa: BLE001 - main-thread escaping identity
+            if binding is not None:
+                binding.controller.cancel()
             if audit_round is not None:
                 audit_round.note_escape(primary)
             raise
+        finally:
+            if pipeline is not None:
+                pipeline.close(aborted=not completed)
 
     def _run_l1_phase_body(self, audit_round=None) -> tuple[list[StateFinding], list[dict]]:
         """STATE-08 L1 detect phase. Runs AFTER L0 autofix in LOCAL mode.
@@ -3231,229 +3248,40 @@ class StateMachine:
         self._round_output_tokens += usage.output_tokens
         self._round_cached_tokens += usage.cached_input_tokens
         self._round_duration += duration
-        l1_findings: list[StateFinding] = []
-        falsify_infra_failures: list[str] = []
-        evidence_incomplete: list[str] = []
-        total = len(l1_candidates)
-        # Candidates are independent (one finding in, one verdict out),
-        # and each real falsify call is ~60 s of model time, so they run
-        # on a small pool. map() keeps input order; the per-candidate
-        # bookkeeping is serialised under _lock. FORGE_FALSIFY_WORKERS=1
-        # restores the serial loop, and _falsify_workers forces 1 for
-        # CLI backends (module-global _active_proc in llm_invoke).
-        #
-        # Thread-safety preconditions for anything added inside _one:
-        # progress.emit holds its own lock (progress.py:66); the
-        # falsifier must be reentrant (RealFalsifier holds only the
-        # backend config; llm_invoke's API path keeps no shared state);
-        # every write to self._state or the two lists goes under _lock.
-        _lock = threading.Lock()
+        from .l1_adjudication import adjudicate_candidates
 
-        def _one(item):
-            i, f, audit_scope = item
-            if f.id in context_blocked_ids:
-                return f
-            if f.source in ("INFRA", "UNTRUSTED"):
-                # INFRA: an infra failure, not a code defect to falsify.
-                # UNTRUSTED candidates still need disposition, but their
-                # evidence failed validation and cannot support semantic
-                # falsification. Receipt metadata shares this source.
-                return f
-            progress.emit("falsify %d/%d: %s:%s (%s)" % (i, total, f.file, f.line_range, f.fingerprint))
-            t_falsify = time.monotonic()
-            try:
-                returned = self.falsifier.falsify(
-                    f, **({"host_audit": audit_scope} if audit_scope is not None else {})
-                )
-                from .verify import bound_excerpt_disposition, finding_excerpt_binding
+        from .review_send_admission import admission_lane, capture_admission
+        from .review_pipeline import current_pipeline
 
-                f.disposition = bound_excerpt_disposition(
-                    returned,
-                    getattr(f, "excerpt", None),
-                )
-                if returned is Disposition.CONFIRMED and f.disposition is Disposition.CONFIRMED:
-                    diff_text, local_path, root = self.resolved_review.git_diff, f.file, self.cwd
-                    scope = getattr(self.falsifier, "evidence_scope", None)
-                    if callable(scope):
-                        # Cross-repo: bind "label@rev/path" against the
-                        # owning repository's own diff and root, label stripped.
-                        owned = scope(f)
-                        if owned is not None:
-                            diff_text, local_path, owned_root = owned
-                            root = owned_root or self.cwd
-                    bound = finding_excerpt_binding(
-                        diff_text,
-                        local_path,
-                        f.line_range[0] if f.line_range else 0,
-                        f.excerpt,
-                        cwd=root,
-                    )
-                    if bound is False:
-                        f.disposition = Disposition.UNCERTAIN
-                if returned is Disposition.CONFIRMED and f.disposition is not Disposition.CONFIRMED:
-                    # Issue #46: the falsifier DID adjudicate CONFIRMED; the
-                    # host could not bind finding-owned evidence. That is
-                    # incomplete evidence, not semantic uncertainty and not
-                    # falsifier infra. Raw verdict is not promoted; it is
-                    # recorded so CI cannot PASS and verify refuses.
-                    f.evidence_downgrade = (
-                        "falsifier returned CONFIRMED; host downgraded: "
-                        "finding-owned excerpt missing or not bound to "
-                        f"{f.file}:{f.line_range}"
-                    )
-                    with _lock:
-                        evidence_incomplete.append(f.fingerprint)
-                        self._state.infra_errors.append(
-                            f"evidence incomplete on {f.fingerprint}: {f.evidence_downgrade}"
-                        )
-                progress.emit(
-                    "falsify %d/%d: done %s (%.1fs)"
-                    % (i, total, f.disposition, time.monotonic() - t_falsify)
-                )
-            except (FalsifyProtocolError, InvalidJSONResponseError) as exc:
-                if audit_scope is not None:
-                    from .invocation_review import failure_label, strict_failure
-
-                    if strict_failure(audit_scope, exc):
-                        raise
-                    diagnostic = failure_label(exc)
-                else:
-                    diagnostic = exc
-                # The backend answered, but not in the contract (non-dict,
-                # invalid JSON, no verdict key, unknown verdict). Same infra routing as
-                # an outage so the convergence guard sees it, but named
-                # separately: a dead backend and a model that stopped
-                # following the schema are different problems to fix.
-                f.disposition = Disposition.UNCERTAIN
-                display_failure = "protocol violation"
-                if isinstance(exc, InvalidJSONResponseError) and exc.kind == "no_json":
-                    display_failure = (
-                        "review backend replied, but its result is not valid JSON; review incomplete"
-                    )
-                    diagnostic = f"{display_failure}: {diagnostic}"
-                f.error = f"falsify() protocol violation: {diagnostic}"
-                with _lock:
-                    falsify_infra_failures.append(f.fingerprint)
-                    self._falsify_protocol_findings.append(f)
-                    self._falsify_failed_findings.append(f)
-                    self._state.infra_errors.append(
-                        f"falsify protocol violation on {f.fingerprint}: {diagnostic}"
-                    )
-                progress.emit(
-                    "falsify %d/%d: %s (%.1fs)"
-                    % (i, total, display_failure, time.monotonic() - t_falsify)
-                )
-            except LLMInvokeError as exc:
-                if audit_scope is not None:
-                    from .invocation_review import failure_label, strict_failure
-
-                    if strict_failure(audit_scope, exc):
-                        raise
-                    diagnostic = failure_label(exc)
-                else:
-                    diagnostic = exc
-                # No usable verdict was acquired. Describe the observed
-                # cause without changing failure routing or clean credit.
-                if exc.is_timeout:
-                    failure = "backend timed out"
-                elif exc.kind == "conn":
-                    failure = "backend unavailable"
-                elif exc.kind == "truncated":
-                    failure = "response truncated"
-                elif exc.kind in ("empty", "bad_body", "sse_body"):
-                    failure = "unusable response"
-                elif exc.kind == "credentials":
-                    failure = "credential failure"
-                else:
-                    failure = "invocation failed"
-                # Keep persisted failure prefixes and round accounting stable.
-                # These are observations about a received provider response,
-                # not evidence that the Forge runner or connection failed.
-                observed_failure = (
-                    "review backend reached the output limit without answer text; review incomplete"
-                    if getattr(exc, "reasoning_runaway", False) is True
-                    else None
-                )
-                if observed_failure is not None:
-                    diagnostic = f"{observed_failure}: {diagnostic}"
-                f.disposition = Disposition.UNCERTAIN
-                f.error = f"falsify() {failure}: {diagnostic}"
-                with _lock:
-                    falsify_infra_failures.append(f.fingerprint)
-                    self._falsify_failed_findings.append(f)
-                    self._state.infra_errors.append(
-                        f"falsify {failure} on {f.fingerprint}: {diagnostic}"
-                    )
-                display_failure = observed_failure or failure
-                if audit_scope is not None and isinstance(exc, SendDeadlineError):
-                    display_failure = "send deadline expired before this attempt entered network I/O"
-                progress.emit(
-                    "falsify %d/%d: %s (%.1fs)"
-                    % (i, total, display_failure, time.monotonic() - t_falsify)
-                )
-            except RuntimeError as exc:
-                if audit_scope is not None:
-                    from .invocation_review import failure_label, strict_failure
-
-                    if strict_failure(audit_scope, exc):
-                        raise
-                    diagnostic = failure_label(exc)
-                else:
-                    diagnostic = exc
-                f.disposition = Disposition.UNCERTAIN
-                f.error = f"falsify() raised: {diagnostic}"
-                with _lock:
-                    falsify_infra_failures.append(f.fingerprint)
-                    self._falsify_failed_findings.append(f)
-                    self._state.infra_errors.append(
-                        f"falsify exception on {f.fingerprint}: {diagnostic}"
-                    )
-                progress.emit("falsify %d/%d: failed (%.1fs)" % (i, total, time.monotonic() - t_falsify))
-            except Exception:
-                # Close the event pair before re-raising: whatever
-                # escapes falsify must not leave the stream looking
-                # like the falsify is still running.
-                progress.emit("falsify %d/%d: failed (%.1fs)" % (i, total, time.monotonic() - t_falsify))
-                raise
-            return f
-
-        workers = _falsify_workers(total, self.falsifier)
-        audited_falsifier = False
-        if audit_round is not None:
-            from .falsify_real import RealFalsifier
-
-            audited_falsifier = type(self.falsifier) is RealFalsifier
-
-        # Freeze every eligible finding's view before workers can start.
-        items = [
-            (
-                i,
-                finding,
-                audit_round.falsifier_scope()
-                if audit_round is not None
-                and audited_falsifier
-                and finding.source not in ("INFRA", "UNTRUSTED")
-                and finding.id not in context_blocked_ids
-                else None,
+        binding = capture_admission()
+        pipeline = current_pipeline()
+        if pipeline is not None:
+            if isinstance(observed, L1EvidenceBatch):
+                # An evidence-aware producer must never advertise a plain
+                # candidate-prefix capability. Fail closed on a violation.
+                pipeline.fatal_observed()
+                raise RuntimeError("evidence-aware producer cannot use speculative prefix admission")
+            pipeline.finish_acquisition()
+        if binding is not None:
+            binding.controller.finish_review()
+        use_pipeline = pipeline is not None and pipeline.prepare(l1_candidates)
+        with admission_lane("falsify"):
+            batch = adjudicate_candidates(
+                l1_candidates,
+                self.falsifier,
+                review_diff=self.resolved_review.git_diff,
+                cwd=self.cwd,
+                workers=1 if use_pipeline else _falsify_workers(len(l1_candidates), self.falsifier),
+                audit_round=audit_round,
+                protocol_findings=self._falsify_protocol_findings,
+                failed_findings=self._falsify_failed_findings,
+                infra_errors=self._state.infra_errors,
+                verdict_override=pipeline.verdict if use_pipeline else None,
+                context_blocked_ids=context_blocked_ids,
             )
-            for i, finding in enumerate(l1_candidates, 1)
-        ]
-        if workers <= 1 or total <= 1:
-            l1_findings.extend(_one(item) for item in items)
-        else:
-            from concurrent.futures import ThreadPoolExecutor
-
-            with ThreadPoolExecutor(max_workers=workers) as pool:
-                # map() re-raises the first exception in input order,
-                # which preserves the re-raise arm's semantics.
-                l1_findings.extend(pool.map(_one, items))
-        if any(scope is not None and scope.strict_failed for _, _, scope in items):
-            from .llm_invoke import AuditPersistenceError
-
-            raise AuditPersistenceError() from None
-        self._check_falsify_can_still_converge(falsify_infra_failures)
-        self._check_evidence_can_still_converge(evidence_incomplete)
-        return (l1_findings, l1_excerpts)
+        self._check_falsify_can_still_converge(batch.infra_failures)
+        self._check_evidence_can_still_converge(batch.evidence_incomplete)
+        return (batch.findings, l1_excerpts)
 
     def _check_evidence_can_still_converge(self, downgraded: list[str]) -> None:
         """Stop a run whose reviewers keep omitting bound finding evidence.
@@ -4138,6 +3966,7 @@ class StateMachine:
             import tempfile as _tempfile
             import time as _time
             from .l2_snapshot_reuse import (
+                isolated_mutation_timeout_s,
                 materialize_working_subset,
                 materialized_worktree_digest,
                 run_mutation_isolated_bwrap,
@@ -4229,6 +4058,7 @@ class StateMachine:
                         baseline_cmd=baseline_cmd,
                         mutation_kwargs=_call_kwargs,
                         evidence_out=evidence,
+                        timeout_s=isolated_mutation_timeout_s(baseline_timeout, mutation_timeout),
                         review_root=self._source_root(),
                         expected_system_binds=snap_before.get("system_runtime_binds"),
                     )
@@ -4365,11 +4195,11 @@ class StateMachine:
                                 # local loop stops after this round instead of
                                 # tier-resetting until the round cap.
                                 self._mutation_workspace_blocker = orphan
-                                self._state.infra_errors.append("L2: mutation not measured: " + orphan)
+                                message = "L2: mutation not measured: " + orphan
                             elif linked:
                                 # #132 P3: fail closed, but name the real cause.
                                 prefix = "CI" if self.mode == Mode.CI else "L2"
-                                self._state.infra_errors.append(
+                                message = (
                                     f"{prefix}: mutation not measured: symlinked files are not measured: "
                                     + ", ".join(linked)
                                 )
@@ -4388,11 +4218,18 @@ class StateMachine:
                                     for f in l2_findings[:1]
                                     if getattr(f, "description", "")
                                 ]
-                                self._state.infra_errors.append(
+                                message = (
                                     "L2: invalid bound mutation measurement "
                                     f"(skips={skips or 'none'}; "
                                     f"detail={'; '.join(causes) or 'none'})"
                                 )
+                            self._state.infra_errors.append(message)
+                            # Only a bound snapshot makes this an invalid isolated
+                            # measurement, including preparation failures that fall
+                            # back to host. Ordinary unbound host runs and policy
+                            # skips keep their existing semantics.
+                            if snap_before is not None:
+                                self._l2_infra_error = message
                         elif kind == "not-applicable":
                             self._apply_not_applicable_policy(l2_findings, diff_files)
                         elif self.mode == Mode.CI:
@@ -5774,11 +5611,39 @@ class StateMachine:
             slice_history = [self._slice_snapshot(past) for past in history]
             prior_slices = slice_history[-1] if slice_history else {}
             seen_slices = {identity for snapshot in slice_history for identity in snapshot}
+            slice_findings: dict[str, list[StateFinding]] | None = None
+            bucket_counts: dict[str, int] = {}
+            for finding in product_findings:
+                bucket_counts[finding.fingerprint] = bucket_counts.get(finding.fingerprint, 0) + 1
+            post_image: dict[str, dict[int, str]] | None = None
             for identity, disp in current_slices.items():
                 if disp != Disposition.CONFIRMED.value:
                     continue
                 # Missing legacy metadata is not proof this exact claim was seen.
-                if identity not in seen_slices or prior_slices.get(identity) == Disposition.FIXED.value:
+                if identity not in seen_slices:
+                    if slice_findings is None:
+                        slice_findings = {}
+                        for finding in product_findings:
+                            finding_identity = self._slice_history_identity(finding)
+                            if finding_identity is not None:
+                                slice_findings.setdefault(finding_identity, []).append(finding)
+                    adjacent_lines = self._slice_jitter_adjacent_lines(
+                        slice_findings.get(identity, []),
+                        bucket_counts,
+                        history,
+                        slice_history,
+                    )
+                    if not adjacent_lines:
+                        return _FixpointResult.RESET
+                    if post_image is None:
+                        post_image = self._frozen_post_image()
+                    finding = slice_findings[identity][0]
+                    if not any(
+                        self._excerpt_span_covers(finding, adjacent, post_image)
+                        for adjacent in adjacent_lines
+                    ):
+                        return _FixpointResult.RESET
+                elif prior_slices.get(identity) == Disposition.FIXED.value:
                     return _FixpointResult.RESET
                 if not any(
                     past.get(identity) == Disposition.CONFIRMED.value for past in slice_history
@@ -7000,6 +6865,149 @@ class StateMachine:
             ):
                 out[identity] = finding.disposition
         return {key: value.value for key, value in out.items()}
+
+    def _slice_jitter_adjacent_lines(
+        self,
+        findings: list[StateFinding],
+        bucket_counts: dict[str, int],
+        history: list[dict],
+        slice_history: list[dict[str, str]],
+    ) -> list[int]:
+        if len(findings) != 1:
+            return []
+        finding = findings[0]
+        line_range = finding.line_range
+        if (
+            finding.disposition != Disposition.CONFIRMED
+            or finding.source != "L1"
+            or not finding.id.startswith("l1-")
+            or "-slice-" in finding.id
+            or not finding.id.endswith(f"-{finding.fingerprint}")
+            or bucket_counts.get(finding.fingerprint) != 1
+            or finding.severity != "P3"
+            or not isinstance(line_range, list)
+            or len(line_range) != 2
+            or line_range[0] != line_range[1]
+        ):
+            return []
+        line = line_range[0]
+        candidates: dict[str, int] = {}
+        for adjacent in (line - 1, line + 1):
+            identity = self._slice_history_identity(replace(finding, line_range=[adjacent, adjacent]))
+            if identity is not None:
+                candidates[identity] = adjacent
+        if len(candidates) != 2:
+            return []
+        fingerprint = finding.fingerprint
+        anchor: str | None = None
+        far_identity: str | None = None
+        for row, slices in zip(reversed(history), reversed(slice_history), strict=True):
+            if anchor is not None:
+                # Only a same-source prior confirmation on the far side of the
+                # anchor would make this a second step in the same direction.
+                if (
+                    far_identity is not None
+                    and (not is_host_round(row) or row.get("source_hash") == self.source_hash)
+                    and slices.get(far_identity) == Disposition.CONFIRMED.value
+                ):
+                    return []
+                continue
+            if is_host_round(row):
+                phase_status = row.get("phase_status")
+                acquisition_failures = row.get("acquisition_failures")
+                if (
+                    row.get("source_hash") != self.source_hash
+                    or not isinstance(phase_status, dict)
+                    or phase_status.get("l1") != "returned"
+                    or row.get("clean_credit_action") in ("unavailable", "evidence_rejected")
+                    or not isinstance(acquisition_failures, list)
+                    or acquisition_failures
+                ):
+                    # An unobserved host round is not a missed report: L1 did
+                    # not return, or its evidence was unavailable or rejected.
+                    return []
+            l1 = row.get("l1_fingerprints")
+            dispositions = row.get("dispositions")
+            fixed = row.get("fixed_fingerprints", [])
+            failures = row.get("falsify_protocol_failures", [])
+            slice_failures = row.get("slice_candidate_protocol_failures", [])
+            if (
+                not isinstance(l1, list)
+                or not isinstance(dispositions, dict)
+                or not isinstance(fixed, list)
+                or not isinstance(failures, list)
+                or not isinstance(slice_failures, list)
+            ):
+                return []
+            if fingerprint in failures or any(identity in slice_failures for identity in candidates):
+                return []
+            if not (
+                fingerprint in l1
+                or fingerprint in dispositions
+                or fingerprint in fixed
+                or any(identity in slices for identity in candidates)
+            ):
+                continue
+            if l1.count(fingerprint) != 1:
+                return []
+            # A jittered report can only inherit recurrence from the most
+            # recent mention: it must be a singleton confirmed claim on one
+            # adjacent line, not a changed declaration, non-confirm, or
+            # ambiguous bucket.
+            if dispositions.get(fingerprint) != Disposition.CONFIRMED.value:
+                return []
+            confirmed = [i for i in candidates if slices.get(i) == Disposition.CONFIRMED.value]
+            if len(confirmed) != 1:
+                return []
+            anchor = confirmed[0]
+            far_identity = self._slice_history_identity(
+                replace(finding, line_range=[2 * candidates[anchor] - line] * 2)
+            )
+        if anchor is None:
+            return []
+        return [candidates[anchor]]
+
+    def _frozen_post_image(self) -> dict[str, dict[int, str]]:
+        """Frozen hunk post-image from _receipt_diff, qualified for cross-repo paths."""
+        diff_text = self._receipt_diff() or ""
+        if not diff_text:
+            return {}
+        from .verify import _diff_validation_context
+
+        post_image, _hunks, _exempt = _diff_validation_context(diff_text)
+        return post_image
+
+    @staticmethod
+    def _excerpt_span_covers(
+        finding: StateFinding,
+        adjacent_line: int,
+        post_image: dict[str, dict[int, str]],
+    ) -> bool:
+        """Exact, non-blank, unique multi-line quote covering both lines.
+
+        Stricter than ordinary receipt evidence because jitter credit can
+        avoid RESET; trailing spaces match only when the source has them.
+        """
+        excerpt = finding.excerpt
+        if not isinstance(excerpt, str) or not excerpt.strip():
+            return False
+        quoted = excerpt.removesuffix("\n").split("\n")
+        if len(quoted) < 2 or not all(line.strip() for line in quoted):
+            return False
+        source = post_image.get(finding.file)
+        if not source:
+            return False
+        starts = [
+            start
+            for start in sorted(source)
+            if all(source.get(start + offset) == quoted[offset] for offset in range(len(quoted)))
+        ]
+        if len(starts) != 1:
+            return False
+        span_start = starts[0]
+        span_end = span_start + len(quoted) - 1
+        line = finding.line_range[0]
+        return span_start <= line <= span_end and span_start <= adjacent_line <= span_end
 
     @staticmethod
     def _slice_snapshot(row: dict) -> dict:

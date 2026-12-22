@@ -257,6 +257,59 @@ class TestBucketCollision:
             )
             assert f.severity == "P3" and f.line_range == [979, 979]
 
+    def test_same_description_with_distinct_excerpt_survives_l1_fold(self):
+        """One weak claim must not hide the otherwise identical stronger claim."""
+        from unittest.mock import patch
+
+        from code_forge.factories import build_l1_provider
+        from code_forge.llm_invoke import LLMResult
+
+        diff = (
+            "diff --git a/chat.ts b/chat.ts\n"
+            "--- a/chat.ts\n"
+            "+++ b/chat.ts\n"
+            "@@ -978 +978,2 @@\n"
+            " context\n"
+            "+actual_operation()\n"
+        )
+        resolved = ResolvedReview(
+            source_files=[Path("chat.ts")],
+            baseline_content=None,
+            git_diff=diff,
+            mode_hint="git",
+        )
+        claim = {
+            "file": "chat.ts",
+            "line": 979,
+            "severity": "P1",
+            "description": "The cleanup operation is skipped.",
+        }
+        cited = {**claim, "excerpt": "actual_operation()"}
+        invalid = {**claim, "excerpt": "not_the_actual_operation()"}
+        for first, second in ((invalid, cited), (cited, invalid), (claim, cited)):
+            payload = {
+                "findings": [first, second, second],
+                "code_excerpts": [
+                    {
+                        "file": "chat.ts",
+                        "start_line": 979,
+                        "end_line": 979,
+                        "content": "actual_operation()",
+                    }
+                ],
+            }
+            with patch("code_forge.llm_invoke.llm_invoke") as invoke:
+                invoke.return_value = LLMResult(content=payload, raw_response=None, duration_s=0.1)
+                findings, *_ = build_l1_provider("real", resolved)()
+
+            accepted = [f for f in findings if f.source == "L1"]
+            assert len(accepted) == 6
+            assert len({f.id for f in accepted}) == 6
+            for role in ("qodo", "expert", "adversarial"):
+                pair = [f for f in accepted if f.id.startswith(f"l1-{role}-")]
+                assert [f.excerpt for f in pair] == [first.get("excerpt"), second.get("excerpt")]
+                assert pair[0].fingerprint == pair[1].fingerprint
+
     def test_different_passes_same_bucket_survive(self):
         """Even if two findings are at the same bucket, different passes
         produce different fps -- no collision."""
