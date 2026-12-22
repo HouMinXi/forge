@@ -1530,19 +1530,10 @@ def test_local_parity_mismatch_yields_incomplete_zero_credit_no_cache_no_pass(
             }
         ],
     }
-    with patch.object(
-        llm_invoke,
-        "llm_invoke",
-        lambda *a, **k: llm_invoke.LLMResult(
-            content=copy.deepcopy(reply), usage=llm_invoke.Usage(10, 10)
-        ),
-    ):
-        sm.l1_provider = factories.build_l1_provider(
-            "real",
-            sm.resolved_review,
-            backend=BackendConfig("probe", "api", "probe-model", format="openai"),
-            max_attempts=1,
-        )
+
+    def fake_invoke(*args, **kwargs):
+        return llm_invoke.LLMResult(content=copy.deepcopy(reply), usage=llm_invoke.Usage(10, 10))
+
     binding = {
         "snapshot_digest": "fixture",
         "components": {"worktree_and_test_files_closure": hash_worktree_closure(repo)[0]},
@@ -1556,6 +1547,7 @@ def test_local_parity_mismatch_yields_incomplete_zero_credit_no_cache_no_pass(
         "results_parity_ok": False,
     }
     with (
+        patch.object(llm_invoke, "llm_invoke", side_effect=fake_invoke) as invoke,
         patch("code_forge.l2_snapshot_reuse.capture_l2_snapshot_binding", return_value=binding),
         patch(
             "code_forge.l2_snapshot_reuse.run_mutation_isolated_bwrap",
@@ -1563,7 +1555,18 @@ def test_local_parity_mismatch_yields_incomplete_zero_credit_no_cache_no_pass(
         ) as iso,
         patch.object(sm, "_load_trusted_gate_config", return_value=gate),
     ):
+        sm.l1_provider = factories.build_l1_provider(
+            "real",
+            sm.resolved_review,
+            backend=BackendConfig("probe", "api", "probe-model", format="openai"),
+            max_attempts=1,
+        )
         result = sm.run()
+    passes = ("qodo", "expert", "adversarial")
+    assert invoke.call_count == len(passes)
+    assert sm.l1_provider.reviewer_responses == dict.fromkeys(passes, 1)
+    assert not sm.l1_provider.acquisition_failures
+    assert sm._excerpts_last_round == [dict(reply["code_excerpts"][0], pass_name=p) for p in passes]
     iso.assert_called_once()
     assert result is not Verdict.PASS and sm._state.verdict is not Verdict.PASS
     assert sm._state.consecutive_clean_rounds == 0
