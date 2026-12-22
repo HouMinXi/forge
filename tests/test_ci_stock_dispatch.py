@@ -6,13 +6,15 @@ context, never host prerequisites, package installation, or hosted Actions.
 
 import ast
 import copy
-import os
 from pathlib import Path
 import re
+import shutil
 import subprocess
 
 import pytest
 import yaml
+
+from tests._git_snapshot import commit_snapshot, git_env
 
 ROOT = Path(__file__).resolve().parents[1]
 ENTRY = ROOT / ".github/workflows/linux-tests.yml"
@@ -20,6 +22,19 @@ JOBS = {"plan", "process-contracts", "service-free", "linux-tests"}
 SHA = "a" * 40
 GROUP = "${{ github.event_name }}-${{ github.workflow }}-${{ github.event.pull_request.head.repo.full_name || github.repository }}-${{ github.head_ref || github.ref_name }}"
 REQUEST = "exec >/dev/null 2>&1\nset +x\nset -euo pipefail\n/usr/bin/python3 -I -S -B scripts/ci_stock_runner.py request\n"
+
+
+@pytest.fixture(scope="module")
+def request_repo(tmp_path_factory):
+    repo = tmp_path_factory.mktemp("ci-stock-request") / "repo"
+    paths = ("scripts/ci_stock_runner.py", ".github/workflows/linux-tests.yml")
+    for relative in paths:
+        source = ROOT / relative
+        destination = repo / relative
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(source, destination)
+    commit_snapshot(repo, *paths)
+    return repo
 
 
 def workflow():
@@ -215,24 +230,26 @@ CASES = [
     "case,event,expected,actual,ref,base,accepted", CASES, ids=[c[0] for c in CASES]
 )
 def test_actual_request_command_enforces_event_and_checked_out_source(
-    case, event, expected, actual, ref, base, accepted
+    case, event, expected, actual, ref, base, accepted, request_repo
 ):
-    head = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT, text=True).strip()
+    head = subprocess.check_output(
+        ["git", "rev-parse", "HEAD"], cwd=request_repo, env=git_env(), text=True, timeout=10
+    ).strip()
 
     def resolve(value):
         return {"HEAD": head, "UPPER": head.upper(), "short": head[:7]}.get(value, value)
 
-    env = dict(
-        os.environ,
+    env = git_env(
         GITHUB_EVENT_NAME=event,
         GITHUB_SHA=resolve(actual),
         GITHUB_REF=ref,
         GITHUB_BASE_REF=base,
         EXPECTED_SOURCE_SHA=resolve(expected),
     )
+    copied = yaml.safe_load((request_repo / ".github/workflows/linux-tests.yml").read_text())
     result = subprocess.run(
-        ["bash", "-c", workflow()["jobs"]["plan"]["steps"][1]["run"]],
-        cwd=ROOT,
+        ["bash", "-c", copied["jobs"]["plan"]["steps"][1]["run"]],
+        cwd=request_repo,
         env=env,
         capture_output=True,
         timeout=10,

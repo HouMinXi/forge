@@ -312,6 +312,8 @@ def test_e2big_fallback_runs_original_without_waiver(tmp_path, monkeypatch, succ
         return child
 
     monkeypatch.setattr(evidence.subprocess, "Popen", spawn)
+    monkeypatch.delenv("FORGE_GATE_BINDING", raising=False)
+    monkeypatch.delenv("FORGE_GATE_BOOTSTRAP", raising=False)
     source = (
         "from pathlib import Path\ndef test_known():\n    Path("
         + repr(str(marker))

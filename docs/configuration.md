@@ -150,6 +150,12 @@ entry. A change to the root, a test dependency, or the admitted worktree
 invalidates an earlier entry. A cached native measurement is still subject
 to the current ledger dispositions on every replay.
 
+The isolated sandbox has an outer wall limit derived from the trusted gate
+budget: three baseline runs, the configured mutation timeout (default 600 s),
+the default 1800 s idle-host wait, and bounded probe, results, and process
+cleanup slack. This only bounds the outer wait; it does not change the inner
+baseline, mutation, idle, or results budgets.
+
 ### FORGE_L1_SERIAL
 
 Runs the L1 review passes one at a time instead of in parallel. Only `1`,
@@ -169,6 +175,37 @@ serialises every review child that server launches.
 
 ```bash
 export FORGE_L1_SERIAL=1
+```
+
+---
+
+### FORGE_SEM_PARALLEL_IMPACT
+
+Runs up to four `sem impact` queries at once while graph triage ranks changed
+entities. When unset, parallel impact queries are on. Set
+`FORGE_SEM_PARALLEL_IMPACT=0` to look entities up one at a time. Only `1`,
+`true`, `yes` or `on` (case-insensitive, surrounding whitespace ignored) keep
+it on; an empty string or an unknown value turns it off.
+
+A failed lookup withholds the whole impact table. In parallel mode Forge stops
+submitting queries once it observes a failure and waits for the queries already
+started; serial mode stops at the first failed lookup.
+
+```bash
+export FORGE_SEM_PARALLEL_IMPACT=0
+```
+
+---
+
+### FORGE_SEM_SERIAL_FIRST
+
+Runs the first `sem impact` lookup alone before the remaining queries fan out.
+It is off by default and only the literal value `1` enables it. It takes effect
+only when parallel impact queries are on and there is more than one target
+entity; otherwise the lookup stays on the normal serial path.
+
+```bash
+export FORGE_SEM_SERIAL_FIRST=1
 ```
 
 ---

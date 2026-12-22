@@ -19,6 +19,7 @@ from pathlib import Path
 import yaml
 
 from .diff import get_changed_files
+from .falsify import validate_falsify_timeout_seconds
 from .git import git_diff, resolve_git_ref
 from .verify import _load_receipts
 
@@ -277,6 +278,8 @@ def run_cross_repo(
     focus_spec: str = "",
     scope_ticket_directory: Path | None = None,
     diagnostic_ticket_directory: Path | None = None,
+    falsify_timeout_s: int = 0,
+    falsify_idle_timeout_s: int = 0,
     _diagnostic_completion=None,
 ):
     """Orchestrate cross-repo parallel review.
@@ -290,9 +293,13 @@ def run_cross_repo(
     thread completion and receipt collection. Per-repo temporary cwds isolate
     review state while source transactions remain serialized.
     output_fn also receives immediate advisories from the primary worker thread.
+    falsify_timeout_s and falsify_idle_timeout_s bound each repo's falsifier
+    wall-clock and idle timeouts in seconds; 0 keeps the falsifier default.
 
     Returns the joint Verdict (primary-authoritative).
     """
+    validate_falsify_timeout_seconds(falsify_timeout_s, "falsify_timeout_s")
+    validate_falsify_timeout_seconds(falsify_idle_timeout_s, "falsify_idle_timeout_s")
     from .autofix import NoChangeAutoFixer
     from .baseline import ResolvedReview
     from .factories import build_falsifier, build_l1_provider
@@ -402,7 +409,13 @@ def run_cross_repo(
 
         # Reuse one falsifier per repository across the joint and local paths.
         repo_falsifiers = {
-            e["label"]: build_falsifier(engine_choice, diff_text=e["diff"], backend=backend)
+            e["label"]: build_falsifier(
+                engine_choice,
+                diff_text=e["diff"],
+                backend=backend,
+                falsify_timeout_s=falsify_timeout_s,
+                falsify_idle_timeout_s=falsify_idle_timeout_s,
+            )
             for e in repo_entries
         }
         with _PerRepoCwdCleanup() as stack:

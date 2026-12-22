@@ -1,13 +1,20 @@
 """Real repository/provider/receipt identity regression tests."""
 
 import json
+from dataclasses import replace
+from pathlib import Path
 
 import pytest
 
 from code_forge import cross_repo, llm_invoke, machine
-from code_forge.source import compute_source_hash
+from code_forge.autofix import StubAutoFixer
+from code_forge.baseline import ResolvedReview
+from code_forge.disposition import Disposition
+from code_forge.falsify import StubFalsifier
 from code_forge.llm_invoke import LLMResult, Usage
-from code_forge.state import Mode, Verdict
+from code_forge.machine import _FixpointResult
+from code_forge.source import compute_source_hash
+from code_forge.state import Mode, StateFinding, Verdict
 from code_forge.verify import _load_receipts, parse_diff_files, run_verify
 from tests.test_cross_repo import _make_repo
 
@@ -217,3 +224,132 @@ def test_empty_primary_still_attests_sibling(tmp_path, monkeypatch):
 
 def test_findings_keep_repository_and_falsifier_diff(tmp_path, monkeypatch):
     run_case(tmp_path, monkeypatch, same_name=True, with_findings=True)
+
+
+EXCERPT = "y = 2\nz = 3"
+SIBLING_DIFF = (
+    "diff --git a/pkg/a.py b/pkg/a.py\n--- a/pkg/a.py\n+++ b/pkg/a.py\n"
+    "@@ -1,1 +1,2 @@\n x = 1\n+sibling = 2\n"
+)
+
+
+def _diff(*, lines=None):
+    added = list(lines or ["+y = 2", "+z = 3"])
+    body = [" x = 1", *added, *(f"+pad{i} = {i}" for i in range(20)), " w = 4"]
+    head = "diff --git a/pkg/a.py b/pkg/a.py\n--- a/pkg/a.py\n+++ b/pkg/a.py\n"
+    return f"{head}@@ -1,2 +1,{len(body)} @@\n" + "\n".join(body) + "\n"
+
+
+def _qualified_path(label, diff):
+    return f"{label}@{compute_source_hash(git_diff=diff)}/pkg/a.py"
+
+
+def _finding(file, excerpt=EXCERPT):
+    return StateFinding(
+        "l1-qodo-fp",
+        "fp",
+        "L1",
+        Disposition.CONFIRMED,
+        file,
+        [2, 2],
+        "P3: bug",
+        severity="P3",
+        excerpt=excerpt,
+    )
+
+
+def _machine(tmp_path, finding, *, repos=None, diff=""):
+    sm = machine.StateMachine(
+        mode=Mode.LOCAL,
+        falsifier=StubFalsifier(),
+        autofixer=StubAutoFixer(),
+        revert_fn=lambda _f: None,
+        resolved_review=ResolvedReview([Path("pkg/a.py")], None, diff, "git"),
+        source_hash=compute_source_hash(git_diff=diff),
+        baseline_spec_repr="empty",
+        cwd=tmp_path,
+        registry={},
+        reviewed_repositories=repos,
+    )
+    sm.coverage_l1_active = False
+    sm._state.findings = [finding]
+
+    def row(identity):
+        return {
+            "dispositions": {finding.fingerprint: "CONFIRMED"},
+            "l1_fingerprints": [finding.fingerprint],
+            "slice_candidate_dispositions": {identity: "CONFIRMED"},
+        }
+
+    sm._state.round_history = [
+        row(sm._slice_history_identity(replace(finding, line_range=[3, 3]))),
+        row(sm._slice_history_identity(finding)),
+    ]
+    return sm
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "qualified",
+        "single-repo",
+        "unqualified-cross-repo",
+        "old-hash",
+        "sibling-same-name",
+        "all-empty",
+    ],
+)
+def test_slice_jitter_path_and_empty_diff(tmp_path, case):
+    expected = _FixpointResult.CLEAN if case in ("qualified", "single-repo") else _FixpointResult.RESET
+    primary, sibling = _diff(), SIBLING_DIFF
+    both = {"primary": primary, "sibling": sibling}
+    repos, diff, file = {
+        "single-repo": (None, primary, "pkg/a.py"),
+        "qualified": (both, primary, _qualified_path("primary", primary)),
+        "unqualified-cross-repo": (both, primary, "pkg/a.py"),
+        "old-hash": (both, primary, f"primary@{'0' * 64}/pkg/a.py"),
+        "sibling-same-name": (both, primary, _qualified_path("sibling", sibling)),
+        "all-empty": ({"primary": ""}, "", _qualified_path("primary", "")),
+    }[case]
+    sm = _machine(tmp_path, _finding(file), repos=repos, diff=diff)
+    assert sm._product_history(prior=True) == sm._state.round_history[:1]
+    assert sm._fixpoint_reached() is expected
+
+
+@pytest.mark.parametrize(
+    ("source", "excerpt", "expected"),
+    [
+        pytest.param(["+y = 2", "+", "+z = 3"], "y = 2\n\nz = 3", _FixpointResult.RESET, id="blank"),
+        pytest.param(["+y = 2 ", "+z = 3"], "y = 2 \nz = 3", _FixpointResult.CLEAN, id="space-match"),
+        pytest.param(["+y = 2", "+z = 3"], "y = 2 \nz = 3", _FixpointResult.RESET, id="space-mismatch"),
+        pytest.param(
+            ["+y = 2", "+z = 3"], "y = 2\nz = 3\n", _FixpointResult.CLEAN, id="single-final-lf"
+        ),
+        pytest.param(
+            ["+y = 2", "+z = 3"], "y = 2\nz = 3\n\n", _FixpointResult.RESET, id="trailing-blank"
+        ),
+        pytest.param(["+y = 2", "+z = 3"], "y = 2", _FixpointResult.RESET, id="single"),
+        pytest.param(["+y = 2", "+z = 3"], "x = 1\ny = 2", _FixpointResult.RESET, id="no-adjacent"),
+    ],
+)
+def test_slice_jitter_excerpt_exactness(tmp_path, source, excerpt, expected):
+    primary = _diff(lines=source)
+    repos = {"primary": primary}
+    sm = _machine(
+        tmp_path, _finding(_qualified_path("primary", primary), excerpt), repos=repos, diff=primary
+    )
+    assert sm._fixpoint_reached() is expected
+
+
+@pytest.mark.parametrize(
+    ("duplicate_in_hunk", "expected"),
+    [(False, _FixpointResult.CLEAN), (True, _FixpointResult.RESET)],
+)
+def test_slice_jitter_uniqueness_uses_only_frozen_diff(tmp_path, duplicate_in_hunk, expected):
+    lines = ["+y = 2", "+z = 3"] + (["+y = 2", "+z = 3"] if duplicate_in_hunk else [])
+    primary = _diff(lines=lines)
+    (tmp_path / "pkg").mkdir()
+    (tmp_path / "pkg" / "a.py").write_text("y = 2\nz = 3\ny = 2\nz = 3\n")
+    repos = {"primary": primary}
+    sm = _machine(tmp_path, _finding(_qualified_path("primary", primary)), repos=repos, diff=primary)
+    assert sm._fixpoint_reached() is expected

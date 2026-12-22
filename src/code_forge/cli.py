@@ -3833,6 +3833,8 @@ def _cross_repo_verdict_or_none(
     focus_spec: str = "",
     scope_ticket_directory: Path | None = None,
     diagnostic_ticket_directory: Path | None = None,
+    falsify_timeout_s: int = 0,
+    falsify_idle_timeout_s: int = 0,
 ) -> Optional[Verdict]:
     """Decide and execute cross-repo dispatch, or return None to fall through."""
     _gate_raw, _gate_siblings = _load_gate_siblings(gate_yaml_path)
@@ -3881,6 +3883,8 @@ def _cross_repo_verdict_or_none(
                 max_fix_attempts=max_fix,
                 clean_round_threshold=_clean_threshold,
                 focus_spec=focus_spec,
+                falsify_timeout_s=falsify_timeout_s,
+                falsify_idle_timeout_s=falsify_idle_timeout_s,
                 **({"_diagnostic_completion": completion} if completion is not None else {}),
                 **(
                     {"scope_ticket_directory": scope_ticket_directory}
@@ -4279,6 +4283,8 @@ def _dispatch_cross_repo(
     focus_spec="",
     scope_ticket_directory=None,
     diagnostic_ticket_directory=None,
+    falsify_timeout_s=0,
+    falsify_idle_timeout_s=0,
 ) -> "Verdict | None":
     """Cross-repo dispatch. Returns Verdict if siblings exist, None otherwise."""
     _cv = _cross_repo_verdict_or_none(
@@ -4294,6 +4300,8 @@ def _dispatch_cross_repo(
         _clean_threshold=_clean_threshold,
         warn=warn,
         focus_spec=focus_spec,
+        falsify_timeout_s=falsify_timeout_s,
+        falsify_idle_timeout_s=falsify_idle_timeout_s,
         **(
             {"scope_ticket_directory": scope_ticket_directory}
             if scope_ticket_directory is not None
@@ -5917,6 +5925,7 @@ def _run(args, env, cwd: Path, *, audit_diagnostics=None) -> Verdict:
             focus_spec=(
                 yaml_focus + ("\n\n" if yaml_focus and _focus_file_content else "") + _focus_file_content
             ),
+            **falsify_timeout_opts,
             **(
                 {"scope_ticket_directory": scope_ticket_directory}
                 if scope_ticket_directory is not None

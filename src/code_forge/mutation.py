@@ -56,6 +56,8 @@ from .state import StateFinding
 # Marker in the scoped setup.cfg. User files without it are snapshotted
 # and restored after the run; a leftover marked file is deleted.
 _CODE_FORGE_CFG_MARKER = "# managed-by-code-forge-mutation"
+MUTATION_IMPORT_PROBE_TIMEOUT_S = 30
+MUTATION_RESULTS_TIMEOUT_S = 10
 
 
 @dataclass
@@ -570,7 +572,7 @@ def _resolve_mutmut_invocation(
             probe = run_owned_command(
                 [python, "-c", "import mutmut"],
                 capture_output=True,
-                timeout=30,
+                timeout=MUTATION_IMPORT_PROBE_TIMEOUT_S,
                 check=False,
                 cwd=cwd,
                 env=env,
@@ -2179,7 +2181,7 @@ def _run_mutation(
                 text=True,
                 encoding="utf-8",
                 errors="replace",
-                timeout=10,
+                timeout=MUTATION_RESULTS_TIMEOUT_S,
                 check=False,
                 cwd=repo_root,
                 env=run_env,
