@@ -40,6 +40,7 @@ from .reviewer_json import (
     _strip_fence,
 )
 from .state import StateFinding, record_provider_failure, provider_failure_snapshot
+from .review_send_admission import capture_admission, run_with_admission
 
 
 _RAW_RESPONSE_REFUSED = object()
@@ -993,7 +994,13 @@ def build_l1_provider(
             with ThreadPoolExecutor(
                 max_workers=len(pass_configs),
             ) as pool:
-                futures = [pool.submit(_run_pass, i) for i in range(len(pass_configs))]
+                binding = capture_admission()
+                futures = [
+                    pool.submit(run_with_admission, binding, _run_pass, i)
+                    if binding is not None
+                    else pool.submit(_run_pass, i)
+                    for i in range(len(pass_configs))
+                ]
                 for i, f in enumerate(futures):
                     try:
                         pass_results.append(f.result())
@@ -1603,9 +1610,11 @@ def build_grouped_l1_provider(
                     _ACTIVE_INVOCATION_SEND_GATE.reset(tok_sg)
                     _CONCURRENT_GROUP_DISPATCH.reset(tok_c1)
 
+            binding = capture_admission()
+
             def execute(index):
                 with group_context(index):
-                    return providers[index][1]()
+                    return run_with_admission(binding, providers[index][1])
 
             def fold(index, result):
                 lease = group_leases[index]

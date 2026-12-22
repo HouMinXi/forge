@@ -3066,9 +3066,18 @@ class StateMachine:
             and self.l1_provider.supports_invocation_audit
         ):
             audit_round = self.invocation_audit.round(self._state.round)
+        from .review_send_admission import admission_lane, capture_admission
+
+        binding = capture_admission()
         try:
-            return self._run_l1_phase_body(audit_round)
+            if binding is None:
+                return self._run_l1_phase_body(audit_round)
+            binding.controller.begin_review()
+            with admission_lane("review"):
+                return self._run_l1_phase_body(audit_round)
         except BaseException as primary:  # noqa: BLE001 - main-thread escaping identity
+            if binding is not None:
+                binding.controller.cancel()
             if audit_round is not None:
                 audit_round.note_escape(primary)
             raise
@@ -3101,17 +3110,23 @@ class StateMachine:
         self._round_duration += duration
         from .l1_adjudication import adjudicate_candidates
 
-        batch = adjudicate_candidates(
-            l1_candidates,
-            self.falsifier,
-            review_diff=self.resolved_review.git_diff,
-            cwd=self.cwd,
-            workers=_falsify_workers(len(l1_candidates), self.falsifier),
-            audit_round=audit_round,
-            protocol_findings=self._falsify_protocol_findings,
-            failed_findings=self._falsify_failed_findings,
-            infra_errors=self._state.infra_errors,
-        )
+        from .review_send_admission import admission_lane, capture_admission
+
+        binding = capture_admission()
+        if binding is not None:
+            binding.controller.finish_review()
+        with admission_lane("falsify"):
+            batch = adjudicate_candidates(
+                l1_candidates,
+                self.falsifier,
+                review_diff=self.resolved_review.git_diff,
+                cwd=self.cwd,
+                workers=_falsify_workers(len(l1_candidates), self.falsifier),
+                audit_round=audit_round,
+                protocol_findings=self._falsify_protocol_findings,
+                failed_findings=self._falsify_failed_findings,
+                infra_errors=self._state.infra_errors,
+            )
         self._check_falsify_can_still_converge(batch.infra_failures)
         self._check_evidence_can_still_converge(batch.evidence_incomplete)
         return (batch.findings, l1_excerpts)

@@ -19,6 +19,7 @@ from .disposition import Disposition
 from .falsify import Falsifier
 from .llm_invoke import FalsifyProtocolError, InvalidJSONResponseError, LLMInvokeError, SendDeadlineError
 from .state import StateFinding
+from .review_send_admission import capture_admission, run_with_admission
 
 
 @dataclass(frozen=True)
@@ -244,7 +245,11 @@ def adjudicate_candidates(
         with ThreadPoolExecutor(max_workers=workers) as pool:
             # map() re-raises the first exception in input order,
             # which preserves the re-raise arm's semantics.
-            l1_findings.extend(pool.map(_one, items))
+            binding = capture_admission()
+            if binding is None:
+                l1_findings.extend(pool.map(_one, items))
+            else:
+                l1_findings.extend(pool.map(lambda item: run_with_admission(binding, _one, item), items))
     if any(scope is not None and scope.strict_failed for _, _, scope in items):
         from .llm_invoke import AuditPersistenceError
 
