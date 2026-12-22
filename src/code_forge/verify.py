@@ -619,9 +619,8 @@ def _restore_earned_window(
 
 
 def _evidence_downgrade_refusal(cwd: Path, diff_sha256: str) -> VerifyResult | None:
-    """Issue #46: refuse while the reviewed source still has an unresolved
-    host evidence downgrade, on every verify path (default selection,
-    explicit cycles, require_convergence=False).
+    """Refuse unresolved host evidence for this source on every verify path
+    (default selection, explicit cycles, require_convergence=False).
 
     Reads state.json as raw JSON so schema/load quirks cannot hide it.
     Explicit outcomes for the non-matching cases:
@@ -661,8 +660,32 @@ def _evidence_downgrade_refusal(cwd: Path, diff_sha256: str) -> VerifyResult | N
             1,
             0,
         )
-    if data.get("source_hash") != diff_sha256:
+    source_hash = data.get("source_hash")
+    marker = data.get("l1_evidence_record_incomplete", False)
+    if type(marker) is not bool or marker:
+        from .state import valid_evidence_gap_source
+
+        if not valid_evidence_gap_source(source_hash):
+            return VerifyResult(False, "host evidence record lacks valid source identity", 1, 0)
+        if source_hash == diff_sha256:
+            return VerifyResult(False, "incomplete host evidence record", 1, 0)
+    if "l1_evidence_gaps" in data:
+        from .state import valid_evidence_gap_source
+
+        gaps = data["l1_evidence_gaps"]
+        if (type(gaps) is not list or gaps) and not valid_evidence_gap_source(source_hash):
+            return VerifyResult(False, "host evidence gaps lack valid source identity", 1, 0)
+    if source_hash != diff_sha256:
         return None
+    # An incomplete native batch may have no representable finding. Its
+    # host-owned gap record still precludes attestation, even when an older
+    # selected cycle has complete receipts. Preserve the legacy absent field.
+    if "l1_evidence_gaps" in data:
+        gaps = data["l1_evidence_gaps"]
+        if type(gaps) is not list:
+            return VerifyResult(False, "malformed host evidence gaps", 1, 0)
+        if gaps:
+            return VerifyResult(False, "unresolved host evidence gaps", 1, 0)
     findings = data.get("findings")
     if not isinstance(findings, list):
         return None

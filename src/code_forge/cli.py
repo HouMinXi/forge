@@ -1539,6 +1539,18 @@ def _build_parser() -> argparse.ArgumentParser:
     candidate_parser.add_argument("--diff-sha256", required=True)
     candidate_parser.add_argument("--reply", required=True, action="append", type=Path)
 
+    evidence_audit_parser = subparsers.add_parser(
+        "evidence-receipt-audit",
+        help="inspect a recorded offline evidence packet (never grants review credit)",
+    )
+    evidence_audit_parser.add_argument("--packet", required=True, type=Path)
+    evidence_audit_parser.add_argument(
+        "--timeout-ms", type=int, default=10000, help="maximum offline inspection time in milliseconds"
+    )
+    evidence_audit_parser.add_argument("--source-repo", type=Path)
+    evidence_audit_parser.add_argument("--source-tree")
+    evidence_audit_parser.add_argument("--source-scope")
+
     # --- EVAL subcommand: false-green rate evaluation ---
     eval_parser = subparsers.add_parser(
         "eval",
@@ -3405,6 +3417,7 @@ def main() -> int:
         "scope-history",
         "diagnostic-history",
         "candidate-replay",
+        "evidence-receipt-audit",
         "gate-check",
         "mutation-check",
         "e2e-check",
@@ -3444,6 +3457,19 @@ def main() -> int:
         from .candidate_replay import run
 
         return run(args.diff, args.diff_sha256, args.reply)
+
+    if args.subcommand == "evidence-receipt-audit":
+        from .evidence_receipt_audit import LocalSnapshot, run
+
+        supplied = (args.source_repo, args.source_tree, args.source_scope)
+        if any(value is not None for value in supplied):
+            if any(value is None for value in supplied):
+                print("code-forge: all explicit snapshot arguments are required", file=sys.stderr)
+                return EXIT_CLI_ERROR
+            snapshot = LocalSnapshot(*supplied)
+        else:
+            snapshot = None
+        return run(args.packet, timeout_ms=args.timeout_ms, snapshot=snapshot)
 
     # Historical inspection never executes a review or grants current-run credit.
     if args.subcommand == "scope-history":

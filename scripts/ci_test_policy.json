@@ -413,6 +413,7 @@
     "tests/test_request_headers_contract.py": 0.004,
     "tests/test_resume_receipt_provenance.py": 32.479,
     "tests/test_retry_diagnostics_contract.py": 0.008,
+    "tests/test_review_dag_evidence_combination.py": 5.0,
     "tests/test_review_interruption_source_controls.py": 19.712,
     "tests/test_review_pass_evidence_contract.py": 63.182,
     "tests/test_review_pipeline.py": 30.0,

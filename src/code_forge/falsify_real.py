@@ -9,7 +9,7 @@ from __future__ import annotations
 from collections.abc import Callable
 from dataclasses import dataclass, replace
 from io import StringIO
-from typing import Optional
+from typing import Optional, TYPE_CHECKING
 
 import unidiff
 
@@ -20,6 +20,9 @@ from .falsify_api_shape import asserts_external_api_shape
 from .falsify_receipt import check_receipt
 from .llm_invoke import FalsifyProtocolError, ReplyKeys, llm_invoke
 from .state import StateFinding
+
+if TYPE_CHECKING:
+    from .visible_evidence import LocalReviewContext
 
 _PROMPT_PREFIX = (
     "You are a code review verifier.  A reviewer flagged the following "
@@ -232,11 +235,13 @@ class RealFalsifier(Falsifier):
         observer: Callable[[FalsificationObservation], object] | None = None,
         falsify_timeout_s: int = 0,
         falsify_idle_timeout_s: int = 0,
+        local_fixture_context: LocalReviewContext | None = None,
     ):
         # Trusted in-process callers only. No config, model, or CLI input can
         # enable this internal observer; it must be safe to call concurrently.
         self._observer = observer
         self._backend = backend
+        self._local_fixture_context = local_fixture_context
         self._falsify_timeout_s = validate_falsify_timeout_seconds(
             falsify_timeout_s, "falsify_timeout_s"
         )
@@ -326,14 +331,59 @@ class RealFalsifier(Falsifier):
             invoke_extra["idle_timeout_s"] = self._falsify_idle_timeout_s
         if host_audit is not None:
             invoke_extra["host_audit"] = host_audit
-        result = llm_invoke(
-            prompt,
-            backend=effective_be,
-            expected_keys=frozenset({"verdict", "reasoning"}),
-            reply_keys=_FALSIFY_REPLY_KEYS,
-            **invoke_extra,
-        )
-        response = result.content
+        if self._local_fixture_context is None:
+            result = llm_invoke(
+                prompt,
+                backend=effective_be,
+                expected_keys=frozenset({"verdict", "reasoning"}),
+                reply_keys=_FALSIFY_REPLY_KEYS,
+                **invoke_extra,
+            )
+            response = result.content
+        else:
+            # The explicit context path is confined to a local, fixed-reply
+            # test. It never resolves credentials or enters model routing.
+            import json
+
+            from .llm_invoke import _invoke_openai
+            from .numbered_response import _reject_constant, _unique_object
+            from .visible_evidence import LocalReviewContext, VisibilityError
+
+            if (
+                type(self._local_fixture_context) is not LocalReviewContext
+                or effective_be is None
+                or effective_be.type != "api"
+                or effective_be.format != "openai"
+                or effective_be.stream
+                or host_audit is not None
+                or self._falsify_idle_timeout_s
+            ):
+                raise FalsifyProtocolError("unsupported explicit local context transport", raw=None)
+            try:
+                prepared = self._local_fixture_context.prepare(
+                    prompt,
+                    finding_id=finding.id,
+                    file=finding.file,
+                    line_range=finding.line_range,
+                    excerpt=finding.excerpt,
+                )
+            except VisibilityError as exc:
+                raise FalsifyProtocolError(
+                    "explicit local required context incomplete", raw=None
+                ) from exc
+            # Use the same physical send scope without entering model routing.
+            text, _ = _invoke_openai(
+                prepared,
+                effective_be,
+                "fixture-not-a-secret",
+                min(5, self._falsify_timeout_s or 5),
+            )
+            try:
+                response = json.loads(
+                    text, object_pairs_hook=_unique_object, parse_constant=_reject_constant
+                )
+            except (ValueError, RecursionError) as exc:
+                raise FalsifyProtocolError("invalid explicit local fixture verdict", raw=None) from exc
 
         if not isinstance(response, dict):
             raise FalsifyProtocolError(

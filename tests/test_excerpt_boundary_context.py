@@ -821,9 +821,12 @@ def test_receipt_producer_accepts_frozen_context(candidate):
 
 def test_machine_round_and_quality_use_frozen_context(candidate):
     from code_forge.machine import StateMachine
+    from code_forge.state import State
 
     root, diff, excerpt = candidate
     machine = object.__new__(StateMachine)
+    # The round gate now consumes persisted L1 evidence-gap state.
+    machine._state = State()
     machine.cwd = root
     machine._receipt_diff = lambda: diff
     machine._last_receipt_write_errors = []

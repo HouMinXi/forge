@@ -28,7 +28,7 @@ from collections.abc import Callable
 from dataclasses import asdict, dataclass, field, replace
 from enum import Enum
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import NamedTuple, TYPE_CHECKING
 
 if TYPE_CHECKING:
     from .advisory import AdvisoryFinding, AxisRunner
@@ -79,6 +79,8 @@ from .mutation_findings import (
 from .parsers.base import Finding, ToolError
 from .state import (
     Mode,
+    L1EvidenceGap,
+    validate_l1_evidence_gaps,
     ROUND_PHASES,
     State,
     StateFinding,
@@ -98,9 +100,29 @@ from .state import (
     validate_round_history,
 )
 
+
 # L1 candidate provider type alias.
-# Returns (candidates, excerpts, usage, duration_s) 4-tuple.
-L1Provider = Callable[[], tuple[list[StateFinding], list[dict], Usage, float]]
+# Legacy providers return a 4-tuple; explicit host gaps opt into the typed batch.
+@dataclass(frozen=True, slots=True)
+class ContextBlockedFinding:
+    """Host-declared inability to safely submit an already identified finding."""
+
+    finding_id: str
+    gap: L1EvidenceGap
+
+
+class L1EvidenceBatch(NamedTuple):
+    """Explicit host evidence gaps travel with the original provider result."""
+
+    candidates: list[StateFinding]
+    excerpts: list[dict]
+    usage: Usage
+    duration: float
+    gaps: tuple[L1EvidenceGap, ...]
+    context_blocked: tuple[ContextBlockedFinding, ...] = ()
+
+
+L1Provider = Callable[[], tuple[list[StateFinding], list[dict], Usage, float] | L1EvidenceBatch]
 
 
 @dataclass(frozen=True)
@@ -1237,6 +1259,26 @@ class StateMachine:
                 self._state.infra_errors.append(admission_error)
             self._persist_state()
             progress.emit(admission_error)
+            return Verdict.FAIL
+        if self.mode == Mode.LOCAL and (
+            self._state.l1_evidence_gaps or self._state.l1_evidence_record_incomplete
+        ):
+            # The current persisted gap format lacks the original response and
+            # manifest needed to resume its settlement. A fresh provider result
+            # must not silently replace that evidence or earn recovery credit.
+            error = (
+                "host evidence gap recovery is unsupported; retain the original "
+                "state and receipts before starting a separate review"
+            )
+            changed = self._state.verdict is not Verdict.FAIL or self._state.converged
+            self._state.verdict = Verdict.FAIL
+            self._state.converged = False
+            if error not in self._state.infra_errors:
+                self._state.infra_errors.append(error)
+                changed = True
+            if changed:
+                self._persist_state()
+            progress.emit(error)
             return Verdict.FAIL
         if self._state.env_manifest is None and self.cwd and self.cwd.exists():
             from .manifest import extract_manifest
@@ -3115,7 +3157,90 @@ class StateMachine:
             def operation():
                 return self.l1_provider.call_with_audit(audit_round)
 
-        l1_candidates, l1_excerpts, usage, duration = self._observe_phase("l1", operation)
+        observed = self._observe_phase("l1", operation)
+        context_blocked_ids: set[str] = set()
+        if isinstance(observed, L1EvidenceBatch):
+            try:
+                validate_l1_evidence_gaps(observed.gaps)
+            except ValueError:
+                self._state.l1_evidence_record_incomplete = True
+                self._state.verdict = Verdict.FAIL
+                self._state.converged = False
+                self._state.infra_errors.append("invalid host evidence gap collection")
+                self._persist_state()
+                raise
+            self._state.l1_evidence_gaps = observed.gaps
+            l1_candidates, l1_excerpts, usage, duration = observed[:4]
+            if observed.gaps:
+                # Checkpoint proof loss before any further work. Existing
+                # valid siblings remain in the ordinary candidate list.
+                self._state.converged = False
+                self._state.verdict = Verdict.PENDING
+            # A missing required context is different from an unbound slot.
+            # Keep the original candidate, but never dispatch it for a normal
+            # falsification result. Host records must match one candidate and
+            # one persisted gap each, so a sibling cannot inherit its status.
+            expected_context_gaps = {
+                gap for gap in observed.gaps if gap.reason == "required_context_incomplete"
+            }
+            blocked = observed.context_blocked
+
+            def reject_context_record(reason: str) -> None:
+                # Preserve the physical gap, never a disputed association.
+                self._state.l1_evidence_gaps = tuple(
+                    replace(gap, finding_id=None) for gap in observed.gaps
+                )
+                self._state.l1_evidence_record_incomplete = True
+                self._state.verdict = Verdict.FAIL
+                self._state.converged = False
+                if reason not in self._state.infra_errors:
+                    self._state.infra_errors.append(reason)
+                self._persist_state()
+                raise ValueError(reason)
+
+            if type(blocked) is not tuple or any(
+                type(item) is not ContextBlockedFinding
+                or type(item.finding_id) is not str
+                or not item.finding_id
+                or type(item.gap) is not L1EvidenceGap
+                for item in blocked
+            ):
+                reject_context_record("invalid host required-context record")
+            if (
+                len(blocked) != len(expected_context_gaps)
+                or {item.gap for item in blocked} != expected_context_gaps
+            ):
+                reject_context_record("unmatched host required-context gap")
+            if blocked and (
+                type(l1_candidates) is not list
+                or any(not isinstance(f, StateFinding) for f in l1_candidates)
+            ):
+                reject_context_record("invalid host candidate collection")
+            associations: dict[L1EvidenceGap, L1EvidenceGap] = {}
+            for item in blocked:
+                matches = [f for f in l1_candidates if f.id == item.finding_id]
+                if (
+                    item.finding_id in context_blocked_ids
+                    or item.gap.finding_id not in (None, item.finding_id)
+                    or len(matches) != 1
+                    or matches[0].source != "L1"
+                ):
+                    reject_context_record("unmatched host context-blocked candidate")
+                try:
+                    associations[item.gap] = replace(item.gap, finding_id=item.finding_id)
+                except ValueError:
+                    reject_context_record("invalid host context-blocked candidate identity")
+                context_blocked_ids.add(item.finding_id)
+                matches[0].disposition = Disposition.UNCERTAIN
+                matches[0].error = "host required context incomplete; falsifier not invoked"
+            if observed.gaps:
+                # Publish the complete validated association in the same
+                # checkpoint as the gap, before any sibling can be dispatched.
+                self._state.l1_evidence_gaps = tuple(associations.get(gap, gap) for gap in observed.gaps)
+                validate_l1_evidence_gaps(self._state.l1_evidence_gaps)
+                self._persist_state()
+        else:
+            l1_candidates, l1_excerpts, usage, duration = observed
         pass_usage = getattr(self.l1_provider, "pass_usage", None)
         self._round_pass_usage = None if pass_usage is None else [dict(row) for row in pass_usage]
         # Accumulate round-level token usage (H3: applied after round ends)
@@ -3131,6 +3256,11 @@ class StateMachine:
         binding = capture_admission()
         pipeline = current_pipeline()
         if pipeline is not None:
+            if isinstance(observed, L1EvidenceBatch):
+                # An evidence-aware producer must never advertise a plain
+                # candidate-prefix capability. Fail closed on a violation.
+                pipeline.fatal_observed()
+                raise RuntimeError("evidence-aware producer cannot use speculative prefix admission")
             pipeline.finish_acquisition()
         if binding is not None:
             binding.controller.finish_review()
@@ -3147,6 +3277,7 @@ class StateMachine:
                 failed_findings=self._falsify_failed_findings,
                 infra_errors=self._state.infra_errors,
                 verdict_override=pipeline.verdict if use_pipeline else None,
+                context_blocked_ids=context_blocked_ids,
             )
         self._check_falsify_can_still_converge(batch.infra_failures)
         self._check_evidence_can_still_converge(batch.evidence_incomplete)
@@ -4337,6 +4468,14 @@ class StateMachine:
         _receipt_gate_terminal_errors at the terminal.
         """
         errors: list[str] = list(self._last_receipt_write_errors)
+        if self._state.l1_evidence_record_incomplete:
+            errors.append(
+                _ReceiptDiagnosticError("incomplete host evidence record", "RECEIPT_INVALID_GATE")
+            )
+        if self._state.l1_evidence_gaps:
+            errors.append(
+                _ReceiptDiagnosticError("unresolved host evidence gaps", "RECEIPT_INVALID_GATE")
+            )
         if self._attempted_last_round:
             errors.append(
                 _ReceiptDiagnosticError(_ATTEMPTED_EVIDENCE_GATE_ERROR, "RECEIPT_INVALID_GATE")
@@ -4778,6 +4917,8 @@ class StateMachine:
                 a is not b for a, b in zip(self._attempted_last_round, snapshot.attempts, strict=True)
             )
             or self._state.findings
+            or self._state.l1_evidence_gaps
+            or self._state.l1_evidence_record_incomplete
             or self._acquisition_markers
             or self._falsify_protocol_findings
             or self._falsify_failed_findings
@@ -5151,6 +5292,8 @@ class StateMachine:
         self._rejection_written_outcomes = ()
         self._state.converged = False
         self._state.round = round_index
+        self._state.l1_evidence_gaps = ()
+        self._state.l1_evidence_record_incomplete = False
         self._mutation_timeout_emitted = set()
         if self.mode in (Mode.LOCAL, Mode.CI):
             self._capture_mutation_review_source()
@@ -5185,6 +5328,15 @@ class StateMachine:
         if type(unavailable_causes) is not dict:
             raise ValueError("unavailable rejected causes must be a host-owned mapping")
         self._unavailable_rejected_causes_last_round = unavailable_causes.copy()
+        # Route explicit host gaps into the existing receipt machinery. Root
+        # excerpts and sibling outcomes remain unchanged, but the affected
+        # pass cannot be reported completed or attest a clean cycle.
+        for gap in self._state.l1_evidence_gaps:
+            self._unavailable_rejected_passes_last_round.add(gap.pass_name)
+            prior = self._unavailable_rejected_causes_last_round.get(gap.pass_name)
+            self._unavailable_rejected_causes_last_round[gap.pass_name] = (
+                "mixed" if prior in ("schema", "mixed") else "evidence"
+            )
         self._excerpts_last_round = l1_excerpts
         l1_findings, l1_excerpts = self._downgrade_one_line_slips(
             l1_findings,

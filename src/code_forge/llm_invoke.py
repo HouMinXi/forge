@@ -33,7 +33,7 @@ from functools import wraps
 from hashlib import sha256
 from pathlib import Path
 from collections.abc import Callable, Mapping, Sequence
-from typing import Any, Optional
+from typing import Any, Optional, TYPE_CHECKING
 
 from . import progress
 from .backend import BackendConfig, check_headers, check_output_token_limit, check_params
@@ -46,6 +46,9 @@ from .review_send_admission import (
     reserve_physical_send,
     set_physical_deadline,
 )
+
+if TYPE_CHECKING:
+    from .visible_evidence import LocalEvidenceInput
 
 
 _USAGE_FIELDS = ("input_tokens", "output_tokens", "cached_input_tokens")
@@ -842,13 +845,31 @@ def _bounded_openai_posts(func):
     return call
 
 
-def _open_url(req, timeout_s):
-    """Open a request without following redirects while a correction is active.
+def _is_explicit_local_url(url: str) -> bool:
+    address = urllib.parse.urlsplit(url)
+    return (
+        address.scheme == "http"
+        and address.hostname == "127.0.0.1"
+        and address.username is None
+        and address.password is None
+        and not address.query
+        and not address.fragment
+    )
+
+
+def _open_url(req, timeout_s, *, local_fixture: bool = False):
+    """Open a request; corrections and explicit local checks refuse redirects.
 
     A correction must not silently follow a 3xx into a second host: that would
     bypass the per-response bound and the send budget both. Ordinary calls keep
     urllib's default redirect behavior untouched.
     """
+    if local_fixture and not _is_explicit_local_url(req.full_url):
+        raise LLMInvokeError(
+            "explicit evidence transport requires a loopback destination",
+            retryable=False,
+            kind="request_body",
+        )
     send_gate = _ACTIVE_INVOCATION_SEND_GATE.get()
     controlled = capture_admission() is not None
     if send_gate is not None and not controlled:
@@ -861,10 +882,13 @@ def _open_url(req, timeout_s):
         timeout_s = min(timeout_s, remaining_shared)
     policy = _CORRECTION_READ_POLICY.get()
     budget = _OPENAI_POST_BUDGET.get()
-    if policy is not None or budget is not None or controlled:
+    if policy is not None or budget is not None or controlled or local_fixture:
         from .invocation_redirect import _NoRedirect
 
-        opener = urllib.request.build_opener(_NoRedirect())
+        # Explicit local checks cannot follow redirects or send a local body
+        # through an ambient proxy. Ordinary transport remains unchanged.
+        handlers = [urllib.request.ProxyHandler({})] if local_fixture else []
+        opener = urllib.request.build_opener(*handlers, _NoRedirect())
         if policy is not None and policy.deadline is not None:
             remaining = policy.deadline - time.monotonic()
             if remaining <= 0:
@@ -5383,7 +5407,7 @@ def _invoke_openai(
 
 
 def _invoke_openai_impl(
-    prompt: str,
+    prompt: str | LocalEvidenceInput,
     backend: BackendConfig,
     api_key: str,
     timeout_s: int,
@@ -5394,6 +5418,32 @@ def _invoke_openai_impl(
     """OpenAI-format API call. Returns (content_str, usage_dict)."""
     url = backend.base_url + "/chat/completions"
     _require_http_scheme(url)
+    local_evidence = None
+    content: str | list[dict[str, str]]
+    if isinstance(prompt, str):
+        content = prompt
+    else:
+        from .visible_evidence import LocalEvidenceInput, VisibilityError
+
+        if (
+            not isinstance(prompt, LocalEvidenceInput)
+            or not _is_explicit_local_url(url)
+            or _audit_transport is not None
+        ):
+            raise LLMInvokeError(
+                "explicit evidence transport is restricted to unaudited local fixtures",
+                retryable=False,
+                kind="request_body",
+            )
+        local_evidence = prompt
+        try:
+            content = local_evidence.content()
+        except VisibilityError as exc:
+            raise LLMInvokeError(
+                "invalid explicit local evidence content",
+                retryable=False,
+                kind="request_body",
+            ) from exc
     headers = _request_headers(
         {
             "Authorization": "Bearer " + api_key,
@@ -5403,7 +5453,12 @@ def _invoke_openai_impl(
     )
     body = {
         "model": backend.model,
-        "messages": [{"role": "user", "content": prompt}],
+        "messages": [
+            {
+                "role": "user",
+                "content": content,
+            }
+        ],
     }
     resolved_cap = _apply_params(
         body,
@@ -5416,13 +5471,23 @@ def _invoke_openai_impl(
     )
 
     try:
+        payload = _correction_request_payload(body)
+        if local_evidence is not None:
+            try:
+                local_evidence.verify(payload)
+            except VisibilityError as exc:
+                raise LLMInvokeError(
+                    "explicit local evidence body rejected",
+                    retryable=False,
+                    kind="request_body",
+                ) from exc
         req = urllib.request.Request(  # noqa: S310 - scheme allowlist enforced above
-            url, data=_correction_request_payload(body), headers=headers
+            url, data=payload, headers=headers
         )
         deadline = _correction_transport_deadline(timeout_s)
         set_physical_deadline(deadline)
         opened = (
-            _open_url(req, timeout_s)
+            _open_url(req, timeout_s, **({"local_fixture": True} if local_evidence is not None else {}))
             if _audit_transport is None
             else _audit_transport.open(req, deadline=deadline)
         )
