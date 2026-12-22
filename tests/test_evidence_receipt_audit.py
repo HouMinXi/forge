@@ -847,3 +847,17 @@ def test_fixed_owned_packet_native_http_loopback(tmp_path, monkeypatch, case):
         server.shutdown()
         server.server_close()
         thread.join(timeout=5)
+
+
+def test_bound_confirmed_recorded_credit_reports_indeterminate_without_native_basis(tmp_path):
+    packet = fixture(candidate=True)
+    packet["observation"]["slots"][0]["disposition"] = "confirmed"
+    packet["observation"]["clean_after"] = 1
+    result = invoke(tmp_path, packet)
+    assert result.returncode == 3, result.stderr
+    out = json.loads(result.stdout)
+    assert out["record_consistency"] == "indeterminate"
+    assert out["record_consistent"] is None
+    assert not out["current_run_credit"]
+    assert out["audit"]["indeterminate_indices"] == [0]
+    assert not out["audit"]["issues"]

@@ -191,6 +191,7 @@ def inspect_packet(data: bytes, *, snapshot: LocalSnapshot | None = None) -> dic
         origin_issues.append("recorded origin mismatch")
     audit = asdict(result)
     audit["issues"] = tuple(dict.fromkeys((*result.issues, *origin_issues)))
+    consistency = "inconsistent" if origin_issues else result.consistency
     return {
         "kind": "offline-evidence-record-audit",
         "current_run_credit": False,
@@ -205,7 +206,8 @@ def inspect_packet(data: bytes, *, snapshot: LocalSnapshot | None = None) -> dic
         "transport_authenticated": False,
         "semantic_review_performed": False,
         "protocol_complete_as_recorded": protocol_complete,
-        "record_consistent": not audit["issues"],
+        "record_consistent": None if consistency == "indeterminate" else consistency == "consistent",
+        "record_consistency": consistency,
         "audit": audit,
     }
 
@@ -342,8 +344,9 @@ def run(
                 )
                 return 6
             print(json.dumps(result, sort_keys=True))
-            # A consistent record is still not a passing review.
-            return 3 if result["record_consistent"] else 1
+            # Neither consistent nor indeterminate records confer review
+            # credit; only contradicted records take the mismatch exit.
+            return 1 if result["record_consistent"] is False else 3
         finally:
             if worker.is_alive():
                 _stop_worker(worker)

@@ -165,3 +165,153 @@ def test_root_array_missing_is_not_root_coverage():
     )
     assert "root coverage claimed without explicit root array" in audit.issues
     assert not audit.consistent
+
+
+def test_native_recurring_confirmed_credit_is_indeterminate_without_basis(tmp_path):
+    """Actual LOCAL recurrence, then passive audit of the fixed response."""
+    from pathlib import Path
+    from code_forge.autofix import StubAutoFixer
+    from code_forge.baseline import ResolvedReview
+    from code_forge.falsify import StubFalsifier
+    from code_forge.llm_invoke import Usage
+    from code_forge.machine import StateMachine
+    from code_forge.source import compute_source_hash
+    from code_forge.state import Disposition, Mode, StateFinding, load_state
+    from tests._outside_gate import outside_gate_root
+
+    # Single harmless P3 finding on a diff with 20 additions, below the
+    # native recurrence density threshold. No threshold or gate is patched.
+    content = "".join(f"const value{i} = {i};\n" for i in range(20))
+    (tmp_path / "control.ts").write_text(content)
+    diff = (
+        "diff --git a/control.ts b/control.ts\n--- /dev/null\n+++ b/control.ts\n"
+        "@@ -0,0 +1,20 @@\n" + "".join("+" + line for line in content.splitlines(keepends=True))
+    )
+    excerpts = [
+        {"file": "control.ts", "start_line": 1, "end_line": 20, "content": content, "pass_name": name}
+        for name in ("qodo", "expert", "adversarial")
+    ]
+    candidate = {
+        **finding(["r1:a"]),
+        "description": "P3: synthetic repeated naming note",
+        "severity": "P3",
+    }
+    body = json.dumps({"findings": [candidate], "code_excerpts": excerpts}).encode()
+    receipt = CompletionReceipt(
+        "send-1",
+        "send-1",
+        sha(body),
+        "a" * 64,
+        True,
+        0,
+        0,
+        "stop",
+        False,
+        False,
+        True,
+        True,
+        False,
+        True,
+    )
+    parsed = parse_numbered_response(body, receipt, ResponseLimits(8192, 12, 8, 4, 64))
+    manifest = VisibleManifest("r1", "a" * 64, (VisibleEvidence("r1:a", span("control.ts"), 0, 0),))
+    batch = bind(parsed, manifest)
+    assert batch.bindings[0].bound
+
+    class ConfirmFixture(StubFalsifier):
+        def falsify(self, finding):
+            return Disposition.CONFIRMED
+
+    def provider():
+        return (
+            [
+                StateFinding(
+                    id="l1-qodo-synthetic-repeat",
+                    fingerprint="synthetic-repeat",
+                    source="L1",
+                    disposition=Disposition.UNCERTAIN,
+                    file="control.ts",
+                    line_range=[1, 1],
+                    description=candidate["description"],
+                    severity="P3",
+                    excerpt=content.splitlines(keepends=True)[0],
+                )
+            ],
+            excerpts,
+            Usage(),
+            0.0,
+        )
+
+    machine = StateMachine(
+        mode=Mode.LOCAL,
+        falsifier=ConfirmFixture(),
+        autofixer=StubAutoFixer(),
+        revert_fn=lambda finding: None,
+        resolved_review=ResolvedReview([Path("control.ts")], None, diff, "git"),
+        source_hash=compute_source_hash(git_diff=diff),
+        baseline_spec_repr="synthetic repeated advisory",
+        cwd=tmp_path,
+        test_config_root=outside_gate_root(tmp_path),
+        registry={},
+        l0_runner=lambda *args: ([], []),
+        l1_provider=provider,
+        l2_runner=lambda *args, **kwargs: ([], []),
+        max_total_rounds=2,
+    )
+    machine.run()
+    state = load_state(tmp_path / ".code-forge/state.json")
+    first, second = state.round_history
+    assert first["fixpoint"] == "RESET"
+    assert second["fixpoint"] == "CLEAN"
+    assert second["clean_credit_action"] == "earned"
+    assert second["clean_rounds_after"] == first["clean_rounds_after"] + 1
+    confirmed = next(f for f in state.findings if f.fingerprint == "synthetic-repeat")
+    assert confirmed.disposition is Disposition.CONFIRMED
+    observed = RoundObservation(
+        "round-2",
+        parsed.physical_send_id,
+        parsed.request_body_digest,
+        parsed.response_sha256,
+        sha(parsed.original_root_fields),
+        True,
+        True,
+        first["clean_rounds_after"],
+        second["clean_rounds_after"],
+        (SlotObservation(0, sha(parsed.slots[0].original_json), confirmed.disposition.value.lower()),),
+    )
+    result = audit_round(parsed, batch, observed)
+    assert not result.issues
+    assert result.unresolved_indices == ()
+    assert result.indeterminate_indices == (0,)
+    assert result.consistency == "indeterminate"
+
+
+def test_bound_confirmed_uncertainty_does_not_hide_known_contradiction():
+    env, batch, record = fixture([finding(["r1:a"]), finding(["old:x"], "old:x")])
+    observed = replace(
+        record,
+        clean_after=1,
+        slots=(
+            replace(record.slots[0], disposition="confirmed"),
+            replace(record.slots[1], disposition="confirmed"),
+        ),
+    )
+    result = audit_round(env, batch, observed)
+    assert result.consistency == "inconsistent"
+    assert result.indeterminate_indices == (0,)
+    assert result.unresolved_indices == (1,)
+    assert "unbound slot recorded confirmed" in result.issues
+
+
+def test_bound_confirmed_credit_with_missing_root_still_contradicted():
+    env, batch, record = fixture([finding(["r1:a"])])
+    observed = replace(
+        record,
+        clean_after=1,
+        original_root_coverage_passed=False,
+        slots=(replace(record.slots[0], disposition="confirmed"),),
+    )
+    result = audit_round(env, batch, observed)
+    assert result.consistency == "inconsistent"
+    assert "new clean credit unsupported by recorded evidence" in result.issues
+    assert result.indeterminate_indices == (0,)

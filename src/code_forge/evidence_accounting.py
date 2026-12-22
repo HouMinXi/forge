@@ -47,10 +47,19 @@ class AuditResult:
     issues: tuple[str, ...]
     unresolved_indices: tuple[int, ...]
     reported_new_credit: bool
+    indeterminate_indices: tuple[int, ...] = ()
+
+    @property
+    def consistency(self) -> Literal["consistent", "inconsistent", "indeterminate"]:
+        if self.issues:
+            return "inconsistent"
+        if self.indeterminate_indices:
+            return "indeterminate"
+        return "consistent"
 
     @property
     def consistent(self) -> bool:
-        return not self.issues
+        return self.consistency == "consistent"
 
 
 def _sha(body: bytes) -> str:
@@ -69,6 +78,7 @@ def audit_round(
     """
     issues: list[str] = []
     unresolved: set[int] = set()
+    indeterminate: set[int] = set()
     credit = (
         type(observed.clean_before) is int
         and type(observed.clean_after) is int
@@ -144,6 +154,13 @@ def audit_round(
                     unresolved.add(item.index)
                 elif not (item.disposition == "dismissed" and item.independent_disposition_verified):
                     unresolved.add(item.index)
+            elif item.disposition == "confirmed":
+                # Native CLEAN can include a previously adjudicated,
+                # sub-threshold recurring P3. The packet lacks the native
+                # history and density proof; do not infer either legitimacy
+                # or contradiction from a bound CONFIRMED alone.
+                if credit:
+                    indeterminate.add(item.index)
             elif item.disposition != "dismissed":
                 unresolved.add(item.index)
         missing = set(expected) - seen
@@ -158,7 +175,7 @@ def audit_round(
         or issues
     ):
         issues.append("new clean credit unsupported by recorded evidence")
-    return AuditResult(tuple(issues), tuple(sorted(unresolved)), credit)
+    return AuditResult(tuple(issues), tuple(sorted(unresolved)), credit, tuple(sorted(indeterminate)))
 
 
 def audit_replay(previous: RoundObservation, replay: RoundObservation) -> tuple[str, ...]:
