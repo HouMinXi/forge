@@ -635,3 +635,61 @@ def test_expired_or_cancelled_round_cannot_resubmit_previously_deferred_task(sto
             ctl.abort_speculation()
         assert not ctl.can_resubmit_untouched(task)
         assert ctl.snapshot()["reserved"] == ctl.snapshot()["entered"] == 0
+
+
+def test_context_blocked_candidate_skips_send_and_audit_scope(server, host_factory, tmp_path):  # noqa: F811
+    from code_forge.disposition import Disposition
+    from code_forge.l1_adjudication import adjudicate_candidates
+    from code_forge.state import StateFinding
+
+    scopes = []
+
+    class Round:
+        def falsifier_scope(self):
+            host = host_factory(strict=True)
+            host.strict_failed = False
+            scopes.append(host)
+            return host
+
+    def candidate(key):
+        return StateFinding(
+            id=f"l1-qodo-{key}",
+            fingerprint=key,
+            source="L1",
+            disposition=Disposition.UNCERTAIN,
+            file="control.py",
+            line_range=[2, 2],
+            description=f"synthetic {key}",
+            excerpt="x = 2\n",
+        )
+
+    blocked, sibling = candidate("blocked"), candidate("sibling")
+    blocked.error = "host required context incomplete; falsifier not invoked"
+    with (
+        server(lambda *_: (200, {"verdict": "DISMISSED", "reasoning": "fixture"})) as (be, wire),
+        review_send_admission(limits()) as ctl,
+    ):
+        ctl.begin_review()
+        ctl.finish_review()
+        failures, protocol, errors = [], [], []
+        with admission_lane("falsify"):
+            batch = adjudicate_candidates(
+                [blocked, sibling],
+                RealFalsifier(backend=be, diff_text=""),
+                review_diff="",
+                cwd=tmp_path,
+                workers=2,
+                audit_round=Round(),
+                protocol_findings=protocol,
+                failed_findings=failures,
+                infra_errors=errors,
+                context_blocked_ids={blocked.id},
+            )
+        assert batch.findings == [blocked, sibling]
+        assert blocked.disposition is Disposition.UNCERTAIN and "not invoked" in blocked.error
+        assert sibling.disposition is Disposition.DISMISSED
+        assert len(scopes) == len(wire) == 1
+        assert len(scopes[0].requests) == 1 and scopes[0].attempts[0].finished
+        assert "synthetic sibling" in wire[0][0] and "synthetic blocked" not in wire[0][0]
+        assert ctl.snapshot()["entered_by_lane"]["falsify"] == 1
+        assert not failures and not protocol and not errors

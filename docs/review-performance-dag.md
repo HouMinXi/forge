@@ -98,3 +98,19 @@ but set `max_speculative_sends=0, speculative_pipeline=False`.
 
 The opt-in is an internal trusted host API in this candidate; no environment
 variable or CLI flag silently enables speculative egress.
+
+## Evidence-aware provider handoff
+
+A provider whose final host settlement can mark required-context gaps must not
+advertise the native ordinary-prefix capability unless it can prove candidate
+eligibility before the first reservation. The current capability is bound to the
+exact native grouped body, not merely its backend. Replacing that body or
+using an explicit local evidence context on the falsifier retains the ordinary
+barrier; a changed context invalidates a frozen speculative binding.
+The shared adjudicator accepts the host-validated set of context-blocked IDs
+and skips them before allocating a falsifier audit scope or making a call.
+An evidence-aware producer integrating this interface must supply the validated
+set after its gap checkpoint. If that producer has a direct local fixture
+transport, use the existing physical send scope rather than bypassing it;
+local evidence verification and local-only proxy/redirect restrictions remain
+mandatory. These are integration boundaries, not an implicit new context mode.

@@ -41,12 +41,16 @@ def adjudicate_candidates(
     failed_findings: list[StateFinding],
     infra_errors: list[str],
     verdict_override=None,
+    context_blocked_ids=frozenset(),
 ) -> AdjudicationBatch:
     """Adjudicate a frozen, ordered admission batch; leave convergence to the caller."""
     l1_findings: list[StateFinding] = []
     falsify_infra_failures: list[str] = []
     evidence_incomplete: list[str] = []
     total = len(candidates)
+    # Trusted host settlement may mark required-context gaps before any
+    # worker or audit scope is allocated. Freeze the association for workers.
+    context_blocked_ids = frozenset(context_blocked_ids)
     # Candidates are independent (one finding in, one verdict out),
     # and each real falsify call is ~60 s of model time, so they run
     # on a small pool. map() keeps input order; the per-candidate
@@ -63,6 +67,8 @@ def adjudicate_candidates(
 
     def _one(item):
         i, f, audit_scope = item
+        if f.id in context_blocked_ids:
+            return f
         if f.source in ("INFRA", "UNTRUSTED"):
             # INFRA: an infra failure, not a code defect to falsify.
             # UNTRUSTED candidates still need disposition, but their
@@ -238,6 +244,7 @@ def adjudicate_candidates(
             if audit_round is not None
             and audited_falsifier
             and finding.source not in ("INFRA", "UNTRUSTED")
+            and finding.id not in context_blocked_ids
             else None,
         )
         for i, finding in enumerate(candidates, 1)

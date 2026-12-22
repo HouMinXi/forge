@@ -1682,4 +1682,8 @@ def build_grouped_l1_provider(
     composite = _L1Call(_composite)
     composite.is_stub_l1 = engine == "stub"
     composite._ordered_group_backend = backend if engine != "stub" else None
+    # This exact native body commits only ordinary, deduplicated candidates.
+    # Evidence-aware variants or wrappers must opt out until their prefix has
+    # a host-owned proof of eligibility for sending.
+    composite._ordered_group_plain_prefix_body = _composite if engine != "stub" else None
     return composite

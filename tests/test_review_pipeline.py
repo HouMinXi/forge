@@ -650,3 +650,51 @@ def test_zero_reservation_deadline_is_not_replayed_after_round_expiry(server, tm
         assert snap["deferred_before_reservation"] == 1
         assert snap["entered_by_lane"] == {"review": 12, "falsify": 0}
         assert snap["reserved"] == snap["settled"] == len(wire) == 12
+
+
+def test_native_group_wrapper_without_plain_prefix_identity_keeps_barrier(server, tmp_path):  # noqa: F811
+    from code_forge.review_pipeline import current_pipeline, make_pipeline
+
+    f_calls = []
+
+    def respond(prompt, _):
+        if _is_falsify(prompt):
+            f_calls.append(prompt)
+            return 200, VERDICT
+        return 200, _response(prompt, files, lines)
+
+    with server(respond) as (be, wire), review_send_admission(_limits()) as ctl:
+        sm, files, lines = _workspace(tmp_path, be)
+        provider = sm.l1_provider
+        original = provider._body
+        assert make_pipeline(provider, sm.falsifier, 1, None) is not None
+
+        def wrapper(call):
+            assert current_pipeline() is None, "an unproven wrapper must not inherit prefix admission"
+            return original(call)
+
+        provider._body = wrapper
+        assert sm.l1_provider._ordered_group_backend is be
+        findings, _ = sm._run_l1_phase()
+        snap = ctl.snapshot()
+        assert len(findings) == len(f_calls) == 4
+        assert snap["speculative_reserved"] == 0
+        assert snap["entered_by_lane"] == {"review": 12, "falsify": 4}
+        assert snap["reserved"] == snap["settled"] == len(wire)
+        assert all(not _is_falsify(r[0]) for r in wire[:12])
+
+
+def test_explicit_context_falsifier_cannot_inherit_plain_prefix_admission(server, tmp_path, monkeypatch):  # noqa: F811
+    from code_forge.review_pipeline import make_pipeline
+
+    with server(lambda *_: (200, VERDICT)) as (be, wire), review_send_admission(_limits()):
+        sm, _, _ = _workspace(tmp_path, be)
+        pipeline = make_pipeline(sm.l1_provider, sm.falsifier, 1, None)
+        assert pipeline is not None
+        # A future explicit local-context extension must not be reconstructed
+        # as an ordinary raw falsifier while its context is non-empty.
+        monkeypatch.setattr(sm.falsifier, "_local_fixture_context", object(), raising=False)
+        assert make_pipeline(sm.l1_provider, sm.falsifier, 1, None) is None
+        with pytest.raises(RuntimeError, match="configuration changed"):
+            pipeline._check_configuration()
+        assert not wire
