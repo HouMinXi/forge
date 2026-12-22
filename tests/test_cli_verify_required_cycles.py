@@ -137,6 +137,49 @@ class TestRequiredCyclesFlagParsing:
         with patch("code_forge.git.cached_diff", side_effect=AssertionError("index frozen")):
             assert main() == EXIT_PASS
 
+        # Exercise the installed-style CLI subprocess, not only a direct
+        # function call. Keep the same staged input and intact receipts.
+        import json
+        from pathlib import Path
+
+        from code_forge.state import L1EvidenceGap, State, Verdict, save_state
+
+        env = dict(os.environ)
+        env["PYTHONPATH"] = str(Path(__file__).resolve().parents[1] / "src")
+
+        def cli_verify():
+            return subprocess.run(
+                [sys.executable, "-B", "-m", "code_forge.cli", "verify", "--head", "INDEX"],
+                cwd=tmp_path,
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=15,
+                check=False,
+            )
+
+        completed = cli_verify()
+        assert completed.returncode == EXIT_PASS, completed.stdout + completed.stderr
+        state_path = tmp_path / ".code-forge/state.json"
+        gap = L1EvidenceGap("qodo", "synthetic-cli", "9" * 64, 0, "unbound")
+        save_state(
+            State(
+                source_hash=compute_source_hash(git_diff=diff),
+                verdict=Verdict.FAIL,
+                l1_evidence_gaps=(gap,),
+            ),
+            state_path,
+        )
+        blocked = cli_verify()
+        assert blocked.returncode == EXIT_FAIL
+        assert "unresolved host evidence gaps" in blocked.stdout
+        data = json.loads(state_path.read_text())
+        data["source_hash"] = None
+        state_path.write_text(json.dumps(data))
+        blocked = cli_verify()
+        assert blocked.returncode == EXIT_FAIL
+        assert "host evidence gaps lack valid source identity" in blocked.stdout
+
     def test_head_index_reports_diff_failure(self, tmp_path, monkeypatch, capsys):
         import subprocess
 

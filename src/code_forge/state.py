@@ -15,7 +15,7 @@ import os
 import re
 import stat
 import warnings
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field
 from enum import Enum
 from pathlib import Path
 from typing import Any, Literal
@@ -42,6 +42,70 @@ ROUND_PHASES = ("l0", "rulepack", "l1", "l2", "e2e", "coverage")
 
 # Canonical pass names (shared by receipt.py, outlet_c.py, sarif.py).
 _PASS_NAMES = ("qodo", "expert", "adversarial")
+
+
+@dataclass(frozen=True, slots=True)
+class L1EvidenceGap:
+    """Host-owned incomplete observation, not a fabricated code finding."""
+
+    pass_name: str
+    physical_send_id: str
+    response_sha256: str
+    slot_index: int | None
+    reason: str
+    # Optional on historic/unsupported incomplete records. Only a validated
+    # explicit context-blocked association may populate it.
+    finding_id: str | None = None
+
+    def __post_init__(self) -> None:
+        if (
+            type(self.pass_name) is not str
+            or self.pass_name not in _PASS_NAMES
+            or type(self.physical_send_id) is not str
+            or re.fullmatch(r"[A-Za-z0-9_.:-]{1,128}", self.physical_send_id) is None
+            or type(self.response_sha256) is not str
+            or re.fullmatch(r"[0-9a-f]{64}", self.response_sha256) is None
+            or (
+                self.slot_index is not None
+                and (type(self.slot_index) is not int or not 0 <= self.slot_index < 256)
+            )
+            or type(self.reason) is not str
+            or self.reason
+            not in (
+                "unbound",
+                "invalid_slot",
+                "incomplete_envelope",
+                "required_context_incomplete",
+            )
+            or (self.reason == "incomplete_envelope") != (self.slot_index is None)
+            or (
+                self.finding_id is not None
+                and (
+                    self.reason != "required_context_incomplete"
+                    or type(self.finding_id) is not str
+                    or not self.finding_id
+                    or len(self.finding_id) > 512
+                    or any(ord(char) < 32 for char in self.finding_id)
+                )
+            )
+        ):
+            raise ValueError("invalid host evidence gap")
+
+
+def valid_evidence_gap_source(source_hash: object) -> bool:
+    """The host gap format requires a genuine source-hash-shaped identity."""
+    return type(source_hash) is str and re.fullmatch(r"[0-9a-f]{64}", source_hash) is not None
+
+
+def validate_l1_evidence_gaps(gaps: tuple[L1EvidenceGap, ...]) -> None:
+    if type(gaps) is not tuple or len(gaps) > 256 or any(type(gap) is not L1EvidenceGap for gap in gaps):
+        raise ValueError("invalid host evidence gap collection")
+    keys = {(g.physical_send_id, g.response_sha256, g.slot_index) for g in gaps}
+    if len(keys) != len(gaps):
+        raise ValueError("duplicate host evidence gap")
+    ids = [gap.finding_id for gap in gaps if gap.finding_id is not None]
+    if len(set(ids)) != len(ids):
+        raise ValueError("duplicate host context-blocked finding identity")
 
 
 class PassOutcome(str, Enum):
@@ -447,6 +511,10 @@ class State:
     rounds_with_mutation_infra: int = 0  # #114: consecutive L2 infra rounds; blocks CI PASS.
     # Consecutive rounds with host evidence downgrades (#46); blocks CI PASS.
     rounds_with_evidence_incomplete: int = 0
+    # The current round's explicit host-owned gaps, never synthetic findings.
+    l1_evidence_gaps: tuple[L1EvidenceGap, ...] = ()
+    # A malformed host record may not carry a trustworthy physical identity.
+    l1_evidence_record_incomplete: bool = False
     # 08-02 additions: cost tracking fields (CLI-08)
     cost_total_input: int = 0
     cost_total_output: int = 0
@@ -940,6 +1008,30 @@ def load_state_snapshot(path: Path, *, expected_sha256: str | None = None) -> tu
     state.rounds_with_falsify_infra = data.get("rounds_with_falsify_infra", 0)
     state.rounds_with_mutation_infra = data.get("rounds_with_mutation_infra", 0)
     state.rounds_with_evidence_incomplete = data.get("rounds_with_evidence_incomplete", 0)
+    if "l1_evidence_gaps" in data:
+        try:
+            rows = data["l1_evidence_gaps"]
+            if type(rows) is not list or len(rows) > 256:
+                raise ValueError("invalid persisted gap list")
+            state.l1_evidence_gaps = tuple(L1EvidenceGap(**item) for item in rows)
+            validate_l1_evidence_gaps(state.l1_evidence_gaps)
+        except (TypeError, ValueError) as exc:
+            raise CorruptedStateError("invalid persisted host evidence gaps") from exc
+        if state.l1_evidence_gaps:
+            if not valid_evidence_gap_source(state.source_hash):
+                raise CorruptedStateError("host evidence gaps lack valid source identity")
+            if state.converged or state.verdict is Verdict.PASS:
+                raise CorruptedStateError("unresolved host evidence cannot attest PASS")
+
+    marker = data.get("l1_evidence_record_incomplete", False)
+    if type(marker) is not bool:
+        raise CorruptedStateError("invalid host evidence record completeness marker")
+    state.l1_evidence_record_incomplete = marker
+    if marker:
+        if not valid_evidence_gap_source(state.source_hash):
+            raise CorruptedStateError("host evidence record lacks valid source identity")
+        if state.converged or state.verdict is Verdict.PASS:
+            raise CorruptedStateError("incomplete host evidence record cannot attest PASS")
 
     # 08-02 additions: backward-compat defaults for pre-08-02 state.json.
     cost_data = data.get("cost", {})
@@ -1061,6 +1153,28 @@ def save_state(state: State, path: Path, *, capture_sha256: bool = False) -> str
         "exec_evidence": state.exec_evidence,
     }
     path.parent.mkdir(parents=True, exist_ok=True, mode=0o755)
+    validate_l1_evidence_gaps(state.l1_evidence_gaps)
+    if state.l1_evidence_gaps:
+        if not valid_evidence_gap_source(state.source_hash):
+            raise CorruptedStateError("host evidence gaps lack valid source identity")
+        if state.converged or state.verdict is Verdict.PASS:
+            raise CorruptedStateError("unresolved host evidence cannot attest PASS")
+        records = []
+        for gap in state.l1_evidence_gaps:
+            record = asdict(gap)
+            if gap.finding_id is None:
+                record.pop("finding_id")
+            records.append(record)
+        data["l1_evidence_gaps"] = records
+    marker = state.l1_evidence_record_incomplete
+    if type(marker) is not bool:
+        raise CorruptedStateError("invalid host evidence record completeness marker")
+    if marker:
+        if not valid_evidence_gap_source(state.source_hash):
+            raise CorruptedStateError("host evidence record lacks valid source identity")
+        if state.converged or state.verdict is Verdict.PASS:
+            raise CorruptedStateError("incomplete host evidence record cannot attest PASS")
+        data["l1_evidence_record_incomplete"] = True
     if state.earned_clean_window is not None or state._earned_window_present:
         data["earned_clean_window"] = state.earned_clean_window
     if state.clean_window_migration is not None:
