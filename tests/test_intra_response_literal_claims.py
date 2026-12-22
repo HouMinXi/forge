@@ -199,6 +199,25 @@ def _run_outlet_a_round(
     return verdict, state_json, receipt_json
 
 
+def test_same_claim_bad_excerpt_does_not_hide_bound_excerpt(tmp_path):
+    bad = dict(CLAIM_QUOTA, excerpt="this line is absent")
+    for index, pair in enumerate(([bad, CLAIM_QUOTA], [CLAIM_QUOTA, bad])):
+        falsifier = ClaimSelectiveFalsifier(CLAIM_QUOTA["description"])
+        _, state, receipt = _run_outlet_a_round(tmp_path / str(index), [*pair, CLAIM_QUOTA], falsifier)
+
+        assert len(falsifier.calls) == 2
+        assert len({fid for fid, _ in falsifier.calls}) == 2
+        for report in (state, receipt):
+            rows = [
+                row
+                for row in report["findings"]
+                if row["source"] == "L1" and row["file"] == "pkg/service.py"
+            ]
+            assert sorted(row["disposition"] for row in rows) == ["CONFIRMED", "UNCERTAIN"]
+            if report is state:
+                assert len({row["fingerprint"] for row in rows}) == 1
+
+
 @pytest.mark.parametrize("route", ["a", "a-grouped", "c-single", "c-multi"])
 @pytest.mark.parametrize(
     ("left", "right"),
