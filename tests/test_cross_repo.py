@@ -11,6 +11,7 @@ from __future__ import annotations
 import os
 import subprocess
 from pathlib import Path
+from unittest.mock import MagicMock
 
 import pytest
 import yaml
@@ -22,6 +23,7 @@ from code_forge.cross_repo import (
     make_per_repo_cwd,
 )
 from code_forge.errors import BaselineResolutionError
+from code_forge.falsify import MAX_FALSIFY_TIMEOUT_S
 
 
 # ---------------------------------------------------------------------------
@@ -712,6 +714,262 @@ def test_dispatch_verdict_helper(tmp_path: Path, monkeypatch: pytest.MonkeyPatch
         warn=mock_warn,
     )
     assert res == Verdict.PASS
+
+
+@pytest.mark.parametrize(
+    "flags, expected",
+    [
+        ([], {"falsify_timeout_s": 0, "falsify_idle_timeout_s": 0}),
+        (
+            ["--falsify-timeout-s", "17", "--falsify-idle-timeout-s", "9"],
+            {"falsify_timeout_s": 17, "falsify_idle_timeout_s": 9},
+        ),
+        (
+            ["--falsify-timeout-s", "240", "--falsify-idle-timeout-s", "45"],
+            {"falsify_timeout_s": 240, "falsify_idle_timeout_s": 45},
+        ),
+        (
+            ["--falsify-timeout-s", "17"],
+            {"falsify_timeout_s": 17, "falsify_idle_timeout_s": 0},
+        ),
+        (
+            ["--falsify-idle-timeout-s", "9"],
+            {"falsify_timeout_s": 0, "falsify_idle_timeout_s": 9},
+        ),
+    ],
+    ids=["default", "small", "large", "only-wall", "only-idle"],
+)
+def test_cli_cross_repo_forwards_falsify_timeouts_to_each_repo(
+    tmp_path: Path,
+    git_repo: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    flags,
+    expected,
+) -> None:
+    """CLI flags must reach every cross-repo falsifier; default stays off."""
+    run_cli, _, _ = _prepare_cross_repo_timeout_cli(tmp_path, git_repo, monkeypatch)
+    cross_kwargs, by_label = run_cli(flags)
+    assert cross_kwargs["falsify_timeout_s"] == expected["falsify_timeout_s"]
+    assert cross_kwargs["falsify_idle_timeout_s"] == expected["falsify_idle_timeout_s"]
+    assert "falsify_options" not in cross_kwargs
+
+    for kwargs, _built, _consumer in by_label.values():
+        assert kwargs["falsify_timeout_s"] == expected["falsify_timeout_s"]
+        assert kwargs["falsify_idle_timeout_s"] == expected["falsify_idle_timeout_s"]
+        assert "falsify_options" not in kwargs
+
+
+def test_cross_repo_falsify_timeouts_default_when_omitted(
+    tmp_path: Path,
+    git_repo: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Omitting both timeout arguments keeps defaults off and rejects a packed mapping."""
+    from code_forge.state import Verdict
+
+    run_cli, falsifier_calls, real_run_cross_repo = _prepare_cross_repo_timeout_cli(
+        tmp_path, git_repo, monkeypatch
+    )
+    cross_kwargs, _by_label = run_cli([])
+    falsifier_calls.clear()
+    default_kwargs = {
+        key: value
+        for key, value in cross_kwargs.items()
+        if key not in ("falsify_timeout_s", "falsify_idle_timeout_s")
+    }
+    assert real_run_cross_repo(**default_kwargs) == Verdict.PASS
+    assert len(falsifier_calls) == 2
+    for kwargs, _built in falsifier_calls:
+        assert kwargs["falsify_timeout_s"] == 0
+        assert kwargs["falsify_idle_timeout_s"] == 0
+
+    falsifier_calls.clear()
+    with pytest.raises(TypeError, match="falsify_options"):
+        real_run_cross_repo(**cross_kwargs, falsify_options={"falsify_timeout_s": 1})
+    assert falsifier_calls == []
+
+
+def test_cross_repo_falsifier_objects_are_wired_by_repository(
+    tmp_path: Path,
+    git_repo: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Factory results reach each StateMachine by repo identity; primary wraps both."""
+    from code_forge.cross_repo import RepositoryFalsifier
+    from code_forge.source import compute_source_hash
+
+    run_cli, _, _ = _prepare_cross_repo_timeout_cli(tmp_path, git_repo, monkeypatch)
+    _cross_kwargs, by_label = run_cli(["--falsify-timeout-s", "17"])
+    primary_kwargs, primary_built, primary_consumer = by_label["primary"]
+    sibling_kwargs, sibling_built, sibling_consumer = by_label["sibling"]
+    assert primary_built is not sibling_built
+    assert isinstance(primary_consumer, RepositoryFalsifier)
+    assert primary_consumer.primary is primary_built
+    expected = {
+        f"primary@{compute_source_hash(git_diff=primary_kwargs['diff_text'])}": primary_built,
+        f"sibling@{compute_source_hash(git_diff=sibling_kwargs['diff_text'])}": sibling_built,
+    }
+    assert primary_consumer.repositories == expected
+    assert sibling_consumer is sibling_built
+
+
+@pytest.mark.parametrize(
+    "bad_value",
+    [True, False, "17", 17.0, MAX_FALSIFY_TIMEOUT_S + 1, -1],
+    ids=["true", "false", "string", "float", "over-max", "negative"],
+)
+@pytest.mark.parametrize("key", ["falsify_timeout_s", "falsify_idle_timeout_s"])
+def test_cross_repo_rejects_invalid_falsify_timeouts(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    key: str,
+    bad_value,
+) -> None:
+    """Both timeout arguments reject bools, non-integers and out-of-range values."""
+    from code_forge import cross_repo
+    from code_forge.state import Mode
+
+    detect_toolchain = MagicMock()
+    monkeypatch.setattr("code_forge.detect.detect_toolchain", detect_toolchain)
+    with pytest.raises(ValueError, match=key):
+        cross_repo.run_cross_repo(
+            primary_path=tmp_path,
+            primary_ref="main..feature",
+            primary_label="primary",
+            siblings=[],
+            gate_config={},
+            mode=Mode.LOCAL,
+            engine_choice="stub",
+            backend=None,
+            max_rounds=1,
+            max_fix_attempts=1,
+            clean_round_threshold=1,
+            **{key: bad_value},
+        )
+    detect_toolchain.assert_not_called()
+
+
+def _prepare_cross_repo_timeout_cli(
+    tmp_path: Path,
+    primary: Path,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """Build a real two-repo CLI review and spy on timeout forwarding."""
+    from code_forge import cli, cross_repo, factories, trust
+    from code_forge.backend import BackendConfig
+    from code_forge.state import Verdict
+
+    sibling = _make_repo(
+        primary,
+        monkeypatch,
+        "sibling",
+        filename="lib.py",
+        content_v1="y = 1\n",
+        content_v2="y = 2\n",
+    )
+    monkeypatch.setenv("GIT_CEILING_DIRECTORIES", str(tmp_path.parent))
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "user-config"))
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.chdir(primary)
+    gate_data = {
+        "test": {"command": ["echo", "ok"]},
+        "siblings": [{"repo": str(sibling), "ref": "main..feature", "label": "sibling"}],
+    }
+    gate = primary / ".code-forge" / "gate.yaml"
+    gate.parent.mkdir()
+    gate.write_text(yaml.safe_dump(gate_data))
+    trust.record_trust(gate, gate_data)
+    backend = BackendConfig(
+        name="test",
+        type="api",
+        format="openai",
+        base_url="https://example.invalid",
+        model="test",
+        max_tokens=4096,
+        api_key_env="TEST_KEY",
+    )
+    monkeypatch.setattr("code_forge.backend.resolve_backend", lambda *a, **kw: backend)
+    monkeypatch.setattr(cli, "load_registry", lambda *a: {"ruff": {"type": "linter"}})
+    monkeypatch.setattr(
+        cli,
+        "build_l2_runner",
+        lambda *, cwd=None: lambda *args, **kwargs: ([], []),
+    )
+    real_build_falsifier = factories.build_falsifier
+    falsifier_calls = []
+
+    def spy_falsifier(*args, **kwargs):
+        built = real_build_falsifier(*args, **kwargs)
+        falsifier_calls.append((kwargs, built))
+        return built
+
+    monkeypatch.setattr(factories, "build_falsifier", spy_falsifier)
+    machine_falsifiers = []
+
+    def spy_machine_run(self):
+        machine_falsifiers.append((self.baseline_spec_repr, self.falsifier))
+        return Verdict.PASS
+
+    monkeypatch.setattr("code_forge.machine.StateMachine.run", spy_machine_run)
+    real_run_cross_repo = cross_repo.run_cross_repo
+    cross_calls = []
+
+    def spy_run_cross_repo(*args, **kwargs):
+        cross_calls.append(kwargs)
+        return real_run_cross_repo(*args, **kwargs)
+
+    monkeypatch.setattr(cross_repo, "run_cross_repo", spy_run_cross_repo)
+
+    def run_cli(flags):
+        args = cli._build_parser().parse_args(
+            [
+                "review",
+                "--mode",
+                "local",
+                "--allow-main",
+                "--outlet",
+                "subprocess",
+                "--backend",
+                "test",
+                "--baseline",
+                "main",
+                "--head",
+                "feature",
+                "--falsification-engine",
+                "stub",
+                *flags,
+            ]
+        )
+        assert (
+            cli._run(
+                args,
+                {"FORGE_PROJECT_DIR": str(primary), "TEST_KEY": "dummy"},
+                primary,
+            )
+            == Verdict.PASS
+        )
+        assert len(cross_calls) == 1
+        assert len(machine_falsifiers) == len(falsifier_calls) == 2
+        by_label = {}
+        for kwargs, built in falsifier_calls:
+            headers = [line for line in kwargs["diff_text"].splitlines() if line.startswith("+++ b/")]
+            if headers == ["+++ b/file.py"]:
+                label = "primary"
+            elif headers == ["+++ b/lib.py"]:
+                label = "sibling"
+            else:
+                raise AssertionError("unexpected repository diff header")
+            assert label not in by_label
+            by_label[label] = (kwargs, built)
+        assert set(by_label) == {"primary", "sibling"}
+        machine_by_label = dict(machine_falsifiers)
+        assert set(machine_by_label) == {"primary", "sibling"}
+        return cross_calls[0], {
+            label: (kwargs, built, machine_by_label[label])
+            for label, (kwargs, built) in by_label.items()
+        }
+
+    return run_cli, falsifier_calls, real_run_cross_repo
 
 
 # ---------------------------------------------------------------------------

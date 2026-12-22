@@ -2,6 +2,7 @@
 """Run the standalone replay against host-generated capture fixtures."""
 
 import json
+import os
 from pathlib import Path
 import shutil
 import signal
@@ -14,12 +15,91 @@ from code_forge import evidence_replay
 from code_forge.evidence_replay import _candidate, _lf_lines, _strict, digest, json_bytes, replay
 
 _REPO = Path(__file__).resolve().parents[1]
+_DOCS_FILES = ("capture_fixture.py", "_capture_fixture_host.py")
+
+
+def _reject_links(root):
+    for current, dirs, files in os.walk(root, followlinks=False):
+        for name in (*dirs, *files):
+            path = Path(current) / name
+            if path.is_symlink():
+                raise RuntimeError(f"producer fixture link is not supported: {path}")
+
+
+def _copy_file(source, destination, root):
+    if source.is_symlink():
+        raise RuntimeError(f"producer fixture link is not supported: {source}")
+    resolved = source.resolve()
+    if not resolved.is_relative_to(root.resolve()) or not resolved.is_file():
+        raise RuntimeError(f"producer fixture source escapes snapshot: {source}")
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(resolved, destination)
+
+
+def _copy_tree(source, destination):
+    source = source.resolve()
+    if not source.is_relative_to(_REPO.resolve()) or not source.is_dir():
+        raise RuntimeError(f"producer fixture source escapes snapshot: {source}")
+    _reject_links(source)
+    shutil.copytree(
+        source,
+        destination,
+        symlinks=True,
+        ignore=shutil.ignore_patterns("__pycache__", "*.pyc", "*.pyo"),
+    )
+    _reject_links(destination)
+
+
+def _docs_root():
+    local = _REPO / "docs/eval/evidence-replay"
+    if local.is_dir():
+        return local, _REPO
+    if _REPO.name == "mutants" and (_REPO / "mutation_child_env.py").is_file():
+        parent = _REPO.parent / "docs/eval/evidence-replay"
+        if parent.is_dir():
+            return parent, _REPO.parent
+    raise RuntimeError("producer docs/eval/evidence-replay is missing")
 
 
 @pytest.fixture(scope="module")
-def captures(tmp_path_factory):
+def producer_repo(tmp_path_factory):
+    repo = tmp_path_factory.mktemp("evidence-replay-producer") / "repo"
+    repo.mkdir()
+    _copy_tree(_REPO / "src/code_forge", repo / "src/code_forge")
+    for relative in ("tests/__init__.py", "tests/test_writer_schema_raw_retention.py"):
+        _copy_file(_REPO / relative, repo / relative, _REPO)
+    docs, docs_parent = _docs_root()
+    for name in _DOCS_FILES:
+        _copy_file(docs / name, repo / "docs/eval/evidence-replay" / name, docs_parent)
+    evidence_replay._git(repo, "init", "-q", "--template=", "--object-format=sha1")
+    evidence_replay._git(
+        repo,
+        "add",
+        "--",
+        "src/code_forge",
+        "tests/__init__.py",
+        "tests/test_writer_schema_raw_retention.py",
+        "docs/eval/evidence-replay",
+    )
+    evidence_replay._git(
+        repo,
+        "-c",
+        "user.name=Fixture",
+        "-c",
+        "user.email=fixture@example.invalid",
+        "-c",
+        "commit.gpgsign=false",
+        "commit",
+        "-qm",
+        "fixture snapshot",
+    )
+    return repo
+
+
+@pytest.fixture(scope="module")
+def captures(tmp_path_factory, producer_repo):
     root = tmp_path_factory.mktemp("evidence-replay") / "capture"
-    result = _run_capture(_REPO, root, _REPO / "src", _REPO)
+    result = _run_capture(producer_repo, root, producer_repo / "src", producer_repo)
     assert result.returncode == 0, result.stderr.decode()
     return root, root / "source"
 
@@ -229,11 +309,11 @@ def test_replay_ignores_changed_worktree_and_local_diff_config(captures):
     before = file.read_bytes()
     try:
         file.write_bytes(b"dirty checkout: not the captured commit\n")
-        subprocess.run(["git", "-C", str(repo), "config", "diff.noprefix", "true"], check=True)
+        evidence_replay._git(repo, "config", "diff.noprefix", "true")
         assert replay(bundle, repo) == expected
     finally:
         file.write_bytes(before)
-        subprocess.run(["git", "-C", str(repo), "config", "--unset", "diff.noprefix"], check=True)
+        evidence_replay._git(repo, "config", "--unset", "diff.noprefix")
 
 
 @pytest.mark.parametrize("reason", ["timeout", "truncated", "unknown_disposition"])
@@ -346,8 +426,6 @@ def test_candidate_quote_final_line_contract(source, quote, end):
 
 
 def _run_capture(checkout, output, *python_roots):
-    import os
-
     env = os.environ | {
         "PYTHONPATH": os.pathsep.join(map(str, python_roots)),
         "PYTHONDONTWRITEBYTECODE": "1",
@@ -363,21 +441,23 @@ def _run_capture(checkout, output, *python_roots):
     )
 
 
-def test_capture_refuses_forge_imported_from_another_tree(tmp_path):
+def test_capture_refuses_forge_imported_from_another_tree(tmp_path, producer_repo):
     foreign = tmp_path / "other" / "src"
     shutil.copytree(
-        _REPO / "src/code_forge", foreign / "code_forge", ignore=shutil.ignore_patterns("__pycache__")
+        producer_repo / "src/code_forge",
+        foreign / "code_forge",
+        ignore=shutil.ignore_patterns("__pycache__"),
     )
     output = tmp_path / "capture"
-    result = _run_capture(_REPO, output, foreign, _REPO)
+    result = _run_capture(producer_repo, output, foreign, producer_repo)
     assert result.returncode != 0
     assert b"producer import outside checkout" in result.stderr
     assert not output.exists()
 
 
-def test_capture_refuses_dirty_producer_checkout(tmp_path):
+def test_capture_refuses_dirty_producer_checkout(tmp_path, producer_repo):
     checkout = tmp_path / "dirty"
-    subprocess.run(["git", "clone", "-q", "--shared", str(_REPO), str(checkout)], check=True)
+    shutil.copytree(producer_repo, checkout, symlinks=True)
     script = checkout / "docs/eval/evidence-replay/capture_fixture.py"
     with script.open("ab") as out:
         out.write(b"\n# Worktree-only producer change\n")
@@ -411,10 +491,8 @@ def test_missing_completion_marker_is_unavailable(captures, tmp_path, record):
     assert report["candidates"] == [] and report["review_credit"] is False
 
 
-def test_capture_ignores_existing_bytecode_cache(tmp_path):
-    import os
-
-    source = _REPO / "src/code_forge/evidence_replay.py"
+def test_capture_ignores_existing_bytecode_cache(tmp_path, producer_repo):
+    source = producer_repo / "src/code_forge/evidence_replay.py"
     old_cache = tmp_path / "existing-cache"
     events = tmp_path / "reads.log"
     hook = tmp_path / "sitecustomize.py"
@@ -432,7 +510,7 @@ def test_capture_ignores_existing_bytecode_cache(tmp_path):
         "sys.addaudithook(watch)\n"
     )
     env = os.environ | {
-        "PYTHONPATH": os.pathsep.join(map(str, (tmp_path, _REPO / "src", _REPO))),
+        "PYTHONPATH": os.pathsep.join(map(str, (tmp_path, producer_repo / "src", producer_repo))),
         "PYTHONPYCACHEPREFIX": str(old_cache),
         "PYTHONDONTWRITEBYTECODE": "1",
         "PROBE_SOURCE": str(source),
@@ -445,11 +523,11 @@ def test_capture_ignores_existing_bytecode_cache(tmp_path):
     assert len(list(old_cache.rglob("evidence_replay.*.pyc"))) == 1
     events.unlink(missing_ok=True)
     output = tmp_path / "capture"
-    script = _REPO / "docs/eval/evidence-replay/capture_fixture.py"
+    script = producer_repo / "docs/eval/evidence-replay/capture_fixture.py"
     result = subprocess.run(
         [sys.executable, str(script), str(output)],
         env=env,
-        cwd=_REPO,
+        cwd=producer_repo,
         capture_output=True,
         check=False,
         timeout=25,
@@ -461,20 +539,18 @@ def test_capture_ignores_existing_bytecode_cache(tmp_path):
     assert read(output / "run-1" / "manifest.json")["capture"]["complete"] is True
 
 
-def test_capture_refuses_preloaded_forge(tmp_path):
-    import os
-
+def test_capture_refuses_preloaded_forge(tmp_path, producer_repo):
     output = tmp_path / "capture"
-    script = _REPO / "docs/eval/evidence-replay/capture_fixture.py"
+    script = producer_repo / "docs/eval/evidence-replay/capture_fixture.py"
     env = os.environ | {
-        "PYTHONPATH": os.pathsep.join(map(str, (_REPO / "src", _REPO))),
+        "PYTHONPATH": os.pathsep.join(map(str, (producer_repo / "src", producer_repo))),
         "PYTHONDONTWRITEBYTECODE": "1",
     }
     command = "import code_forge, runpy, sys; path = sys.argv.pop(1); runpy.run_path(path, run_name='__main__')"
     result = subprocess.run(
         [sys.executable, "-c", command, str(script), str(output)],
         env=env,
-        cwd=_REPO,
+        cwd=producer_repo,
         capture_output=True,
         check=False,
         timeout=25,

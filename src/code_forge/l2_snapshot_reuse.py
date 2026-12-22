@@ -33,10 +33,18 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from . import host_idle
+from ._mutation_process import OWNED_COMMAND_TOTAL_GRACE_SECONDS
+from .baseline_guard import BASELINE_MAX_RUNS
 from .disposition import Disposition
 from .gate_check import config_root_is_outside_review
 from .git import resolve_git_ref, write_tree
-from .mutation import is_native_mutation_runner
+from .mutation import (
+    MUTATION_IMPORT_PROBE_TIMEOUT_S,
+    MUTATION_RESULTS_TIMEOUT_S,
+    is_native_mutation_runner,
+)
+from .mutation_config import DEFAULT_MUTATION_TIMEOUT
 from .mutation_dispatch import adapter_for_path
 from .mutation_engines.isolate import SandboxSpec, Supervisor
 from .mutation_findings import mutation_review_context
@@ -62,6 +70,40 @@ _EXCLUDED_RUNTIME_DIRS = (
     ".code-forge/mutation-empty-config",
     "mutants/",
 )
+
+
+# mutation.py bounds each mutmut import probe and the results read. Each owned
+# command can spend up to OWNED_COMMAND_TOTAL_GRACE_SECONDS past its own
+# timeout, including the interrupt drain. The final 30 s covers sandbox
+# startup and output reading.
+_ISOLATED_IMPORT_PROBES = 2
+_ISOLATED_STARTUP_READ_GRACE_S = 30.0
+
+
+def isolated_mutation_timeout_s(
+    baseline_timeout: int,
+    mutation_timeout: int | None = None,
+) -> float:
+    """Outer bwrap wall bound covering the configured inner mutation budget.
+
+    The inner run waits for an idle host, runs the baseline guard, probes and
+    runs mutmut, and reads its results. Each owned command can also spend up
+    to its total grace past its own timeout, including the interrupt drain.
+    The isolated environment has no VIRTUAL_ENV, so the baseline guard's
+    strip-and-retry path does not add a second set of baseline runs.
+    """
+    mutation_seconds = DEFAULT_MUTATION_TIMEOUT if mutation_timeout is None else mutation_timeout
+    # Baseline runs, two import probes, plus the mutmut run and results commands.
+    owned_commands = BASELINE_MAX_RUNS + _ISOLATED_IMPORT_PROBES + 2
+    return float(
+        BASELINE_MAX_RUNS * baseline_timeout
+        + mutation_seconds
+        + host_idle.DEFAULT_MAX_WAIT
+        + _ISOLATED_IMPORT_PROBES * MUTATION_IMPORT_PROBE_TIMEOUT_S
+        + MUTATION_RESULTS_TIMEOUT_S
+        + owned_commands * OWNED_COMMAND_TOTAL_GRACE_SECONDS
+        + _ISOLATED_STARTUP_READ_GRACE_S
+    )
 
 
 def _is_excluded_runtime_artifact(rel_posix: str) -> bool:

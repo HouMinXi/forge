@@ -24,7 +24,14 @@ def _ok_cap() -> SemCapability:
     return SemCapability(True, True, "modern", version="0.30.1")
 
 
-@pytest.mark.parametrize("flag", [None, "1"], ids=["default", "explicit"])
+_WAIT_TIMEOUT_S = 30.0
+
+
+@pytest.mark.parametrize(
+    "flag",
+    [None, "1", "yes", "true", "on", " 1 ", "TRUE", " Yes "],
+    ids=["default", "explicit", "yes", "true", "on", "padded-one", "upper-true", "mixed-yes"],
+)
 def test_concurrent_impact_preserves_deterministic_order_and_bounds_workers(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, flag: str | None
 ) -> None:
@@ -33,6 +40,7 @@ def test_concurrent_impact_preserves_deterministic_order_and_bounds_workers(
         monkeypatch.delenv("FORGE_SEM_PARALLEL_IMPACT", raising=False)
     else:
         monkeypatch.setenv("FORGE_SEM_PARALLEL_IMPACT", flag)
+    monkeypatch.delenv("FORGE_SEM_SERIAL_FIRST", raising=False)
     assert _SEM_IMPACT_WORKERS == 4
 
     entities = [
@@ -46,8 +54,9 @@ def test_concurrent_impact_preserves_deterministic_order_and_bounds_workers(
         }
         for i in range(6)
     ]
-    # Later entities finish faster; all have equal total=10 except fn4 (total=20).
-    delays = {f"fn{i}": (0.06 if i < 2 else 0.0) for i in range(6)}
+    expected_workers = 4
+    first_batch = threading.Barrier(expected_workers, timeout=_WAIT_TIMEOUT_S)
+    first_batch_names = {f"fn{i}" for i in range(expected_workers)}
     lock = threading.Lock()
     active = 0
     max_active = 0
@@ -59,7 +68,8 @@ def test_concurrent_impact_preserves_deterministic_order_and_bounds_workers(
             if active > max_active:
                 max_active = active
         try:
-            time.sleep(delays[name])
+            if name in first_batch_names:
+                first_batch.wait()
             total = 20 if name == "fn4" else 10
             return {
                 "impact": {"total": total},
@@ -77,7 +87,7 @@ def test_concurrent_impact_preserves_deterministic_order_and_bounds_workers(
     ):
         findings = runner._run_with_sem("diff", tmp_path)
 
-    assert 2 <= max_active <= 4
+    assert max_active == expected_workers
     assert runner.acquisition_outcome is not None
     assert runner.acquisition_outcome.status == "completed"
     assert runner.acquisition_outcome.impact_complete is True
@@ -89,6 +99,15 @@ def test_concurrent_impact_preserves_deterministic_order_and_bounds_workers(
         "fn3",
         "fn5",
     ]
+    # The report coordinates of each entity travel with its result.
+    assert {f.description.split(" ", 1)[0]: f.line_range for f in findings} == {
+        "fn4": (5, 9),
+        "fn0": (1, 5),
+        "fn1": (2, 6),
+        "fn2": (3, 7),
+        "fn3": (4, 8),
+        "fn5": (6, 10),
+    }
 
 
 def test_concurrent_impact_any_failure_reports_impact_incomplete_deterministically(
@@ -96,6 +115,7 @@ def test_concurrent_impact_any_failure_reports_impact_incomplete_deterministical
 ) -> None:
     """Any non-deleted entity failure reports impact_incomplete for first failing entity."""
     monkeypatch.setenv("FORGE_SEM_PARALLEL_IMPACT", "1")
+    monkeypatch.delenv("FORGE_SEM_SERIAL_FIRST", raising=False)
     entities = [
         {
             "entityId": "src/del.ts::function::gone",
@@ -185,7 +205,7 @@ def test_later_failure_stops_refill_while_first_query_is_blocked(
         }
         for i in range(8)
     ]
-    first_batch = threading.Barrier(_SEM_IMPACT_WORKERS, timeout=5)
+    first_batch = threading.Barrier(_SEM_IMPACT_WORKERS, timeout=_WAIT_TIMEOUT_S)
     allow_peers_to_finish = threading.Event()
     lock = threading.Lock()
     started = []
@@ -202,7 +222,7 @@ def test_later_failure_stops_refill_while_first_query_is_blocked(
             first_batch.wait()
         if name == "fn1":
             return {"_status": "execution_error", "_error": "probe failure"}
-        assert allow_peers_to_finish.wait(timeout=5)
+        assert allow_peers_to_finish.wait(timeout=_WAIT_TIMEOUT_S)
         return {"impact": {"total": 3}, "dependents": []}
 
     def observed_wait(futures, *, return_when):
@@ -234,11 +254,23 @@ def test_later_failure_stops_refill_while_first_query_is_blocked(
     assert "fn1" in runner.acquisition_outcome.diagnostic
 
 
-@pytest.mark.parametrize("flag", ["0", "", "yes"], ids=["zero", "blank", "invalid"])
+@pytest.mark.parametrize(
+    "flag",
+    ["0", "", "no", "off", "false", "maybe"],
+    ids=["zero", "blank", "no", "off", "false", "invalid"],
+)
 def test_serial_override_stops_at_first_failure(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, flag: str
 ) -> None:
     monkeypatch.setenv("FORGE_SEM_PARALLEL_IMPACT", flag)
+    monkeypatch.delenv("FORGE_SEM_SERIAL_FIRST", raising=False)
+    threads: list[threading.Thread] = []
+
+    def fake_impact(name, *_args, **_kwargs):
+        threads.append(threading.current_thread())
+        if name == "fn1":
+            return {"_status": "timeout"}
+        return {"impact": {"total": 3}}
 
     entities = [
         {"filePath": "src/a.ts", "entityName": f"fn{i}", "changeType": "modified"} for i in range(6)
@@ -247,15 +279,18 @@ def test_serial_override_stops_at_first_failure(
     outcome = SemAcquisition("completed", entities, capability=_ok_cap())
     with (
         patch("code_forge.graph_triage._run_sem", return_value=outcome),
-        patch("code_forge.graph_triage.ThreadPoolExecutor") as executor,
+        patch("code_forge.graph_triage._get_sem_impact", side_effect=fake_impact) as impact,
         patch(
-            "code_forge.graph_triage._get_sem_impact",
-            side_effect=[{"impact": {"total": 3}}, {"_status": "timeout"}],
-        ) as impact,
+            "code_forge.graph_triage.ThreadPoolExecutor",
+            side_effect=AssertionError("serial mode must not build a pool"),
+        ) as executor,
     ):
         assert runner._run_with_sem("diff", tmp_path) == []
 
-    executor.assert_not_called()
+    # Serial mode runs on the calling thread and stops at the first failure.
+    coordinator = threading.current_thread()
+    assert executor.call_count == 0
+    assert threads == [coordinator, coordinator]
     assert [call.args[0] for call in impact.call_args_list] == ["fn0", "fn1"]
     assert runner.acquisition_outcome is not None
     assert runner.acquisition_outcome.status == "impact_incomplete"
@@ -264,8 +299,8 @@ def test_serial_override_stops_at_first_failure(
 
 @pytest.mark.parametrize(
     ("parallel", "first_fails"),
-    [("1", False), ("1", True), ("0", True)],
-    ids=["seed-then-fanout", "seed-fails", "serial-override"],
+    [("1", False), ("1", True), ("0", True), ("0", False)],
+    ids=["seed-then-fanout", "seed-fails", "serial-override", "serial-first-success"],
 )
 def test_serial_first_impact_scheduling(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, parallel: str, first_fails: bool
@@ -282,20 +317,25 @@ def test_serial_first_impact_scheduling(
         for i in range(5)
     ]
     seeded = threading.Event()
-    fanout = threading.Barrier(4, timeout=5)
+    fanout = threading.Barrier(4, timeout=_WAIT_TIMEOUT_S) if parallel == "1" else None
+    coordinator = threading.current_thread()
     calls = []
+    call_threads = {}
 
     def fake_impact(name, file_path, repo_root, *, entity_id=None):
         assert file_path == "src/m.ts" and repo_root == tmp_path
         assert entity_id == f"src/m.ts::function::{name}"
         calls.append(name)
+        call_threads[name] = threading.current_thread()
         if name == "fn0":
             if first_fails:
                 return {"_status": "timeout", "_error": "forced first-query timeout"}
             seeded.set()
         else:
             assert seeded.is_set()
-            fanout.wait()
+            if parallel == "1":
+                assert fanout is not None
+                fanout.wait()
         return {"impact": {"total": 1}, "dependents": []}
 
     runner = GraphTriageRunner()
@@ -307,6 +347,7 @@ def test_serial_first_impact_scheduling(
         patch("code_forge.graph_triage._get_sem_impact", side_effect=fake_impact),
     ):
         findings = runner._run_with_sem("diff", tmp_path)
+    assert call_threads["fn0"] is coordinator
     assert runner.acquisition_outcome is not None
     assert calls[0] == "fn0"
     if first_fails:
@@ -315,6 +356,10 @@ def test_serial_first_impact_scheduling(
         assert runner.acquisition_outcome.status == "impact_incomplete"
     else:
         assert Counter(calls) == Counter(f"fn{i}" for i in range(5))
+        if parallel == "1":
+            assert all(call_threads[f"fn{i}"] is not coordinator for i in range(1, 5))
+        else:
+            assert all(call_threads[f"fn{i}"] is coordinator for i in range(5))
         assert [f.description.split(" ", 1)[0] for f in findings] == list(calls[:1]) + [
             "fn1",
             "fn2",

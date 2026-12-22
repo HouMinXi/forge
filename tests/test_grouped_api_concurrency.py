@@ -415,6 +415,8 @@ def run_cli_review_inprocess(
     monkeypatch.setenv("GIT_CEILING_DIRECTORIES", str(root.parent.resolve()))
     monkeypatch.setenv("XDG_CONFIG_HOME", str(root / "user-config"))
     monkeypatch.setenv("FORGE_PROJECT_DIR", str(root))
+    # The nested review must use the four-group workspace's own policy.
+    monkeypatch.delenv("FORGE_TEST_CONFIG_ROOT", raising=False)
     monkeypatch.setenv("FORGE_MOCK_API_KEY", "mock-key")
     if group_concurrency_env is None:
         monkeypatch.delenv("FORGE_L1_GROUP_CONCURRENCY", raising=False)
@@ -1123,6 +1125,7 @@ class TestGroupedApiConcurrencyAcceptance:
             env = dict(os.environ)
             env["FORGE_L1_GROUP_CONCURRENCY"] = "1"
             env.pop("FORGE_L1_SERIAL", None)
+            env.pop("FORGE_TEST_CONFIG_ROOT", None)
             env["FORGE_MOCK_API_KEY"] = "mock-key"
             env["GIT_CEILING_DIRECTORIES"] = str(tmp_path.resolve())
             env["XDG_CONFIG_HOME"] = str(ws / "user-config")

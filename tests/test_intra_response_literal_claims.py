@@ -13,27 +13,70 @@ from code_forge.backend import BackendConfig
 from code_forge.baseline import ResolvedReview
 from code_forge.disposition import Disposition
 from code_forge.falsify import Falsifier
-from code_forge.llm_invoke import LLMResult, Usage
+from code_forge.llm_invoke import FalsifyProtocolError, LLMResult, Usage
 from code_forge.machine import Mode, StateMachine
 from code_forge.outlet_c import run_outlet_c
 from code_forge.state import StateFinding, Verdict, load_state
 
-SAME_ANCHOR_DIFF = "\n".join(
-    [
-        "diff --git a/pkg/service.py b/pkg/service.py",
-        "index 1111111..2222222 100644",
-        "--- a/pkg/service.py",
-        "+++ b/pkg/service.py",
-        "@@ -10,3 +10,6 @@ def handle(req):",
-        "     if req is None:",
-        "         return None",
-        "+    if req.limit <= 0:",
-        "+        return fallback(req)",
-        "+    cache[req.id] = True",
-        "     return process(req)",
-        "",
-    ]
-)
+_BASE_CONTEXT = [
+    "    if req is None:",
+    "        return None",
+]
+_BASE_ADDED = [
+    "    if req.limit <= 0:",
+    "        return fallback(req)",
+    "    cache[req.id] = True",
+]
+_BASE_TRAILING = "    return process(req)"
+_BASE_START = 10
+_BASE_OLD_COUNT = len(_BASE_CONTEXT) + 1
+_BASE_POST_LINES = [*_BASE_CONTEXT, *_BASE_ADDED, _BASE_TRAILING]
+_BASE_END = _BASE_START + len(_BASE_POST_LINES) - 1
+_BASE_CLAIM_LINE = _BASE_START + len(_BASE_CONTEXT)
+_PADDING_LINES = [f"# additional body context {i}" for i in range(20)]
+
+
+def _build_sample(extra_lines: list[str] | None = None) -> dict:
+    extra = list(extra_lines or [])
+    post_lines = [*_BASE_POST_LINES, *extra]
+    diff = "\n".join(
+        [
+            "diff --git a/pkg/service.py b/pkg/service.py",
+            "index 1111111..2222222 100644",
+            "--- a/pkg/service.py",
+            "+++ b/pkg/service.py",
+            f"@@ -{_BASE_START},{_BASE_OLD_COUNT} +{_BASE_START},{len(post_lines)} @@ def handle(req):",
+            *(" " + line for line in _BASE_CONTEXT),
+            *("+" + line for line in _BASE_ADDED),
+            " " + _BASE_TRAILING,
+            *("+" + line for line in extra),
+            "",
+        ]
+    )
+    sample = {
+        "diff": diff,
+        "excerpts": [
+            {
+                "file": "pkg/service.py",
+                "start_line": _BASE_START,
+                "end_line": _BASE_END,
+                "content": "\n".join(_BASE_POST_LINES),
+            }
+        ],
+        "worktree": [f"# pad {i}" for i in range(1, _BASE_START)] + post_lines,
+    }
+    if extra:
+        sample["pad_excerpt"] = {
+            "file": "pkg/service.py",
+            "start_line": _BASE_END + 1,
+            "end_line": _BASE_END + len(extra),
+            "content": "\n".join(extra),
+        }
+    return sample
+
+
+BASE_SAMPLE = _build_sample()
+SAME_ANCHOR_DIFF = BASE_SAMPLE["diff"]
 
 SECOND_FILE_DIFF = "\n".join(
     [
@@ -49,23 +92,9 @@ SECOND_FILE_DIFF = "\n".join(
     ]
 )
 
-SHARED_EXCERPT = "    if req.limit <= 0:\n        return fallback(req)"
-
-VALID_EXCERPTS = [
-    {
-        "file": "pkg/service.py",
-        "start_line": 10,
-        "end_line": 15,
-        "content": (
-            "    if req is None:\n"
-            "        return None\n"
-            "    if req.limit <= 0:\n"
-            "        return fallback(req)\n"
-            "    cache[req.id] = True\n"
-            "    return process(req)"
-        ),
-    }
-]
+SHARED_EXCERPT = "\n".join(_BASE_ADDED[:2])
+HISTORY_EXCERPT = "\n".join([_BASE_CONTEXT[1], _BASE_ADDED[0], _BASE_ADDED[1]])
+VALID_EXCERPTS = BASE_SAMPLE["excerpts"]
 
 OTHER_EXCERPTS = [
     {
@@ -79,7 +108,7 @@ OTHER_EXCERPTS = [
 CLAIM_QUOTA = {
     "severity": "P1",
     "file": "pkg/service.py",
-    "line": 12,
+    "line": _BASE_CLAIM_LINE,
     "description": "Zero limit bypasses quota accounting before fallback",
     "excerpt": SHARED_EXCERPT,
 }
@@ -87,10 +116,17 @@ CLAIM_QUOTA = {
 CLAIM_AUDIT = {
     "severity": "P2",
     "file": "pkg/service.py",
-    "line": 12,
+    "line": _BASE_CLAIM_LINE,
     "description": "Fallback branch omits rejected-request audit counter",
     "excerpt": SHARED_EXCERPT,
 }
+
+HISTORY_CLAIM = dict(
+    CLAIM_QUOTA,
+    severity="P3",
+    line=_BASE_CLAIM_LINE,
+    excerpt=HISTORY_EXCERPT,
+)
 
 
 class ClaimSelectiveFalsifier(Falsifier):
@@ -105,21 +141,21 @@ class ClaimSelectiveFalsifier(Falsifier):
         return Disposition.DISMISSED
 
 
-def _write_matching_worktree(wt: Path) -> None:
+class SequenceFalsifier(Falsifier):
+    def __init__(self, dispositions: list[Disposition]) -> None:
+        if any(d in (Disposition.FIXED, Disposition.STYLE) for d in dispositions):
+            raise ValueError("FIXED/STYLE are historical snapshot inputs, not falsifier verdicts")
+        self.dispositions = list(dispositions)
+
+    def falsify(self, finding: StateFinding, *, host_audit=None) -> Disposition:
+        return self.dispositions.pop(0)
+
+
+def _write_matching_worktree(wt: Path, sample: dict | None = None) -> None:
+    sample = sample or BASE_SAMPLE
     (wt / "pkg").mkdir(parents=True, exist_ok=True)
     (wt / "pkg" / "service.py").write_text(
-        "\n".join(
-            [f"# pad {i}" for i in range(1, 10)]
-            + [
-                "    if req is None:",
-                "        return None",
-                "    if req.limit <= 0:",
-                "        return fallback(req)",
-                "    cache[req.id] = True",
-                "    return process(req)",
-            ]
-        )
-        + "\n",
+        "\n".join(sample["worktree"]) + "\n",
         encoding="utf-8",
     )
     (wt / "pkg" / "other.py").write_text("x = 1\ny = 2\nz = 3\n", encoding="utf-8")
@@ -132,26 +168,32 @@ def _run_outlet_a_round(
     *,
     grouped: bool = False,
     following_claims: list[dict] | None = None,
+    following_rounds: list[list[dict]] | None = None,
     roomy_diff: bool = False,
+    duplicate_padding: bool = False,
+    clean_round_threshold: int = 1,
+    historical_dispositions: dict[int, Disposition] | None = None,
 ) -> tuple[Verdict, dict, dict]:
-    _write_matching_worktree(wt)
-    clean = {"findings": [], "code_excerpts": VALID_EXCERPTS}
-    payloads = {
-        "qodo": {"findings": ordered_qodo_claims, "code_excerpts": VALID_EXCERPTS},
-        "expert": clean,
-        "adversarial": clean,
-    }
-    diff = SAME_ANCHOR_DIFF
-    responses = [payloads]
-    if roomy_diff or following_claims is not None:
-        padding = [f"# additional body context {i}" for i in range(20)]
-        diff = diff.replace("+10,6", "+10,26") + "".join(f"+{line}\n" for line in padding)
-        with (wt / "pkg" / "service.py").open("a") as stream:
-            stream.writelines(f"{line}\n" for line in padding)
+    rounds = [ordered_qodo_claims]
     if following_claims is not None:
-        responses.append(
-            dict(payloads, qodo={"findings": following_claims, "code_excerpts": VALID_EXCERPTS})
-        )
+        rounds.append(following_claims)
+    rounds.extend(following_rounds or [])
+    extra: list[str] = []
+    if roomy_diff or len(rounds) > 1 or duplicate_padding:
+        extra = list(_PADDING_LINES)
+        if duplicate_padding:
+            extra[:0] = list(_BASE_ADDED[:2])
+    sample = _build_sample(extra)
+    _write_matching_worktree(wt, sample)
+    diff = sample["diff"]
+    excerpts = sample["excerpts"]
+    if following_rounds is not None and extra:
+        excerpts = [*excerpts, sample["pad_excerpt"]]
+    clean = {"findings": [], "code_excerpts": excerpts}
+    responses = [
+        {"qodo": {"findings": claims, "code_excerpts": excerpts}, "expert": clean, "adversarial": clean}
+        for claims in rounds
+    ]
     resolved = ResolvedReview([Path("pkg/service.py")], "1111111", diff, "git")
     backend = BackendConfig("probe", "api", "probe-model", format="openai", max_tokens=1024)
     answer_iter = iter(batch[role] for batch in responses for role in ("qodo", "expert", "adversarial"))
@@ -188,8 +230,25 @@ def _run_outlet_a_round(
             l1_provider=provider,
             l2_runner=lambda *a, **kw: [],
             max_total_rounds=len(responses),
-            clean_round_threshold=1,
+            clean_round_threshold=clean_round_threshold,
         )
+        if historical_dispositions:
+            real_run_l1 = sm._run_l1_phase
+
+            def run_l1_with_historical_disposition():
+                findings, excerpts = real_run_l1()
+                disposition = historical_dispositions.get(sm._state.round)
+                if disposition is not None:
+                    assert len(findings) == 1
+                    finding = findings[0]
+                    assert finding.disposition is Disposition.CONFIRMED
+                    # Test-only historical snapshot input: the falsifier still
+                    # returned a valid verdict; FIXED/STYLE are state-machine
+                    # history, not Falsifier.falsify outputs.
+                    finding.disposition = disposition
+                return findings, excerpts
+
+            sm._run_l1_phase = run_l1_with_historical_disposition
         verdict = sm.run()
 
     state_json = json.loads((wt / ".code-forge" / "state.json").read_text(encoding="utf-8"))
@@ -316,6 +375,403 @@ def test_literal_claim_identity_across_rounds(tmp_path, transition, expected):
         f"[qodo] {(a if expected == 'CLEAN' else c)['description']}"
     ]
     assert state["round_history"][1]["fixpoint"] == expected
+
+
+def test_literal_claim_line_jitter_within_excerpt_is_recurring(tmp_path):
+    claim = dict(CLAIM_QUOTA, severity="P3")
+    shifted = dict(claim, line=_BASE_CLAIM_LINE + 1)
+    _, state, _ = _run_outlet_a_round(
+        tmp_path,
+        [claim],
+        ClaimSelectiveFalsifier("Zero limit"),
+        following_claims=[shifted],
+    )
+    assert len(state["round_history"]) == 2
+    assert state["round_history"][0]["fixpoint"] == "RESET"
+    assert state["round_history"][1]["fixpoint"] == "CLEAN"
+    assert state["round_history"][0]["l1_fingerprints"] == state["round_history"][1]["l1_fingerprints"]
+    surviving = [f for f in state["findings"] if f["source"] == "L1" and f["disposition"] == "CONFIRMED"]
+    assert [f["description"] for f in surviving] == [f"[qodo] {claim['description']}"]
+
+
+@pytest.mark.parametrize(
+    "following",
+    [
+        pytest.param(
+            {"line": _BASE_CLAIM_LINE + 1, "description": "Zero limit returns the wrong fallback value"},
+            id="different-description",
+        ),
+        pytest.param(
+            {"line": _BASE_CLAIM_LINE + 1, "excerpt": "        return fallback(req)"},
+            id="different-excerpt",
+        ),
+        pytest.param({"line": _BASE_CLAIM_LINE + 1, "severity": "P2"}, id="different-severity"),
+        pytest.param({"line": _BASE_CLAIM_LINE + 2}, id="outside-excerpt"),
+    ],
+)
+def test_literal_claim_line_jitter_requires_same_claim_and_excerpt(tmp_path, following):
+    claim = dict(CLAIM_QUOTA, severity="P3")
+    _, state, _ = _run_outlet_a_round(
+        tmp_path,
+        [claim],
+        ClaimSelectiveFalsifier("Zero limit"),
+        following_claims=[dict(claim, **following)],
+    )
+    assert len(state["round_history"]) == 2
+    assert state["round_history"][0]["fixpoint"] == "RESET"
+    assert state["round_history"][1]["fixpoint"] == "RESET"
+
+
+def test_literal_claim_duplicate_code_at_other_span_resets(tmp_path):
+    claim = dict(CLAIM_QUOTA, severity="P3")
+    _, state, _ = _run_outlet_a_round(
+        tmp_path,
+        [claim],
+        ClaimSelectiveFalsifier("Zero limit"),
+        following_claims=[dict(claim, line=_BASE_CLAIM_LINE + 1)],
+        duplicate_padding=True,
+    )
+    assert len(state["round_history"]) == 2
+    assert state["round_history"][0]["fixpoint"] == "RESET"
+    assert state["round_history"][1]["fixpoint"] == "RESET"
+
+
+def test_literal_claim_line_jitter_does_not_relax_prior_bucket_conflict(tmp_path):
+    claim = dict(CLAIM_QUOTA, severity="P3")
+    sibling = dict(claim, description="Zero limit skips fallback audit")
+    _, state, _ = _run_outlet_a_round(
+        tmp_path,
+        [claim, sibling],
+        ClaimSelectiveFalsifier("Zero limit"),
+        following_claims=[dict(claim, line=_BASE_CLAIM_LINE + 1)],
+    )
+    assert len(state["round_history"]) == 2
+    assert state["round_history"][0]["fixpoint"] == "RESET"
+    assert state["round_history"][1]["fixpoint"] == "RESET"
+
+
+def _claim(line=_BASE_CLAIM_LINE, severity="P3", **overrides):
+    return dict(CLAIM_QUOTA, severity=severity, line=line, **overrides)
+
+
+def _extra_claim(index, **overrides):
+    return dict(
+        CLAIM_QUOTA,
+        severity="P3",
+        line=_BASE_END + 1 + index,
+        excerpt=_PADDING_LINES[index],
+        **overrides,
+    )
+
+
+@pytest.mark.parametrize(
+    ("middle", "last_line", "severity", "expected"),
+    [
+        ([[]], _BASE_CLAIM_LINE, "P3", ["RESET", "CLEAN", "CLEAN"]),
+        ([[]], _BASE_CLAIM_LINE + 1, "P3", ["RESET", "CLEAN", "CLEAN"]),
+        ([[], []], _BASE_CLAIM_LINE + 1, "P3", ["RESET", "CLEAN", "CLEAN", "CLEAN"]),
+        (
+            [
+                [],
+                [_extra_claim(0, description="Zero limit")],
+            ],
+            _BASE_CLAIM_LINE + 1,
+            "P3",
+            ["RESET", "CLEAN", "RESET", "CLEAN"],
+        ),
+        (
+            [[_claim(description="Zero limit skips fallback audit")], []],
+            _BASE_CLAIM_LINE + 1,
+            "P3",
+            ["RESET", "RESET", "CLEAN", "RESET"],
+        ),
+        (
+            [[_claim(description="Zero limit skips fallback audit")], [_claim()], []],
+            _BASE_CLAIM_LINE + 1,
+            "P3",
+            ["RESET", "RESET", "CLEAN", "CLEAN", "CLEAN"],
+        ),
+        ([], _BASE_CLAIM_LINE + 1, "P2", ["RESET", "RESET"]),
+        ([[]], _BASE_CLAIM_LINE + 1, "P2", ["RESET", "CLEAN", "RESET"]),
+    ],
+    ids=[
+        "same-line-after-empty",
+        "one-empty",
+        "two-empty",
+        "unrelated",
+        "conflict",
+        "reconfirmed-after-conflict",
+        "p2-direct",
+        "p2-gap",
+    ],
+)
+def test_literal_claim_line_jitter_round_gaps(tmp_path, middle, last_line, severity, expected):
+    _, state, _ = _run_outlet_a_round(
+        tmp_path,
+        [_claim(severity=severity)],
+        ClaimSelectiveFalsifier("Zero limit"),
+        following_rounds=[*middle, [_claim(last_line, severity)]],
+        clean_round_threshold=len(middle) + 3,
+    )
+    rows = state["round_history"]
+    assert [row["fixpoint"] for row in rows] == expected
+    if expected[-1] == "CLEAN":
+        assert rows[-1]["clean_credit_action"] == "earned"
+        last_reset = max(i for i, fixpoint in enumerate(expected) if fixpoint != "CLEAN")
+        assert rows[-1]["clean_rounds_after"] == len(expected) - 1 - last_reset
+    else:
+        assert rows[-1]["clean_credit_action"] == "reset"
+        assert rows[-1]["clean_rounds_after"] == 0
+
+
+@pytest.mark.parametrize(
+    ("base_offset", "middle", "last_offset", "expected"),
+    [
+        (-1, [0], 1, ["RESET", "CLEAN", "RESET"]),
+        (-1, [None, 0], 1, ["RESET", "CLEAN", "CLEAN", "RESET"]),
+        (-1, [0, 0, None], 1, ["RESET", "CLEAN", "CLEAN", "CLEAN", "RESET"]),
+        (-1, ["FIXED", None], 0, ["RESET", "CLEAN", "CLEAN", "RESET"]),
+        (-1, ["FIXED", -1, None], 0, ["RESET", "CLEAN", "RESET", "CLEAN", "CLEAN"]),
+        (-1, ["DISMISSED", None], 0, ["RESET", "CLEAN", "CLEAN", "RESET"]),
+        (-1, ["STYLE", None], 0, ["RESET", "CLEAN", "CLEAN", "RESET"]),
+        (1, [0], -1, ["RESET", "CLEAN", "RESET"]),
+    ],
+    ids=[
+        "chain",
+        "chain-empty-gap",
+        "chain-repeat-empty",
+        "fixed",
+        "fixed-reconfirmed",
+        "dismissed",
+        "style",
+        "reverse-drift",
+    ],
+)
+def test_literal_claim_line_jitter_history_barriers(
+    tmp_path, base_offset, middle, last_offset, expected
+):
+    base_line = _BASE_CLAIM_LINE + base_offset
+    rounds = [[dict(HISTORY_CLAIM, line=base_line)]]
+    expected_dispositions = [Disposition.CONFIRMED]
+    historical: dict[int, Disposition] = {}
+    for item in middle:
+        if item is None:
+            rounds.append([])
+            expected_dispositions.append(None)
+        elif isinstance(item, int):
+            rounds.append([dict(HISTORY_CLAIM, line=_BASE_CLAIM_LINE + item)])
+            expected_dispositions.append(Disposition.CONFIRMED)
+        else:
+            disposition = Disposition[item]
+            rounds.append([dict(HISTORY_CLAIM, line=base_line)])
+            expected_dispositions.append(disposition)
+            if disposition in (Disposition.FIXED, Disposition.STYLE):
+                historical[len(rounds) - 1] = disposition
+    rounds.append([dict(HISTORY_CLAIM, line=_BASE_CLAIM_LINE + last_offset)])
+    expected_dispositions.append(Disposition.CONFIRMED)
+    falsifier = SequenceFalsifier(
+        [
+            Disposition.CONFIRMED if d in (Disposition.FIXED, Disposition.STYLE) else d
+            for d in expected_dispositions
+            if d is not None
+        ]
+    )
+    _, state, _ = _run_outlet_a_round(
+        tmp_path,
+        rounds[0],
+        falsifier,
+        following_rounds=rounds[1:],
+        clean_round_threshold=len(rounds) + 1,
+        historical_dispositions=historical,
+    )
+    rows = state["round_history"]
+    assert [row["fixpoint"] for row in rows] == expected
+    assert [row["clean_credit_action"] for row in rows] == [
+        "earned" if fixpoint == "CLEAN" else "reset" for fixpoint in expected
+    ]
+    for row, disposition in zip(rows, expected_dispositions, strict=True):
+        if disposition is None:
+            assert not row.get("slice_candidate_dispositions")
+        else:
+            assert list(row["slice_candidate_dispositions"].values()) == [disposition.value]
+    trailing = 0
+    for fixpoint in reversed(expected):
+        if fixpoint != "CLEAN":
+            break
+        trailing += 1
+    assert rows[-1]["clean_rounds_after"] == trailing
+
+
+def test_literal_claim_line_jitter_host_guards(tmp_path):
+    claim = dict(CLAIM_QUOTA, severity="P3")
+    shifted = dict(claim, line=_BASE_CLAIM_LINE + 1)
+    calls = []
+    original = StateMachine._slice_jitter_adjacent_lines
+
+    def capture(self, findings, bucket_counts, history, slice_history):
+        result = original(self, findings, bucket_counts, history, slice_history)
+        calls.append((self, findings, bucket_counts, history, slice_history, result))
+        return result
+
+    with patch.object(StateMachine, "_slice_jitter_adjacent_lines", capture):
+        _, state, _ = _run_outlet_a_round(
+            tmp_path,
+            [claim],
+            ClaimSelectiveFalsifier("Zero limit"),
+            following_rounds=[[], [shifted]],
+            clean_round_threshold=6,
+        )
+    assert state["round_history"][-1]["clean_credit_action"] == "earned"
+    machine, findings, bucket_counts, history, slice_history, control = next(
+        call for call in calls if call[3]
+    )
+    assert control == [_BASE_CLAIM_LINE]
+    real_row = history[-1]
+    assert real_row["source_hash"] == machine.source_hash
+    assert real_row["phase_status"]["l1"] == "returned"
+    assert real_row["acquisition_failures"] == []
+    assert real_row["clean_credit_action"] == "earned"
+    assert original(machine, findings, bucket_counts, history, slice_history) == [_BASE_CLAIM_LINE]
+    replacements = [
+        ("source-hash", {"source_hash": "different-source"}),
+        (
+            "acquisition-failures",
+            {
+                "acquisition_failures": [
+                    {
+                        "id": "l1-qodo-invoke-fail",
+                        "fingerprint": "invoke-fail-qodo",
+                        "pass_name": "qodo",
+                        "outcome": "unavailable",
+                    }
+                ]
+            },
+        ),
+        ("evidence-rejected", {"clean_credit_action": "evidence_rejected"}),
+        ("unavailable", {"clean_credit_action": "unavailable"}),
+        ("l1-not-returned", {"phase_status": {**real_row["phase_status"], "l1": "failed"}}),
+    ]
+    for name, replacement in replacements:
+        rows = [*history[:-1], {**real_row, **replacement}]
+        assert original(machine, findings, bucket_counts, rows, slice_history) == [], name
+
+
+@pytest.mark.parametrize("reconfirm", [False, True], ids=["without-reconfirm", "with-reconfirm"])
+def test_literal_claim_line_jitter_protocol_failure_requires_reconfirmation(tmp_path, reconfirm):
+    class BrokenFalsifier(Falsifier):
+        def falsify(self, finding, *, host_audit=None):
+            raise FalsifyProtocolError("invalid verdict", raw={})
+
+    claim = dict(CLAIM_QUOTA, severity="P3")
+    _, first, _ = _run_outlet_a_round(
+        tmp_path,
+        [claim],
+        ClaimSelectiveFalsifier("Zero limit"),
+        following_rounds=[],
+        roomy_diff=True,
+        clean_round_threshold=6,
+    )
+    fingerprint = first["round_history"][0]["l1_fingerprints"][0]
+    verdict, protocol, _ = _run_outlet_a_round(
+        tmp_path,
+        [claim],
+        BrokenFalsifier(),
+        following_rounds=[],
+        roomy_diff=True,
+        clean_round_threshold=6,
+    )
+    assert verdict == Verdict.PENDING
+    protocol_row = protocol["round_history"][-1]
+    assert protocol_row["fixpoint"] == "INCOMPLETE"
+    assert protocol_row["falsify_protocol_failures"] == [fingerprint]
+    assert protocol_row["clean_credit_action"] == "interrupted"
+    _, resumed, _ = _run_outlet_a_round(
+        tmp_path,
+        [claim] if reconfirm else [],
+        ClaimSelectiveFalsifier("Zero limit"),
+        following_rounds=[[], [dict(claim, line=_BASE_CLAIM_LINE + 1)]],
+        roomy_diff=True,
+        clean_round_threshold=6,
+    )
+    rows = resumed["round_history"]
+    assert [row["fixpoint"] for row in rows] == [
+        "RESET",
+        "INCOMPLETE",
+        "CLEAN",
+        "CLEAN",
+        "CLEAN" if reconfirm else "RESET",
+    ]
+    assert rows[-1]["clean_credit_action"] == ("earned" if reconfirm else "reset")
+    assert rows[-1]["clean_rounds_after"] == (3 if reconfirm else 0)
+
+
+def test_literal_claim_line_jitter_l1_not_run_blocks_skip(tmp_path):
+    claim = dict(CLAIM_QUOTA, severity="P3")
+    normal = ClaimSelectiveFalsifier("Zero limit")
+    _run_outlet_a_round(
+        tmp_path,
+        [claim],
+        normal,
+        following_rounds=[],
+        roomy_diff=True,
+        clean_round_threshold=6,
+    )
+    with patch.object(StateMachine, "_run_l1_phase", side_effect=RuntimeError("no review")):
+        with pytest.raises(RuntimeError, match="no review"):
+            _run_outlet_a_round(
+                tmp_path,
+                [],
+                normal,
+                following_rounds=[],
+                roomy_diff=True,
+                clean_round_threshold=6,
+            )
+    failed_row = json.loads((tmp_path / ".code-forge" / "state.json").read_text())["round_history"][-1]
+    assert failed_row["phase_status"]["l1"] == "not_run"
+    assert failed_row["clean_credit_action"] == "unavailable"
+    _, resumed, _ = _run_outlet_a_round(
+        tmp_path,
+        [dict(claim, line=_BASE_CLAIM_LINE + 1)],
+        normal,
+        following_rounds=[],
+        roomy_diff=True,
+        clean_round_threshold=6,
+    )
+    last = resumed["round_history"][-1]
+    assert last["fixpoint"] == "RESET"
+    assert last["clean_credit_action"] == "reset"
+    assert last["clean_rounds_after"] == 0
+
+
+def test_literal_claim_line_jitter_uncertain_barrier_resumes_after_hold(tmp_path):
+    first = SequenceFalsifier([Disposition.CONFIRMED, Disposition.UNCERTAIN])
+    _, first_state, _ = _run_outlet_a_round(
+        tmp_path,
+        [HISTORY_CLAIM],
+        first,
+        following_rounds=[[HISTORY_CLAIM]],
+        clean_round_threshold=5,
+    )
+    first_rows = first_state["round_history"]
+    assert [row["fixpoint"] for row in first_rows] == ["RESET", "RESET"]
+    assert [row["clean_credit_action"] for row in first_rows] == ["reset", "reset"]
+    assert [list(row["slice_candidate_dispositions"].values()) for row in first_rows] == [
+        ["CONFIRMED"],
+        ["UNCERTAIN"],
+    ]
+    resumed_falsifier = SequenceFalsifier([Disposition.CONFIRMED])
+    _, resumed, _ = _run_outlet_a_round(
+        tmp_path,
+        [],
+        resumed_falsifier,
+        following_rounds=[[dict(HISTORY_CLAIM, line=_BASE_CLAIM_LINE + 1)]],
+        clean_round_threshold=5,
+    )
+    rows = resumed["round_history"]
+    assert [row["fixpoint"] for row in rows] == ["RESET", "RESET", "CLEAN", "RESET"]
+    assert [row["clean_credit_action"] for row in rows] == ["reset", "reset", "earned", "reset"]
+    assert not rows[2].get("slice_candidate_dispositions")
+    assert list(rows[3]["slice_candidate_dispositions"].values()) == ["CONFIRMED"]
 
 
 def test_legacy_bucket_only_snapshot_resumes_conservatively(tmp_path):

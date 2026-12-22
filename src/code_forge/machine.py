@@ -4010,6 +4010,7 @@ class StateMachine:
             import tempfile as _tempfile
             import time as _time
             from .l2_snapshot_reuse import (
+                isolated_mutation_timeout_s,
                 materialize_working_subset,
                 materialized_worktree_digest,
                 run_mutation_isolated_bwrap,
@@ -4101,6 +4102,7 @@ class StateMachine:
                         baseline_cmd=baseline_cmd,
                         mutation_kwargs=_call_kwargs,
                         evidence_out=evidence,
+                        timeout_s=isolated_mutation_timeout_s(baseline_timeout, mutation_timeout),
                         review_root=self._source_root(),
                         expected_system_binds=snap_before.get("system_runtime_binds"),
                     )
@@ -4237,11 +4239,11 @@ class StateMachine:
                                 # local loop stops after this round instead of
                                 # tier-resetting until the round cap.
                                 self._mutation_workspace_blocker = orphan
-                                self._state.infra_errors.append("L2: mutation not measured: " + orphan)
+                                message = "L2: mutation not measured: " + orphan
                             elif linked:
                                 # #132 P3: fail closed, but name the real cause.
                                 prefix = "CI" if self.mode == Mode.CI else "L2"
-                                self._state.infra_errors.append(
+                                message = (
                                     f"{prefix}: mutation not measured: symlinked files are not measured: "
                                     + ", ".join(linked)
                                 )
@@ -4260,11 +4262,18 @@ class StateMachine:
                                     for f in l2_findings[:1]
                                     if getattr(f, "description", "")
                                 ]
-                                self._state.infra_errors.append(
+                                message = (
                                     "L2: invalid bound mutation measurement "
                                     f"(skips={skips or 'none'}; "
                                     f"detail={'; '.join(causes) or 'none'})"
                                 )
+                            self._state.infra_errors.append(message)
+                            # Only a bound snapshot makes this an invalid isolated
+                            # measurement, including preparation failures that fall
+                            # back to host. Ordinary unbound host runs and policy
+                            # skips keep their existing semantics.
+                            if snap_before is not None:
+                                self._l2_infra_error = message
                         elif kind == "not-applicable":
                             self._apply_not_applicable_policy(l2_findings, diff_files)
                         elif self.mode == Mode.CI:
@@ -5625,11 +5634,39 @@ class StateMachine:
             slice_history = [self._slice_snapshot(past) for past in history]
             prior_slices = slice_history[-1] if slice_history else {}
             seen_slices = {identity for snapshot in slice_history for identity in snapshot}
+            slice_findings: dict[str, list[StateFinding]] | None = None
+            bucket_counts: dict[str, int] = {}
+            for finding in product_findings:
+                bucket_counts[finding.fingerprint] = bucket_counts.get(finding.fingerprint, 0) + 1
+            post_image: dict[str, dict[int, str]] | None = None
             for identity, disp in current_slices.items():
                 if disp != Disposition.CONFIRMED.value:
                     continue
                 # Missing legacy metadata is not proof this exact claim was seen.
-                if identity not in seen_slices or prior_slices.get(identity) == Disposition.FIXED.value:
+                if identity not in seen_slices:
+                    if slice_findings is None:
+                        slice_findings = {}
+                        for finding in product_findings:
+                            finding_identity = self._slice_history_identity(finding)
+                            if finding_identity is not None:
+                                slice_findings.setdefault(finding_identity, []).append(finding)
+                    adjacent_lines = self._slice_jitter_adjacent_lines(
+                        slice_findings.get(identity, []),
+                        bucket_counts,
+                        history,
+                        slice_history,
+                    )
+                    if not adjacent_lines:
+                        return _FixpointResult.RESET
+                    if post_image is None:
+                        post_image = self._frozen_post_image()
+                    finding = slice_findings[identity][0]
+                    if not any(
+                        self._excerpt_span_covers(finding, adjacent, post_image)
+                        for adjacent in adjacent_lines
+                    ):
+                        return _FixpointResult.RESET
+                elif prior_slices.get(identity) == Disposition.FIXED.value:
                     return _FixpointResult.RESET
                 if not any(
                     past.get(identity) == Disposition.CONFIRMED.value for past in slice_history
@@ -6851,6 +6888,149 @@ class StateMachine:
             ):
                 out[identity] = finding.disposition
         return {key: value.value for key, value in out.items()}
+
+    def _slice_jitter_adjacent_lines(
+        self,
+        findings: list[StateFinding],
+        bucket_counts: dict[str, int],
+        history: list[dict],
+        slice_history: list[dict[str, str]],
+    ) -> list[int]:
+        if len(findings) != 1:
+            return []
+        finding = findings[0]
+        line_range = finding.line_range
+        if (
+            finding.disposition != Disposition.CONFIRMED
+            or finding.source != "L1"
+            or not finding.id.startswith("l1-")
+            or "-slice-" in finding.id
+            or not finding.id.endswith(f"-{finding.fingerprint}")
+            or bucket_counts.get(finding.fingerprint) != 1
+            or finding.severity != "P3"
+            or not isinstance(line_range, list)
+            or len(line_range) != 2
+            or line_range[0] != line_range[1]
+        ):
+            return []
+        line = line_range[0]
+        candidates: dict[str, int] = {}
+        for adjacent in (line - 1, line + 1):
+            identity = self._slice_history_identity(replace(finding, line_range=[adjacent, adjacent]))
+            if identity is not None:
+                candidates[identity] = adjacent
+        if len(candidates) != 2:
+            return []
+        fingerprint = finding.fingerprint
+        anchor: str | None = None
+        far_identity: str | None = None
+        for row, slices in zip(reversed(history), reversed(slice_history), strict=True):
+            if anchor is not None:
+                # Only a same-source prior confirmation on the far side of the
+                # anchor would make this a second step in the same direction.
+                if (
+                    far_identity is not None
+                    and (not is_host_round(row) or row.get("source_hash") == self.source_hash)
+                    and slices.get(far_identity) == Disposition.CONFIRMED.value
+                ):
+                    return []
+                continue
+            if is_host_round(row):
+                phase_status = row.get("phase_status")
+                acquisition_failures = row.get("acquisition_failures")
+                if (
+                    row.get("source_hash") != self.source_hash
+                    or not isinstance(phase_status, dict)
+                    or phase_status.get("l1") != "returned"
+                    or row.get("clean_credit_action") in ("unavailable", "evidence_rejected")
+                    or not isinstance(acquisition_failures, list)
+                    or acquisition_failures
+                ):
+                    # An unobserved host round is not a missed report: L1 did
+                    # not return, or its evidence was unavailable or rejected.
+                    return []
+            l1 = row.get("l1_fingerprints")
+            dispositions = row.get("dispositions")
+            fixed = row.get("fixed_fingerprints", [])
+            failures = row.get("falsify_protocol_failures", [])
+            slice_failures = row.get("slice_candidate_protocol_failures", [])
+            if (
+                not isinstance(l1, list)
+                or not isinstance(dispositions, dict)
+                or not isinstance(fixed, list)
+                or not isinstance(failures, list)
+                or not isinstance(slice_failures, list)
+            ):
+                return []
+            if fingerprint in failures or any(identity in slice_failures for identity in candidates):
+                return []
+            if not (
+                fingerprint in l1
+                or fingerprint in dispositions
+                or fingerprint in fixed
+                or any(identity in slices for identity in candidates)
+            ):
+                continue
+            if l1.count(fingerprint) != 1:
+                return []
+            # A jittered report can only inherit recurrence from the most
+            # recent mention: it must be a singleton confirmed claim on one
+            # adjacent line, not a changed declaration, non-confirm, or
+            # ambiguous bucket.
+            if dispositions.get(fingerprint) != Disposition.CONFIRMED.value:
+                return []
+            confirmed = [i for i in candidates if slices.get(i) == Disposition.CONFIRMED.value]
+            if len(confirmed) != 1:
+                return []
+            anchor = confirmed[0]
+            far_identity = self._slice_history_identity(
+                replace(finding, line_range=[2 * candidates[anchor] - line] * 2)
+            )
+        if anchor is None:
+            return []
+        return [candidates[anchor]]
+
+    def _frozen_post_image(self) -> dict[str, dict[int, str]]:
+        """Frozen hunk post-image from _receipt_diff, qualified for cross-repo paths."""
+        diff_text = self._receipt_diff() or ""
+        if not diff_text:
+            return {}
+        from .verify import _diff_validation_context
+
+        post_image, _hunks, _exempt = _diff_validation_context(diff_text)
+        return post_image
+
+    @staticmethod
+    def _excerpt_span_covers(
+        finding: StateFinding,
+        adjacent_line: int,
+        post_image: dict[str, dict[int, str]],
+    ) -> bool:
+        """Exact, non-blank, unique multi-line quote covering both lines.
+
+        Stricter than ordinary receipt evidence because jitter credit can
+        avoid RESET; trailing spaces match only when the source has them.
+        """
+        excerpt = finding.excerpt
+        if not isinstance(excerpt, str) or not excerpt.strip():
+            return False
+        quoted = excerpt.removesuffix("\n").split("\n")
+        if len(quoted) < 2 or not all(line.strip() for line in quoted):
+            return False
+        source = post_image.get(finding.file)
+        if not source:
+            return False
+        starts = [
+            start
+            for start in sorted(source)
+            if all(source.get(start + offset) == quoted[offset] for offset in range(len(quoted)))
+        ]
+        if len(starts) != 1:
+            return False
+        span_start = starts[0]
+        span_end = span_start + len(quoted) - 1
+        line = finding.line_range[0]
+        return span_start <= line <= span_end and span_start <= adjacent_line <= span_end
 
     @staticmethod
     def _slice_snapshot(row: dict) -> dict:

@@ -6,6 +6,7 @@ import io
 import json
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import signal
 import struct
@@ -17,6 +18,8 @@ import zipfile
 
 import pytest
 import yaml
+
+from tests._git_snapshot import commit_snapshot
 
 ROOT = Path(__file__).resolve().parents[1]
 SCRIPT = ROOT / "scripts/installed_wheel_publication.py"
@@ -482,17 +485,42 @@ def test_regular_reader_rejects_inflight_change_and_closes_fd(tmp_path, gate, mo
         real_close(root)
 
 
-def test_real_git_snapshot_is_read_only_and_matches_repository_public_files(gate):
-    source = gate.source_from_git(ROOT)
+def test_real_git_snapshot_is_read_only_and_matches_repository_public_files(gate, tmp_path):
+    root = ROOT
+    snapshot = ROOT
+    files = ("pyproject.toml", "README.md", "LICENSE")
+    if not os.path.lexists(root / ".git"):
+        # A mutation mirror contains generated trampolines, not release inputs.
+        if ROOT.name == "mutants" or (ROOT / "mutation_child_env.py").exists():
+            assert ROOT.name == "mutants" and (ROOT / "mutation_child_env.py").is_file()
+            snapshot = ROOT.parent
+        assert not (snapshot / "src").is_symlink()
+        root = tmp_path / "checkout"
+        shutil.copytree(
+            snapshot / "src",
+            root / "src",
+            symlinks=True,
+            ignore=shutil.ignore_patterns("__pycache__", "*.pyc", "*.pyo"),
+        )
+        for name in files:
+            shutil.copy2(snapshot / name, root / name, follow_symlinks=False)
+        commit_snapshot(root, "src", *files)
+    source = gate.source_from_git(root)
     assert len(source["commit"]) == 40 and type(source["epoch"]) is int
     assert (
         source["files"]["src/code_forge_launcher.py"]
-        == (ROOT / "src/code_forge_launcher.py").read_bytes()
+        == (snapshot / "src/code_forge_launcher.py").read_bytes()
     )
-    assert all(
-        name.startswith("src/") or name in {"pyproject.toml", "README.md", "LICENSE"}
-        for name in source["files"]
-    )
+    assert all(name.startswith("src/") or name in files for name in source["files"])
+    if root != ROOT:
+        expected = set(files) | {
+            path.relative_to(snapshot).as_posix()
+            for path in (snapshot / "src").rglob("*")
+            if path.is_file() and "__pycache__" not in path.parts and path.suffix not in {".pyc", ".pyo"}
+        }
+        assert source["files"].keys() == expected
+        for name in expected:
+            assert source["files"][name] == (snapshot / name).read_bytes() == (root / name).read_bytes()
 
 
 def release_step():
