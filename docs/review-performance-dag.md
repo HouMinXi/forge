@@ -26,7 +26,9 @@ limits = ReviewSendLimits(
     max_request_bytes=1_000_000,
     deadline_s=20,
     review_protection=ReviewProtection(
-        sends=12, output_tokens=12 * 128, request_bytes=800_000,
+        sends=12,
+        output_tokens=12 * 128,
+        request_bytes=800_000,
     ),
     max_speculative_sends=6,
     speculative_pipeline=True,

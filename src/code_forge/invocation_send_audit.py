@@ -245,7 +245,9 @@ class OpenAiSendTransport:
             # A correction is a bounded re-ask: following a redirect would spend
             # another physical send that the allowance never granted.
             max_hops=0
-            if self._post_budget is not None or capture_admission() is not None or self.cause in ("correction", "excerpt_repair")
+            if self._post_budget is not None
+            or capture_admission() is not None
+            or self.cause in ("correction", "excerpt_repair")
             else 10,
         )
 

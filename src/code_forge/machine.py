@@ -3078,7 +3078,10 @@ class StateMachine:
             from .review_pipeline import make_pipeline, pipeline_context
 
             pipeline = make_pipeline(
-                self.l1_provider, self.falsifier, _falsify_workers(sys.maxsize, self.falsifier), self.invocation_audit
+                self.l1_provider,
+                self.falsifier,
+                _falsify_workers(sys.maxsize, self.falsifier),
+                self.invocation_audit,
             )
             with admission_lane("review"), pipeline_context(pipeline):
                 result = self._run_l1_phase_body(audit_round)
