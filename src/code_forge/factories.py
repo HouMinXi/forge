@@ -40,6 +40,7 @@ from .reviewer_json import (
     _strip_fence,
 )
 from .state import StateFinding, record_provider_failure, provider_failure_snapshot
+from .review_send_admission import capture_admission, run_with_admission
 
 
 _RAW_RESPONSE_REFUSED = object()
@@ -993,7 +994,13 @@ def build_l1_provider(
             with ThreadPoolExecutor(
                 max_workers=len(pass_configs),
             ) as pool:
-                futures = [pool.submit(_run_pass, i) for i in range(len(pass_configs))]
+                binding = capture_admission()
+                futures = [
+                    pool.submit(run_with_admission, binding, _run_pass, i)
+                    if binding is not None
+                    else pool.submit(_run_pass, i)
+                    for i in range(len(pass_configs))
+                ]
                 for i, f in enumerate(futures):
                     try:
                         pass_results.append(f.result())
@@ -1570,7 +1577,9 @@ def build_grouped_l1_provider(
                 _ACTIVE_INVOCATION_SEND_GATE.reset(sg_tok)
                 _ACTIVE_GROUP_BREAKER_LEASE.reset(lease_tok)
         else:
-            import queue
+            from .review_scheduler import run_ordered_window
+            from .review_pipeline import current_pipeline
+            from contextlib import contextmanager
 
             send_gate = _InvocationSendGate()
             call._last_send_gate = send_gate
@@ -1587,124 +1596,76 @@ def build_grouped_l1_provider(
             )
 
             _t0 = time.monotonic()
-            n_groups = len(providers)
-            worker_count = min(_MAX_CONCURRENT_API_GROUPS, n_groups)
-            work_q: queue.SimpleQueue[int | None] = queue.SimpleQueue()
-            done_q: queue.SimpleQueue[tuple[int, str, object]] = queue.SimpleQueue()
-            cancel_flag = threading.Event()
+            pipeline = current_pipeline()
+            if pipeline is not None:
+                pipeline.start_groups(len(providers))
 
-            def _group_worker() -> None:
-                while not cancel_flag.is_set() and not send_gate.snapshot()["cancelled"]:
-                    g_idx = work_q.get()
-                    if g_idx is None or cancel_flag.is_set():
-                        return
-                    tok_c1 = _CONCURRENT_GROUP_DISPATCH.set(True)
-                    tok_sg = _ACTIVE_INVOCATION_SEND_GATE.set(send_gate)
-                    tok_bl = _ACTIVE_GROUP_BREAKER_LEASE.set(group_leases[g_idx])
-                    tok_tl = _ACTIVE_TRUNCATION_LEASE.set(parallel_trunc_lease)
-                    try:
-                        out = providers[g_idx][1]()
-                        done_q.put((g_idx, "ok", out))
-                    except BaseException as exc:  # noqa: BLE001
-                        done_q.put((g_idx, "err", exc))
-                    finally:
-                        _ACTIVE_TRUNCATION_LEASE.reset(tok_tl)
-                        _ACTIVE_GROUP_BREAKER_LEASE.reset(tok_bl)
-                        _ACTIVE_INVOCATION_SEND_GATE.reset(tok_sg)
-                        _CONCURRENT_GROUP_DISPATCH.reset(tok_c1)
+            @contextmanager
+            def group_context(index):
+                tok_c1 = _CONCURRENT_GROUP_DISPATCH.set(True)
+                tok_sg = _ACTIVE_INVOCATION_SEND_GATE.set(send_gate)
+                tok_bl = _ACTIVE_GROUP_BREAKER_LEASE.set(group_leases[index])
+                tok_tl = _ACTIVE_TRUNCATION_LEASE.set(parallel_trunc_lease)
+                try:
+                    yield
+                finally:
+                    _ACTIVE_TRUNCATION_LEASE.reset(tok_tl)
+                    _ACTIVE_GROUP_BREAKER_LEASE.reset(tok_bl)
+                    _ACTIVE_INVOCATION_SEND_GATE.reset(tok_sg)
+                    _CONCURRENT_GROUP_DISPATCH.reset(tok_c1)
 
-            workers = [
-                threading.Thread(
-                    target=_group_worker,
-                    name=f"forge-c1-group-{w}",
-                    daemon=True,
+            binding = capture_admission()
+
+            def execute(index):
+                with group_context(index):
+                    return run_with_admission(binding, providers[index][1])
+
+            def fold(index, result):
+                lease = group_leases[index]
+                if lease is not None and caller_breaker is not None:
+                    for method_name in lease.pop_events():
+                        getattr(caller_breaker, method_name)()
+                scope, provider = providers[index]
+                prior = len(all_findings)
+                _fold_group_into_call(
+                    call,
+                    index + 1,
+                    scope,
+                    provider,
+                    result,
+                    seen,
+                    all_findings,
+                    all_excerpts,
+                    totals,
+                    _dedup_across_slices,
                 )
-                for w in range(worker_count)
-            ]
-            outcomes: dict[int, tuple[str, object]] = {}
-            inflight_count = 0
-            next_to_submit = 0
-            folded_cursor = 0
-            stop_latch = False
+                if pipeline is not None:
+                    pipeline.fold_group(index + 1, all_findings[prior:])
 
-            def _replenish() -> None:
-                nonlocal inflight_count, next_to_submit, stop_latch
-                while (
-                    not stop_latch
-                    and not cancel_flag.is_set()
-                    and next_to_submit < n_groups
-                    and inflight_count < _MAX_CONCURRENT_API_GROUPS
-                    and next_to_submit < folded_cursor + _MAX_CONCURRENT_API_GROUPS
-                ):
-                    # If it tripped since the entry check, still run the
-                    # first provider's no-send failure classification.
-                    if (
-                        next_to_submit
-                        and caller_continuation_breaker is not None
-                        and getattr(caller_continuation_breaker, "tripped", False)
-                    ):
-                        stop_latch = True
-                        break
-                    work_q.put(next_to_submit)
-                    inflight_count += 1
-                    next_to_submit += 1
+            def stop_admission():
+                return caller_continuation_breaker is not None and getattr(
+                    caller_continuation_breaker, "tripped", False
+                )
 
-            try:
-                for worker in workers:
-                    worker.start()
-                _replenish()
-                while inflight_count > 0:
-                    try:
-                        g_idx, kind, payload = done_q.get(timeout=0.05)
-                    except queue.Empty:
-                        continue
-                    inflight_count -= 1
-                    outcomes[g_idx] = (kind, payload)
-                    if kind == "err":
-                        stop_latch = True
-
-                    while folded_cursor in outcomes:
-                        o_kind, o_payload = outcomes[folded_cursor]
-                        # Once the fatal outcome is selected in declaration
-                        # order, unwind now. Waiting on siblings would leave
-                        # their retry/correction sends open.
-                        if o_kind == "err":
-                            assert isinstance(o_payload, BaseException)
-                            raise o_payload
-                        lease = group_leases[folded_cursor]
-                        if lease is not None and caller_breaker is not None:
-                            for method_name in lease.pop_events():
-                                getattr(caller_breaker, method_name)()
-                        scope, provider = providers[folded_cursor]
-                        _fold_group_into_call(
-                            call,
-                            folded_cursor + 1,
-                            scope,
-                            provider,
-                            o_payload,  # type: ignore[arg-type]
-                            seen,
-                            all_findings,
-                            all_excerpts,
-                            totals,
-                            _dedup_across_slices,
-                        )
-                        folded_cursor += 1
-                        if caller_continuation_breaker is not None and getattr(
-                            caller_continuation_breaker, "tripped", False
-                        ):
-                            stop_latch = True
-
-                    _replenish()
-            finally:
-                send_gate.cancel()
-                cancel_flag.set()
+            def seal():
                 for lease in group_leases:
                     if lease is not None:
                         lease.seal()
                 if parallel_trunc_lease is not None:
                     parallel_trunc_lease.seal()
-                for _ in workers:
-                    work_q.put(None)
+
+            run_ordered_window(
+                len(providers),
+                _MAX_CONCURRENT_API_GROUPS,
+                execute,
+                fold,
+                stop_admission=stop_admission,
+                gate_cancelled=lambda: send_gate.snapshot()["cancelled"],
+                cancel_admissions=send_gate.cancel,
+                seal=seal,
+                thread_name_prefix="forge-c1-group",
+                on_fatal_observed=pipeline.fatal_observed if pipeline is not None else None,
+            )
 
             totals[3] = time.monotonic() - _t0
 
@@ -1720,4 +1681,9 @@ def build_grouped_l1_provider(
 
     composite = _L1Call(_composite)
     composite.is_stub_l1 = engine == "stub"
+    composite._ordered_group_backend = backend if engine != "stub" else None
+    # This exact native body commits only ordinary, deduplicated candidates.
+    # Evidence-aware variants or wrappers must opt out until their prefix has
+    # a host-owned proof of eligibility for sending.
+    composite._ordered_group_plain_prefix_body = _composite if engine != "stub" else None
     return composite

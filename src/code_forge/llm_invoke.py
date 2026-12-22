@@ -39,6 +39,13 @@ from . import progress
 from .backend import BackendConfig, check_headers, check_output_token_limit, check_params
 from .errors import CliError
 from .json_cut import json_cut_at_eof, json_cut_inside_string
+from .review_send_admission import (
+    capture_admission,
+    open_reserved,
+    physical_send_scope,
+    reserve_physical_send,
+    set_physical_deadline,
+)
 
 
 _USAGE_FIELDS = ("input_tokens", "output_tokens", "cached_input_tokens")
@@ -263,7 +270,10 @@ def _check_invocation_send_gate() -> None:
 
 def _sleep_with_invocation_send_gate(delay_s: float) -> None:
     gate = _ACTIVE_INVOCATION_SEND_GATE.get()
-    if gate is not None:
+    binding = capture_admission()
+    if binding is not None:
+        binding.controller.sleep_or_cancel(delay_s, gate, binding.lane)
+    elif gate is not None:
         gate.sleep_or_cancel(delay_s)
     else:
         time.sleep(delay_s)
@@ -840,7 +850,8 @@ def _open_url(req, timeout_s):
     urllib's default redirect behavior untouched.
     """
     send_gate = _ACTIVE_INVOCATION_SEND_GATE.get()
-    if send_gate is not None:
+    controlled = capture_admission() is not None
+    if send_gate is not None and not controlled:
         send_gate.admit()
     shared_deadline = _INVOKE_SHARED_DEADLINE.get()
     if shared_deadline is not None:
@@ -850,7 +861,7 @@ def _open_url(req, timeout_s):
         timeout_s = min(timeout_s, remaining_shared)
     policy = _CORRECTION_READ_POLICY.get()
     budget = _OPENAI_POST_BUDGET.get()
-    if policy is not None or budget is not None:
+    if policy is not None or budget is not None or controlled:
         from .invocation_redirect import _NoRedirect
 
         opener = urllib.request.build_opener(_NoRedirect())
@@ -859,6 +870,15 @@ def _open_url(req, timeout_s):
             if remaining <= 0:
                 raise SendDeadlineError()
             timeout_s = min(timeout_s, remaining)
+        if controlled:
+            if budget is not None:
+                budget.check(req)
+            grant = reserve_physical_send(req, time.monotonic() + timeout_s, send_gate)
+            if budget is None:
+                return open_reserved(grant, opener.open, req)
+            from functools import partial
+
+            return open_reserved(grant, partial(budget.open, opener), req)
         if budget is None:
             return opener.open(req, timeout=timeout_s)
         return budget.open(opener, req, timeout=timeout_s)
@@ -3043,6 +3063,9 @@ def _correction_transport_deadline(timeout_s: float) -> float:
     shared = _INVOKE_SHARED_DEADLINE.get()
     if shared is not None:
         deadline = min(deadline, shared)
+    binding = capture_admission()
+    if binding is not None:
+        deadline = min(deadline, binding.controller.deadline)
     return deadline
 
 
@@ -3392,6 +3415,9 @@ def _maybe_correct_literal_excerpts(
         # Control failures escape by identity; the successful initial call
         # still contributes its observed cost exactly once.
         if isinstance(error, LLMInvokeError):
+            if getattr(error, "review_pre_network", False) is True:
+                _with_recorded_usage(error, result.usage)
+                return
             total = _sum_usage(result.usage, failed_usage(error))
             error.observed_usage = total
             error.usage = total if {"input_tokens", "output_tokens"} <= total.known_fields else None
@@ -3414,7 +3440,9 @@ def _maybe_correct_literal_excerpts(
             _audit_cause="excerpt_repair",
             **({"_audit_scope": audit_scope} if audit_scope is not None else {}),
         )
-    except (MemoryError, KeyboardInterrupt, SystemExit, InvocationCancelledError):
+    except (MemoryError, KeyboardInterrupt, SystemExit, InvocationCancelledError) as control:
+        if getattr(control, "review_pre_network", False) is True:
+            retain_control_cost(control)
         raise
     except (AuditPersistenceError, SendDeadlineError) as control:
         # These carry control, not just failure: an audit that could not be
@@ -3423,7 +3451,7 @@ def _maybe_correct_literal_excerpts(
         retain_control_cost(control)
         raise
     except Exception as exc:  # noqa: BLE001 - a failed correction keeps the original
-        if _blocking_send_audit_failed(audit_scope):
+        if getattr(exc, "review_pre_network", False) is True or _blocking_send_audit_failed(audit_scope):
             retain_control_cost(exc)
             raise
         failure = exc
@@ -3671,6 +3699,10 @@ def llm_invoke(
             "llm_invoke called with no backend; an implicit claude -p fallthrough is disabled",
             retryable=False,
         )
+    if capture_admission() is not None and (backend.type != "api" or backend.format != "openai"):
+        raise LLMInvokeError(
+            "review send admission requires OpenAI API", retryable=False, kind="send_budget"
+        )
     if shared_deadline_s is not None and backend.type == "api" and backend.format == "vertex":
         raise LLMInvokeError(
             "shared falsification timeout is not supported for Vertex: "
@@ -3768,15 +3800,20 @@ def llm_invoke(
         result.content, expected_keys, l1_evidence_required=l1_evidence_required
     ):
         _check_invocation_send_gate()
-        repaired, extra, extra_s = _repair_missing_excerpts(
-            result.content,
-            prompt,
-            backend,
-            timeout_s,
-            l1_evidence_required=l1_evidence_required,
-            reply_keys=reply_keys,
-            **({"_audit_scope": audit_scope} if audit_scope is not None else {}),
-        )
+        try:
+            repaired, extra, extra_s = _repair_missing_excerpts(
+                result.content,
+                prompt,
+                backend,
+                timeout_s,
+                l1_evidence_required=l1_evidence_required,
+                reply_keys=reply_keys,
+                **({"_audit_scope": audit_scope} if audit_scope is not None else {}),
+            )
+        except LLMInvokeError as stop:
+            if getattr(stop, "review_pre_network", False) is True:
+                _with_recorded_usage(stop, result.usage)
+            raise
         result = LLMResult(
             content=repaired,
             usage=_sum_usage(result.usage, extra),
@@ -4208,7 +4245,9 @@ def _repair_missing_excerpts(
     except (AuditPersistenceError, SendDeadlineError, InvocationCancelledError):
         raise
     except LLMInvokeError as exc:
-        if _blocking_send_audit_failed(_audit_scope):
+        if getattr(exc, "review_pre_network", False) is True or _blocking_send_audit_failed(
+            _audit_scope
+        ):
             raise
         duration = max(exc.duration_s, time.monotonic() - repair_start)
         return (
@@ -4361,7 +4400,7 @@ def _continue_truncated(
             if breaker is not None:
                 breaker.check_tripped()
             if _attempt > 0:
-                if _INVOKE_SHARED_DEADLINE.get() is None:
+                if _INVOKE_SHARED_DEADLINE.get() is None and capture_admission() is None:
                     time.sleep(_CONTINUE_DELAY_S)
                 else:
                     _sleep_bounded_by_shared_deadline(_CONTINUE_DELAY_S, started_at=_cont_started_at)
@@ -4408,7 +4447,9 @@ def _continue_truncated(
             except (AuditPersistenceError, SendDeadlineError, InvocationCancelledError):
                 raise
             except LLMInvokeError as exc:
-                if _blocking_send_audit_failed(_audit_scope):
+                if getattr(exc, "review_pre_network", False) is True or _blocking_send_audit_failed(
+                    _audit_scope
+                ):
                     raise
                 # A reasoning runaway is a _TruncatedResponse, so it has to be
                 # counted here, before the truncation branch treats it as one
@@ -4499,7 +4540,9 @@ def _continue_truncated(
     except (ProviderRefusalError, AuditPersistenceError, SendDeadlineError):
         raise
     except LLMInvokeError as exc:
-        if _blocking_send_audit_failed(_audit_scope):
+        if getattr(exc, "review_pre_network", False) is True or _blocking_send_audit_failed(
+            _audit_scope
+        ):
             raise
         # A second reasoning runaway is a decision, not a failed attempt: the
         # per-attempt handler already counted it and attached the usage.
@@ -4640,6 +4683,8 @@ def _retry_with_more_headroom(
     except (TruncationBreakerError, InvocationCancelledError):
         raise
     except LLMInvokeError as exc:
+        if getattr(exc, "review_pre_network", False) is True:
+            raise
         if isinstance(exc, (AuditPersistenceError, SendDeadlineError)) or _blocking_send_audit_failed(
             _audit_scope
         ):
@@ -4929,6 +4974,16 @@ def _invoke_api(
                     retryable=retry_timeout,
                 ) from exc
         except LLMInvokeError as exc:
+            if getattr(exc, "review_pre_network", False) is True:
+                prior = ledger.usage
+                if correction_active and initial_syntax_usage is not None:
+                    prior = (
+                        _sum_usage(prior, initial_syntax_usage)
+                        if prior is not None
+                        else initial_syntax_usage
+                    )
+                _with_recorded_usage(exc, prior)
+                raise
             shared_deadline_error = (
                 isinstance(exc, SendDeadlineError) and _INVOKE_SHARED_DEADLINE.get() is not None
             )
@@ -5010,12 +5065,20 @@ def _invoke_api(
                     refused.duration_s = time.monotonic() - start
                     raise
                 except SendDeadlineError as deadline_error:
-                    if _INVOKE_SHARED_DEADLINE.get() is not None:
+                    if (
+                        _INVOKE_SHARED_DEADLINE.get() is not None
+                        or getattr(deadline_error, "review_pre_network", False) is True
+                    ):
                         _with_recorded_usage(deadline_error, ledger.usage)
                     raise
-                except (AuditPersistenceError, InvocationCancelledError):
+                except (AuditPersistenceError, InvocationCancelledError) as control:
+                    if getattr(control, "review_pre_network", False) is True:
+                        _with_recorded_usage(control, ledger.usage)
                     raise
                 except LLMInvokeError as spent:
+                    if getattr(spent, "review_pre_network", False) is True:
+                        _with_recorded_usage(spent, ledger.usage)
+                        raise
                     if _blocking_send_audit_failed(_audit_scope):
                         raise
                     # A second runaway raised by the continuation already
@@ -5080,7 +5143,10 @@ def _invoke_api(
                             ledger=ledger,
                         )
                     except SendDeadlineError as deadline_error:
-                        if _INVOKE_SHARED_DEADLINE.get() is not None:
+                        if (
+                            _INVOKE_SHARED_DEADLINE.get() is not None
+                            or getattr(deadline_error, "review_pre_network", False) is True
+                        ):
                             _with_recorded_usage(deadline_error, ledger.usage)
                         raise
                     except ProviderRefusalError as refused:
@@ -5092,6 +5158,10 @@ def _invoke_api(
                         if ledger.usage is not None:
                             refused._add_prior_usage(ledger.usage)
                         refused.duration_s = time.monotonic() - start
+                        raise
+                    except LLMInvokeError as stop:
+                        if getattr(stop, "review_pre_network", False) is True:
+                            _with_recorded_usage(stop, ledger.usage)
                         raise
                 if wider is not None:
                     parsed, usage = wider
@@ -5173,6 +5243,10 @@ def _invoke_api(
                 if ledger.usage is not None:
                     _dl_err = ledger.finish(_dl_err, final=False)
                 raise
+            except LLMInvokeError as stop:
+                if getattr(stop, "review_pre_network", False) is True:
+                    _with_recorded_usage(stop, ledger.usage)
+                raise
             continue
         break  # success
 
@@ -5236,6 +5310,7 @@ def _blocking_send_audit_failed(scope):
     return scope.strict and scope.disabled
 
 
+@physical_send_scope
 def _invoke_openai(
     prompt: str,
     backend: BackendConfig,
@@ -5345,6 +5420,7 @@ def _invoke_openai_impl(
             url, data=_correction_request_payload(body), headers=headers
         )
         deadline = _correction_transport_deadline(timeout_s)
+        set_physical_deadline(deadline)
         opened = (
             _open_url(req, timeout_s)
             if _audit_transport is None

@@ -11,12 +11,14 @@ from __future__ import annotations
 from contextvars import ContextVar
 from dataclasses import dataclass, field
 import hashlib
+from functools import partial
 import time
 import urllib.request
 from typing import Any, Protocol
 
 from .invocation_redirect import _NoRedirect, open_with_redirects
 from .invocation_stream import CaptureUnavailable
+from .review_send_admission import capture_admission, open_reserved, reserve_physical_send
 
 observe_original_send: ContextVar = ContextVar("observe_l1_supplement_origin", default=None)
 
@@ -243,7 +245,9 @@ class OpenAiSendTransport:
             # A correction is a bounded re-ask: following a redirect would spend
             # another physical send that the allowance never granted.
             max_hops=0
-            if self._post_budget is not None or self.cause in ("correction", "excerpt_repair")
+            if self._post_budget is not None
+            or capture_admission() is not None
+            or self.cause in ("correction", "excerpt_repair")
             else 10,
         )
 
@@ -323,6 +327,11 @@ class _SendOpener:
             # Policy rejections never create an audit attempt. START on the
             # concrete host publishes the reservation before entering transport.
             budget.check(request)
+        grant = None
+        if capture_admission() is not None:
+            from .llm_invoke import _ACTIVE_INVOCATION_SEND_GATE
+
+            grant = reserve_physical_send(request, parent._deadline, _ACTIVE_INVOCATION_SEND_GATE.get())
         parent._active = parent.scope.start(
             request,
             cause=parent.cause if parent._opens == 0 else "redirect",
@@ -346,13 +355,19 @@ class _SendOpener:
         observer = observe_original_send.get() if parent._opens == 0 else None
         parent._opens += 1
         if budget is None:
+            if grant is not None:
+                return open_reserved(grant, parent._transport.open, request)
             return parent._transport.open(request, timeout=left)
         # Only the bounded route disables redirect following. A 3xx is a
         # different route instruction, not an eligible original lane.
         if observer is None:
+            if grant is not None:
+                return open_reserved(grant, partial(budget.open, parent._transport), request)
             return budget.open(parent._transport, request, timeout=left)
         observer(parent.backend_name, request, parent.cause)
         try:
+            if grant is not None:
+                return open_reserved(grant, partial(budget.open, parent._transport), request)
             return budget.open(parent._transport, request, timeout=left)
         except urllib.error.HTTPError as error:
             if 300 <= error.code < 400:

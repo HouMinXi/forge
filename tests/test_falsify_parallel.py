@@ -223,3 +223,28 @@ def test_falsifier_without_backend_is_serial(tmp_path, monkeypatch):
     sm.l1_provider = lambda: (cands, [], Usage(), 0.0)
     sm._run_l1_phase()
     assert fals.max_concurrent == 1
+
+
+def test_extracted_adjudication_preserves_partial_diagnostics_on_fatal(tmp_path, monkeypatch):
+    monkeypatch.setenv("FORGE_FALSIFY_WORKERS", "1")
+    sm = _make_sm(tmp_path)
+    first, second = _f(1), _f(2)
+    fatal = KeyError("later candidate fatal")
+    sm.falsifier = _SlowFalsifier(
+        0,
+        verdicts={
+            first.fingerprint: FalsifyProtocolError("bad shape", raw="x"),
+            second.fingerprint: fatal,
+        },
+    )
+    sm.l1_provider = lambda: ([first, second], [], Usage(), 0.0)
+    with pytest.raises(KeyError) as exc:
+        sm._run_l1_phase()
+    assert exc.value is fatal
+    assert sm._falsify_protocol_findings == [first]
+    assert sm._falsify_protocol_findings[0] is first
+    assert sm._falsify_failed_findings[0] is first
+    assert first.disposition is Disposition.UNCERTAIN
+    assert any(
+        f"falsify protocol violation on {first.fingerprint}" in error for error in sm._state.infra_errors
+    )
