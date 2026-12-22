@@ -92,6 +92,7 @@ class SpeculativePipeline:
         self._folded = 0
         self._early = 0
         self._active_early = 0
+        self._initial_deferred = False
         self._aborted = False
         self._finished = False
         self._closed = False
@@ -133,7 +134,7 @@ class SpeculativePipeline:
     def _replenish(self):
         """Under the pipeline lock, refill spare logical seats on completion."""
         remaining = 3 * (self._groups - self._folded)
-        if self._aborted or self._finished or self._closed or remaining == 0:
+        if self._aborted or self._finished or self._closed or self._initial_deferred or remaining == 0:
             return
         count = min(
             self._workers - self._active_early,
@@ -188,9 +189,11 @@ class SpeculativePipeline:
                     # Do not publish it until the ordinary barrier consumer.
                     return verdict, job.frozen.falsify_reasoning
 
+            deferred = False
             try:
                 result = run_with_admission(self._binding, invoke)
             except BaseException as exc:  # noqa: BLE001 - preserve ordered escape at barrier
+                deferred = getattr(exc, "review_speculation_deferred", False) is True
                 job.future.set_exception(exc)
             else:
                 job.future.set_result(result)
@@ -198,6 +201,7 @@ class SpeculativePipeline:
                 if job.task is not None:
                     with self._lock:
                         self._active_early -= 1
+                        self._initial_deferred |= deferred
                         try:
                             self._replenish()
                         except BaseException as error:  # noqa: BLE001 - escape on coordinator
@@ -216,28 +220,30 @@ class SpeculativePipeline:
             f = admitted.get(key)
             if f is not job.original or _signature(f) != job.signature:
                 raise RuntimeError("speculative finding identity changed before barrier")
+        # finish_review() has closed the early opportunity for every untouched
+        # job. Classify those attempts before submitting their ordinary work.
+        # Both deferred and never-submitted jobs enter the same final-order
+        # queue, while already-reserved jobs are never replayed or joined here.
         for f in candidates:
-            if f.source not in ("INFRA", "UNTRUSTED") and id(f) not in self._jobs:
+            if f.source in ("INFRA", "UNTRUSTED"):
+                continue
+            job = self._jobs.get(id(f))
+            if job is None:
                 self._submit(f, early=False)
+            elif job.task is not None and job.task.reserved == 0:
+                # No first reservation can cross the finished review barrier.
+                # Wait only for the untouched attempt's local classification;
+                # keep non-deferral exceptions for the ordinary adjudicator.
+                exc = job.future.exception()
+                if getattr(exc, "review_speculation_deferred", False) is True and job.task.reserved == 0:
+                    self._submit(f, early=False)
         return True
 
     def verdict(self, finding):
         job = self._jobs[id(finding)]
         if finding is not job.original or _signature(finding) != job.signature:
             raise RuntimeError("speculative finding identity changed before consumption")
-        try:
-            result, reasoning = job.future.result()
-        except Exception as exc:
-            if (
-                getattr(exc, "review_speculation_deferred", False) is True
-                and job.task is not None
-                and job.task.reserved == 0
-            ):
-                # The entire attempted logical call stopped before even a
-                # reservation. Its sole ordinary invocation is safe now.
-                result, reasoning = self._submit(finding, early=False).future.result()
-            else:
-                raise
+        result, reasoning = job.future.result()
         finding.falsify_reasoning = reasoning
         return result
 

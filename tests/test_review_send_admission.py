@@ -23,6 +23,7 @@ from code_forge.falsify_real import RealFalsifier
 from code_forge.review_send_admission import (
     ReviewSendLimits,
     ReviewProtection,
+    SpeculativeTask,
     admission_lane,
     capture_admission,
     review_send_admission,
@@ -526,3 +527,45 @@ def test_final_encoded_request_binding_rechecked_after_audit_observer(server, ho
         assert snap["output_tokens_reserved"] == 128
         assert snap["reserved"] == snap["settled"] == 1
         assert snap["entered"] == snap["active"] == 0
+
+
+def test_initial_deferral_prevents_later_smaller_speculative_reservation(server):
+    """A short later task could fit the speculative byte remainder by itself."""
+    protected_bytes = 25_000
+    max_bytes = 30_000
+    long_prompt = "earlier-" + "x" * 8000
+    short_prompt = "later-short"
+    limits_ = limits(
+        max_inflight=3,
+        max_sends=5,
+        max_output_tokens=128 * 5,
+        max_request_bytes=max_bytes,
+        max_speculative_sends=3,
+        review_protection=ReviewProtection(2, 128 * 2, protected_bytes),
+    )
+    with server(lambda *_: (200, GOOD)) as (be, wire):
+        with review_send_admission(limits_) as ctl:
+            ctl.begin_review()
+            ctl.set_review_remaining(1)
+            with admission_lane("falsify", SpeculativeTask()):
+                assert invoke_once(be, short_prompt).content == GOOD
+            assert ctl.snapshot()["speculative_reserved"] == 1
+            assert wire[0][1] <= max_bytes - protected_bytes
+        wire.clear()
+        with review_send_admission(limits_) as ctl:
+            ctl.begin_review()
+            ctl.set_review_remaining(1)
+            for prompt in (long_prompt, short_prompt):
+                task = SpeculativeTask()
+                with admission_lane("falsify", task), pytest.raises(invoke.LLMInvokeError) as exc:
+                    invoke_once(be, prompt)
+                assert getattr(exc.value, "review_speculation_deferred", False)
+                assert task.reserved == 0
+            assert not wire and ctl.snapshot()["deferred_before_reservation"] == 2
+            ctl.finish_review()
+            with admission_lane("falsify"):
+                assert invoke_once(be, long_prompt).content == GOOD
+                assert invoke_once(be, short_prompt).content == GOOD
+            assert [x[0] for x in wire] == [long_prompt, short_prompt]
+            assert wire[0][1] > max_bytes - protected_bytes >= wire[1][1]
+            assert ctl.snapshot()["speculative_reserved"] == 0

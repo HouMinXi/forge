@@ -68,9 +68,19 @@ but set `max_speculative_sends=0, speculative_pipeline=False`.
   L1, via the existing adjudication/host evidence checks. Identity or backend
   input changes fail closed rather than reusing mismatched evidence.
 * A task blocked before any reservation may be deferred and submitted once
-  through the ordinary barrier. After a reservation it is never logically
-  replayed; recovery that cannot consume speculative allowance waits for the
-  full barrier within its existing deadline.
+  through the ordinary barrier. The first such deferral closes new initial
+  speculative reservations for that generation; an untouched early job may
+  not obtain its first reservation after the barrier opens. Deferred and
+  never-started jobs enter the same final-candidate-order queue. With one
+  worker, the earlier eligible candidate receives the remaining budget first;
+  concurrent workers and already-admitted early work do not promise identical
+  request admission order under resource exhaustion.
+* After any reservation a logical invocation is never replayed. Recovery that
+  cannot consume speculative allowance waits for the full barrier within its
+  original deadline. An early invocation can time out while waiting even when
+  the same invocation starting after L1 would succeed; it remains an incomplete
+  falsification (the normal timeout diagnostic), not a clean result. No deadline
+  is restarted or extended for an already-reserved task.
 * A fatal group observation immediately stops speculative admission. On escape
   or SIGINT, the controller cancels pending work and fences new physical
   entries, while previously entered work has to settle. No partial verdict is

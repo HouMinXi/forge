@@ -349,3 +349,152 @@ def test_changed_falsifier_binding_fails_closed_without_replaying_raw_request(se
         assert ctl.snapshot()["speculation_aborted"]
         assert ctl.snapshot()["post_speculation_abort_entries"] == 0
         assert not sm._state.findings
+
+
+@pytest.mark.parametrize("spec", [1, 3])
+def test_deferred_prefix_keeps_first_post_barrier_budget(server, tmp_path, monkeypatch, spec):  # noqa: F811
+    monkeypatch.setenv("FORGE_FALSIFY_WORKERS", "1")
+
+    def arm(early):
+        f_calls = []
+
+        def respond(prompt, _):
+            if _is_falsify(prompt):
+                f_calls.append(prompt)
+                return 200, VERDICT
+            if early and _group(prompt) == 3:
+                wait_for(lambda: ctl.snapshot()["deferred_before_reservation"] > 0)
+            return 200, _response(prompt, files, lines)
+
+        with (
+            server(respond) as (be, wire),
+            review_send_admission(
+                _limits(early=early, sends=13, spec=spec, review_bytes=999_999)
+            ) as ctl,
+        ):
+            sm, files, lines = _workspace(tmp_path / str(early), be)
+            findings, excerpts = sm._run_l1_phase()
+            snap = ctl.snapshot()
+            assert snap["entered_by_lane"] == {"review": 12, "falsify": 1}
+            assert snap["reserved"] == snap["settled"] == len(wire) == 13
+            assert snap["speculative_reserved"] == 0
+            assert len(f_calls) == 1 and "File: alpha.c\n" in f_calls[0]
+            if early:
+                assert snap["deferred_before_reservation"] > 0
+            return (
+                Counter(wire),
+                [asdict(f) for f in findings],
+                excerpts,
+                sm._state.infra_errors,
+                [f.id for f in sm._falsify_failed_findings],
+            )
+
+    assert arm(False) == arm(True)
+
+
+def test_unreserved_early_attempt_crossing_barrier_is_deferred(server, tmp_path, monkeypatch):  # noqa: F811
+    monkeypatch.setenv("FORGE_FALSIFY_WORKERS", "1")
+    attempted = threading.Event()
+    barrier = threading.Event()
+    f_calls = []
+
+    def respond(prompt, _):
+        if _is_falsify(prompt):
+            f_calls.append(prompt)
+            return 200, VERDICT
+        if _group(prompt) == 3:
+            assert attempted.wait(5)
+        return 200, _response(prompt, files, lines)
+
+    with server(respond) as (be, wire), review_send_admission(_limits(sends=13, spec=1)) as ctl:
+        reserve = ctl.reserve
+        finish = ctl.finish_review
+
+        def slow_initial_reserve(lane, request, deadline, gate, task=None):
+            if lane == "falsify" and task is not None and task.reserved == 0:
+                attempted.set()
+                assert barrier.wait(5)
+            return reserve(lane, request, deadline, gate, task)
+
+        def open_barrier():
+            finish()
+            barrier.set()
+
+        monkeypatch.setattr(ctl, "reserve", slow_initial_reserve)
+        monkeypatch.setattr(ctl, "finish_review", open_barrier)
+        sm, files, lines = _workspace(tmp_path, be)
+        findings, _ = sm._run_l1_phase()
+        snap = ctl.snapshot()
+        assert attempted.is_set() and barrier.is_set()
+        assert snap["deferred_before_reservation"] == 1
+        assert snap["speculative_reserved"] == 0
+        assert snap["reserved"] == snap["settled"] == len(wire) == 13
+        assert len(f_calls) == 1 and "File: alpha.c\n" in f_calls[0]
+        assert findings[0].disposition.value == "DISMISSED"
+
+
+def test_early_retry_can_expire_waiting_for_barrier_without_deadline_reset(
+    server, tmp_path, monkeypatch
+):  # noqa: F811
+    monkeypatch.setenv("FORGE_FALSIFY_WORKERS", "1")
+    monkeypatch.setattr(invoke, "_retry_delay_s", lambda *_: 0)
+
+    def arm(early):
+        first = threading.Event()
+        tail_returned = threading.Event()
+        f_calls = []
+
+        def respond(prompt, _):
+            if _is_falsify(prompt):
+                f_calls.append(prompt)
+                if len(f_calls) == 1:
+                    first.set()
+                    return 503, {"error": "retry fixture"}
+                assert tail_returned.is_set()
+                return 200, VERDICT
+            group = _group(prompt)
+            if group == 3 and "structural code reviewer" in prompt:
+                if early:
+                    assert first.wait(5)
+                    wait_for(lambda: ctl.snapshot()["waiting_by_lane"]["falsify"] > 0)
+                    # The actual retry leaves the admission wait at its own
+                    # deadline, while the tail expressly remains unfinished.
+                    wait_for(lambda: ctl.snapshot()["waiting_by_lane"]["falsify"] == 0)
+                    assert len(f_calls) == 1
+                else:
+                    assert not first.wait(1.1)
+                tail_returned.set()
+            response = _response(prompt, files, lines)
+            if group:
+                response["findings"] = []
+            return 200, response
+
+        with (
+            server(respond) as (be, wire),
+            review_send_admission(_limits(early=early, sends=14, spec=1)) as ctl,
+        ):
+            sm, files, lines = _workspace(tmp_path / str(early), be)
+            sm.falsifier = RealFalsifier(
+                backend=be,
+                diff_text=sm.falsifier._diff_text,
+                falsify_timeout_s=1,
+            )
+            findings, _ = sm._run_l1_phase()
+            snap = ctl.snapshot()
+            assert len(findings) == 1 and tail_returned.is_set()
+            assert snap["entered_by_lane"] == {"review": 12, "falsify": 1 if early else 2}
+            assert snap["reserved"] == snap["settled"] == len(wire)
+            assert snap["post_cancel_entries"] == 0
+            if early:
+                assert len(f_calls) == 1
+                assert findings[0].disposition.value == "UNCERTAIN"
+                assert "timed out" in findings[0].error
+                assert sm._falsify_failed_findings == findings
+                assert any("timed out" in x for x in sm._state.infra_errors)
+            else:
+                assert len(f_calls) == 2 and f_calls[0] == f_calls[1]
+                assert findings[0].disposition.value == "DISMISSED"
+                assert not sm._falsify_failed_findings and not sm._state.infra_errors
+            return f_calls[0]
+
+    assert arm(False) == arm(True)

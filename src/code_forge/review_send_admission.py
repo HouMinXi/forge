@@ -166,6 +166,7 @@ class ReviewSendController:
         self._review_started = self._speculation_aborted = False
         self._review_remaining = None
         self._deferred = 0
+        self._initial_speculation_deferred = False
         self._speculative_entered = 0
         self._entered_at_speculation_abort = None
         self._settled = self._active = self._peak = 0
@@ -251,6 +252,18 @@ class ReviewSendController:
                 while True:
                     self._check(deadline, gate, lane)
                     speculative = lane == "falsify" and not self._review_complete
+                    # An untouched early job must not jump the ordinary queue
+                    # after the barrier opens. Once an initial speculative
+                    # attempt is deferred, stop allocating new early initial
+                    # reservations; older admitted recoveries remain eligible.
+                    if (
+                        task is not None
+                        and task.reserved == 0
+                        and (self._review_complete or self._initial_speculation_deferred)
+                    ):
+                        self._deferred += 1
+                        self._initial_speculation_deferred = True
+                        raise _deferred()
                     protection = self.limits.review_protection
                     if (
                         sum(self._reserved.values()) >= self.limits.max_sends
@@ -304,6 +317,7 @@ class ReviewSendController:
                         # No POST and no reservation: an untouched logical call
                         # can be submitted once at the ordinary barrier.
                         self._deferred += 1
+                        self._initial_speculation_deferred = True
                         raise _deferred()
                     if not speculative_blocked and available:
                         self._reserved[lane] += 1
