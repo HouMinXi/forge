@@ -9,13 +9,19 @@ from dataclasses import asdict
 from pathlib import Path
 import re
 import threading
+import time
 
 import pytest
 
 from code_forge import factories, llm_invoke as invoke
 from code_forge.baseline import ResolvedReview
 from code_forge.falsify_real import RealFalsifier
-from code_forge.review_send_admission import ReviewProtection, ReviewSendLimits, review_send_admission
+from code_forge.review_send_admission import (
+    ReviewProtection,
+    ReviewSendLimits,
+    capture_admission,
+    review_send_admission,
+)
 from tests.test_grouped_api_concurrency import _c_file_diff
 from tests.test_review_send_admission import server, wait_for  # noqa: F401
 from tests.test_runtime_machine import _make_sm
@@ -498,3 +504,149 @@ def test_early_retry_can_expire_waiting_for_barrier_without_deadline_reset(
             return f_calls[0]
 
     assert arm(False) == arm(True)
+
+
+@pytest.mark.parametrize("stage", ["reserve", "before_open"])
+def test_unreserved_early_deadline_returns_to_ordered_barrier_queue(
+    server, tmp_path, monkeypatch, stage
+):  # noqa: F811
+    monkeypatch.setenv("FORGE_FALSIFY_WORKERS", "1")
+    original_open = invoke._open_url
+
+    def arm(early):
+        attempted = threading.Event()
+        barrier = threading.Event()
+        expired = threading.Event()
+        f_calls = []
+
+        def respond(prompt, _):
+            if _is_falsify(prompt):
+                f_calls.append(prompt)
+                return 200, VERDICT
+            if early and _group(prompt) == 3:
+                assert attempted.wait(5)
+            return 200, _response(prompt, files, lines)
+
+        with (
+            server(respond) as (be, wire),
+            review_send_admission(_limits(early=early, sends=13, spec=1)) as ctl,
+        ):
+            reserve = ctl.reserve
+            finish = ctl.finish_review
+
+            def cross_deadline(deadline, task):
+                attempted.set()
+                assert barrier.wait(5)
+                # Expire the real invocation deadline, not the round deadline.
+                remaining = deadline - time.monotonic()
+                if remaining > 0:
+                    time.sleep(remaining + 0.025)
+                assert deadline < time.monotonic() < ctl.deadline
+                assert task.reserved == 0 and not f_calls
+                snap = ctl.snapshot()
+                assert snap["reserved_by_lane"]["falsify"] == 0
+                assert snap["entered_by_lane"]["falsify"] == 0
+                expired.set()
+
+            def slow_reserve(lane, request, deadline, gate, task=None):
+                if early and stage == "reserve" and task is not None and task.reserved == 0:
+                    cross_deadline(deadline, task)
+                return reserve(lane, request, deadline, gate, task)
+
+            def slow_open(request, timeout_s):
+                binding = capture_admission()
+                if (
+                    early
+                    and stage == "before_open"
+                    and binding.task is not None
+                    and binding.task.reserved == 0
+                ):
+                    cross_deadline(invoke._INVOKE_SHARED_DEADLINE.get(), binding.task)
+                return original_open(request, timeout_s)
+
+            def open_barrier():
+                finish()
+                barrier.set()
+
+            with monkeypatch.context() as mp:
+                mp.setattr(ctl, "reserve", slow_reserve)
+                mp.setattr(ctl, "finish_review", open_barrier)
+                mp.setattr(invoke, "_open_url", slow_open)
+                sm, files, lines = _workspace(tmp_path / str(early), be)
+                sm.falsifier = RealFalsifier(
+                    backend=be, diff_text=sm.falsifier._diff_text, falsify_timeout_s=1
+                )
+                findings, excerpts = sm._run_l1_phase()
+            snap = ctl.snapshot()
+            assert expired.is_set() is early
+            assert snap["speculative_reserved"] == snap["speculative_entered"] == 0
+            assert snap["entered_by_lane"] == {"review": 12, "falsify": 1}
+            assert snap["reserved"] == snap["settled"] == len(wire) == 13
+            assert len(f_calls) == 1 and "File: alpha.c\n" in f_calls[0]
+            assert findings[0].disposition.value == "DISMISSED"
+            assert findings[0].error is None
+            if early:
+                assert snap["deferred_before_reservation"] == 1
+            return (
+                Counter(wire),
+                [asdict(f) for f in findings],
+                excerpts,
+                sm._state.infra_errors,
+                [f.id for f in sm._falsify_failed_findings],
+            )
+
+    assert arm(False) == arm(True)
+
+
+def test_zero_reservation_deadline_is_not_replayed_after_round_expiry(server, tmp_path, monkeypatch):  # noqa: F811
+    monkeypatch.setenv("FORGE_FALSIFY_WORKERS", "1")
+    original_open = invoke._open_url
+    original_falsify = RealFalsifier.falsify
+    calls = []
+
+    def respond(prompt, _):
+        assert not _is_falsify(prompt), "an expired round must not send falsification"
+        group = _group(prompt)
+        if group == 3 and "structural code reviewer" in prompt:
+            wait_for(lambda: ctl.snapshot()["deferred_before_reservation"] == 1)
+        response = _response(prompt, files, lines)
+        if group:
+            response["findings"] = []
+        return 200, response
+
+    def expire_local_before_open(request, timeout_s):
+        binding = capture_admission()
+        if binding.task is not None:
+            remaining = invoke._INVOKE_SHARED_DEADLINE.get() - time.monotonic()
+            if remaining > 0:
+                time.sleep(remaining + 0.025)
+            assert time.monotonic() < ctl.deadline and binding.task.reserved == 0
+        return original_open(request, timeout_s)
+
+    def track_falsify(self, *args, **kwargs):
+        calls.append(capture_admission().task is not None)
+        return original_falsify(self, *args, **kwargs)
+
+    with server(respond) as (be, wire), review_send_admission(_limits(sends=13, spec=1)) as ctl:
+        finish = ctl.finish_review
+
+        def expire_round_at_barrier():
+            finish()
+            # Deterministically cross the round deadline after the genuine
+            # local timeout has been classified, just before re-enqueue.
+            ctl.deadline = time.monotonic() - 1
+
+        monkeypatch.setattr(ctl, "finish_review", expire_round_at_barrier)
+        monkeypatch.setattr(invoke, "_open_url", expire_local_before_open)
+        monkeypatch.setattr(RealFalsifier, "falsify", track_falsify)
+        sm, files, lines = _workspace(tmp_path, be)
+        sm.falsifier = RealFalsifier(backend=be, diff_text=sm.falsifier._diff_text, falsify_timeout_s=1)
+        findings, _ = sm._run_l1_phase()
+        assert calls == [True]
+        assert len(findings) == 1 and findings[0].disposition.value == "UNCERTAIN"
+        assert "timed out" in findings[0].error
+        assert sm._falsify_failed_findings == findings
+        snap = ctl.snapshot()
+        assert snap["deferred_before_reservation"] == 1
+        assert snap["entered_by_lane"] == {"review": 12, "falsify": 0}
+        assert snap["reserved"] == snap["settled"] == len(wire) == 12

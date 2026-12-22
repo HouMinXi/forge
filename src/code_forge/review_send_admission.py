@@ -214,7 +214,42 @@ class ReviewSendController:
                 self._entered_at_cancel = sum(self._entered.values())
             self._condition.notify_all()
 
-    def _check(self, deadline, gate, lane=None):
+    def _defer_initial(self, error=None):
+        """Under the condition lock, stop new speculation and retain the cause."""
+        self._deferred += 1
+        self._initial_speculation_deferred = True
+        if error is None:
+            return _deferred()
+        error.review_speculation_deferred = True
+        return error
+
+    def _can_defer_untouched(self, task, now):
+        return (
+            task is not None
+            and task.reserved == 0
+            and not self._cancelled
+            and not self._speculation_aborted
+            and now < self.deadline
+        )
+
+    def classify_unreserved_deadline(self, task, error):
+        """Handle a trusted pre-network timeout even before reserve() is reached."""
+        from .llm_invoke import SendDeadlineError
+
+        if task is None or not isinstance(error, SendDeadlineError):
+            return
+        with self._condition:
+            if getattr(
+                error, "review_speculation_deferred", False
+            ) is not True and self._can_defer_untouched(task, time.monotonic()):
+                self._defer_initial(error)
+
+    def can_resubmit_untouched(self, task):
+        """Recheck round eligibility at the ordinary barrier before enqueuing."""
+        with self._condition:
+            return self._review_complete and self._can_defer_untouched(task, time.monotonic())
+
+    def _check(self, deadline, gate, lane=None, task=None):
         if self._cancelled or (lane == "falsify" and self._speculation_aborted):
             raise _cancelled()
         if gate is not None:
@@ -225,8 +260,12 @@ class ReviewSendController:
             except InvocationCancelledError as error:
                 error.review_pre_network = True
                 raise
-        if min(self.deadline, deadline) <= time.monotonic():
-            raise _deadline()
+        now = time.monotonic()
+        if min(self.deadline, deadline) <= now:
+            error = _deadline()
+            if self._can_defer_untouched(task, now):
+                self._defer_initial(error)
+            raise error
 
     def sleep_or_cancel(self, delay, gate, lane=None):
         end = time.monotonic() + max(0.0, delay)
@@ -250,7 +289,7 @@ class ReviewSendController:
             waiting.append(token)
             try:
                 while True:
-                    self._check(deadline, gate, lane)
+                    self._check(deadline, gate, lane, task)
                     speculative = lane == "falsify" and not self._review_complete
                     # An untouched early job must not jump the ordinary queue
                     # after the barrier opens. Once an initial speculative
@@ -261,9 +300,7 @@ class ReviewSendController:
                         and task.reserved == 0
                         and (self._review_complete or self._initial_speculation_deferred)
                     ):
-                        self._deferred += 1
-                        self._initial_speculation_deferred = True
-                        raise _deferred()
+                        raise self._defer_initial()
                     protection = self.limits.review_protection
                     if (
                         sum(self._reserved.values()) >= self.limits.max_sends
@@ -316,9 +353,7 @@ class ReviewSendController:
                     ):
                         # No POST and no reservation: an untouched logical call
                         # can be submitted once at the ordinary barrier.
-                        self._deferred += 1
-                        self._initial_speculation_deferred = True
-                        raise _deferred()
+                        raise self._defer_initial()
                     if not speculative_blocked and available:
                         self._reserved[lane] += 1
                         self._body_bytes += size

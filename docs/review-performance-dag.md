@@ -70,8 +70,13 @@ but set `max_speculative_sends=0, speculative_pipeline=False`.
 * A task blocked before any reservation may be deferred and submitted once
   through the ordinary barrier. The first such deferral closes new initial
   speculative reservations for that generation; an untouched early job may
-  not obtain its first reservation after the barrier opens. Deferred and
-  never-started jobs enter the same final-candidate-order queue. With one
+  not obtain its first reservation after the barrier opens. A trusted local
+  send deadline expiring before the first reservation is also a deferral, even
+  before the transport reaches reservation. It may start its sole ordinary
+  invocation with a new task deadline only if the round remains live and
+  uncancelled at the barrier; expired round deadlines, cancellation and fatal
+  fences never authorize a replay. Otherwise the original failure remains.
+  Deferred and never-started jobs enter the same final-candidate-order queue. With one
   worker, the earlier eligible candidate receives the remaining budget first;
   concurrent workers and already-admitted early work do not promise identical
   request admission order under resource exhaustion.

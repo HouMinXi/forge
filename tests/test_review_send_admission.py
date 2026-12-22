@@ -569,3 +569,69 @@ def test_initial_deferral_prevents_later_smaller_speculative_reservation(server)
             assert [x[0] for x in wire] == [long_prompt, short_prompt]
             assert wire[0][1] > max_bytes - protected_bytes >= wire[1][1]
             assert ctl.snapshot()["speculative_reserved"] == 0
+
+
+@pytest.mark.parametrize("stop", ["round_deadline", "cancel", "fatal", "reserved"])
+def test_unreserved_deadline_classification_never_replays_terminal_controls(server, stop):
+    with (
+        server(lambda *_: (200, GOOD)) as (be, wire),
+        review_send_admission(
+            limits(max_speculative_sends=2, review_protection=ReviewProtection(2, 256, 800_000))
+        ) as ctl,
+    ):
+        ctl.begin_review()
+        ctl.set_review_remaining(0)
+        task = SpeculativeTask()
+        if stop == "reserved":
+            with admission_lane("falsify", task):
+                assert invoke_once(be).content == GOOD
+            assert task.reserved == 1
+        elif stop == "round_deadline":
+            ctl.deadline = time.monotonic() - 1
+        elif stop == "cancel":
+            ctl.cancel()
+        else:
+            ctl.abort_speculation()
+        request = urllib.request.Request(  # noqa: S310 - fixture constructs loopback request, no egress
+            be.base_url + "/chat/completions", data=b'{"max_tokens":128}', method="POST"
+        )
+        cls = (
+            invoke.InvocationCancelledError if stop in ("cancel", "fatal") else invoke.SendDeadlineError
+        )
+        with pytest.raises(cls) as info:
+            ctl.reserve("falsify", request, time.monotonic() - 1, None, task)
+        ctl.classify_unreserved_deadline(task, info.value)
+        assert not getattr(info.value, "review_speculation_deferred", False)
+        # Even a trusted local deadline reported before reserve() cannot
+        # override a terminal round or an already charged logical task.
+        error = invoke.SendDeadlineError()
+        ctl.classify_unreserved_deadline(task, error)
+        assert not getattr(error, "review_speculation_deferred", False)
+        assert not ctl.can_resubmit_untouched(task)
+        snap = ctl.snapshot()
+        assert snap["deferred_before_reservation"] == 0
+        assert snap["reserved"] == snap["settled"] == len(wire) == int(stop == "reserved")
+
+
+@pytest.mark.parametrize("stop", ["round_deadline", "cancel", "fatal"])
+def test_expired_or_cancelled_round_cannot_resubmit_previously_deferred_task(stop):
+    with review_send_admission(
+        limits(max_speculative_sends=1, review_protection=ReviewProtection(2, 256, 800_000))
+    ) as ctl:
+        ctl.begin_review()
+        task = SpeculativeTask()
+        error = invoke.SendDeadlineError()
+        ctl.classify_unreserved_deadline(task, error)
+        assert error.review_speculation_deferred and error.is_timeout
+        # It cannot be resubmitted before full L1, even while the round is live.
+        assert not ctl.can_resubmit_untouched(task)
+        ctl.finish_review()
+        assert ctl.can_resubmit_untouched(task)
+        if stop == "round_deadline":
+            ctl.deadline = time.monotonic() - 1
+        elif stop == "cancel":
+            ctl.cancel()
+        else:
+            ctl.abort_speculation()
+        assert not ctl.can_resubmit_untouched(task)
+        assert ctl.snapshot()["reserved"] == ctl.snapshot()["entered"] == 0

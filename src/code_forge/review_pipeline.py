@@ -193,6 +193,7 @@ class SpeculativePipeline:
             try:
                 result = run_with_admission(self._binding, invoke)
             except BaseException as exc:  # noqa: BLE001 - preserve ordered escape at barrier
+                self.controller.classify_unreserved_deadline(job.task, exc)
                 deferred = getattr(exc, "review_speculation_deferred", False) is True
                 job.future.set_exception(exc)
             else:
@@ -235,7 +236,9 @@ class SpeculativePipeline:
                 # Wait only for the untouched attempt's local classification;
                 # keep non-deferral exceptions for the ordinary adjudicator.
                 exc = job.future.exception()
-                if getattr(exc, "review_speculation_deferred", False) is True and job.task.reserved == 0:
+                if getattr(
+                    exc, "review_speculation_deferred", False
+                ) is True and self.controller.can_resubmit_untouched(job.task):
                     self._submit(f, early=False)
         return True
 
