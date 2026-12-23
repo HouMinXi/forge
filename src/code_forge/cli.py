@@ -941,6 +941,12 @@ def _build_parser() -> argparse.ArgumentParser:
         type=Path,
         help="experimental frozen graph menu, own local receiver only; never a review verdict",
     )
+    review_parser.add_argument(
+        "--r7-local-sem",
+        type=Path,
+        help="experimental pinned sem graph on a bounded frozen Python-only copy",
+    )
+    review_parser.add_argument("--r7-sem-sha256")
     review_parser.add_argument("--r7-menu-bytes", type=int)
     review_parser.add_argument("--r7-menu-scope")
     supplement_group = review_parser.add_mutually_exclusive_group()
@@ -3528,7 +3534,13 @@ def main() -> int:
         # normal backend/config/credential resolution. It cannot earn credit.
         if any(
             getattr(args, key, None) is not None
-            for key in ("r7_local_menu", "r7_menu_bytes", "r7_menu_scope")
+            for key in (
+                "r7_local_menu",
+                "r7_local_sem",
+                "r7_sem_sha256",
+                "r7_menu_bytes",
+                "r7_menu_scope",
+            )
         ):
             from .r7_local_menu import run_cli
 

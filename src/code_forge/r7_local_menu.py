@@ -64,7 +64,7 @@ def _sha(raw: bytes) -> str:
     return hashlib.sha256(raw).hexdigest()
 
 
-def _git(repo: Path, *args: str) -> bytes:
+def _git(repo: Path, *args: str, deadline: float | None = None) -> bytes:
     env = {
         k: v
         for k in ("PATH", "SYSTEMROOT", "LANG", "LC_ALL", "TMPDIR", "TMP", "TEMP")
@@ -79,7 +79,8 @@ def _git(repo: Path, *args: str) -> bytes:
     )
     env["GIT_TERMINAL_PROMPT"] = "0"
     data = bytearray()
-    deadline = time.monotonic() + _READ_TIMEOUT
+    local_deadline = time.monotonic() + _READ_TIMEOUT
+    deadline = min(local_deadline, deadline) if deadline is not None else local_deadline
     try:
         with subprocess.Popen(
             ["git", "-C", str(repo), "--literal-pathspecs", *args],
@@ -163,6 +164,7 @@ class GraphSnapshot:
     status: str
     nodes: tuple[GraphNode, ...] = ()
     edges: tuple[tuple[str, str, str], ...] = ()
+    provenance: dict | None = None
 
 
 def _graph_snapshot(path: Path, review: FrozenReview, scope: str) -> GraphSnapshot:
@@ -507,7 +509,10 @@ def run_cli(argv: list[str], cwd: Path) -> int:
     parser = argparse.ArgumentParser(prog="code-forge review (G1 local menu)", allow_abbrev=False)
     parser.add_argument("--baseline", required=True)
     parser.add_argument("--head", required=True)
-    parser.add_argument("--r7-local-menu", type=Path, required=True)
+    graph_options = parser.add_mutually_exclusive_group(required=True)
+    graph_options.add_argument("--r7-local-menu", type=Path)
+    graph_options.add_argument("--r7-local-sem", type=Path)
+    parser.add_argument("--r7-sem-sha256")
     parser.add_argument("--r7-menu-bytes", type=int, required=True)
     parser.add_argument("--r7-menu-scope", required=True)
     args = parser.parse_args(argv[1:])
@@ -526,7 +531,18 @@ def run_cli(argv: list[str], cwd: Path) -> int:
         ):
             raise MenuError("invalid explicit probe budget or scope")
         review = FrozenReview.read(cwd, args.baseline, args.head)
-        graph = _graph_snapshot(args.r7_local_menu, review, args.r7_menu_scope)
+        if args.r7_local_sem is not None:
+            if args.r7_sem_sha256 is None:
+                raise MenuError("explicit sem executable SHA-256 pin required")
+            from .r7_local_sem import acquire
+
+            graph = acquire(args.r7_local_sem, args.r7_sem_sha256, review, args.r7_menu_scope)
+        else:
+            if args.r7_sem_sha256 is not None:
+                raise MenuError("sem SHA-256 pin requires the explicit sem lane")
+            graph = _graph_snapshot(args.r7_local_menu, review, args.r7_menu_scope)
+        if graph.provenance is not None:
+            receipt["graph_provenance"] = graph.provenance
         selection = nominate(graph, review, args.r7_menu_scope)
         receipt.update(
             base=review.base,

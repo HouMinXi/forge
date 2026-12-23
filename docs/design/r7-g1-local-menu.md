@@ -61,3 +61,18 @@ standard graph.db adapters do not supply this proven frozen graph format.
 Production graph acquisition, ordinary role/group pipeline integration,
 response attribution/retries/numbered binding, conclusions/recovery/resource
 limits for that pipeline and independent quality evaluation are not qualified.
+
+## Second explicit lane: real frozen sem graph
+
+On Linux within a loopback-only network namespace, an alternative input is
+`--r7-local-sem /absolute/path/to/sem --r7-sem-sha256 FULL_OPERATOR_VERIFIED_SHA256`.
+Do not combine it with the SQLite lane. The experiment admits only explicitly
+pinned sem 0.30.1 and a small, ordinary-file, Python-only UTF-8 Git tree
+(up to 48 files / 64 KiB each / 512 KiB total). It reads exact objects and
+writes original modes/bytes into a private temporary repository, not a live
+checkout or git archive. It checks the entire copy before and after acquisition,
+pins the opened binary by digest, limits graph process output and deadlines,
+and maps actual sem structured entity identities and explicit `refType=calls`
+edges to verified frozen file blobs. Unsupported/partial graph evidence does
+not enter the menu; the frozen diff remains. No auto-detection or production
+graph provider integration, no ordinary review result, and no model request.
