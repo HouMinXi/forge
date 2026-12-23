@@ -529,17 +529,19 @@ class TestSixLensCredential:
 
         _init_repo(tmp_path, monkeypatch)
         valid = json.dumps(_credential(tmp_path))
-        secret_key = "report-body-secret-text"
+        # An invented property name tests diagnostic redaction, not secret storage.
+        duplicate_name = "fixture-duplicate-property-marker"
         raw = valid.replace(
             '{"version": 1,',
-            '{"version": 1, "%s": 1, "%s": 2,' % (secret_key, secret_key),
+            '{"version": 1, "%s": 1, "%s": 2,' % (duplicate_name, duplicate_name),
             1,
         ).encode("utf-8")
+        assert raw.count(duplicate_name.encode("utf-8")) == 2
         _write_credential(tmp_path, None, raw=raw)
         result = verify_six_lens(tmp_path)
         assert result.passed is False
         assert "duplicate JSON key" in result.reason
-        assert secret_key not in result.reason
+        assert duplicate_name not in result.reason
 
     @pytest.mark.parametrize("field", ["reviewer", "report"])
     def test_whitespace_only_duplicate_fails(self, tmp_path, monkeypatch, field):
