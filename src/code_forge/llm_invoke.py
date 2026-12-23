@@ -4561,7 +4561,12 @@ def _continue_truncated(
         exc.observed_usage = observed
         exc.usage = observed if {"input_tokens", "output_tokens"} <= observed.known_fields else None
         raise
-    except (ProviderRefusalError, AuditPersistenceError, SendDeadlineError):
+    except (
+        ProviderRefusalError,
+        AuditPersistenceError,
+        SendDeadlineError,
+        InvocationCancelledError,
+    ):
         raise
     except LLMInvokeError as exc:
         if getattr(exc, "review_pre_network", False) is True or _blocking_send_audit_failed(
