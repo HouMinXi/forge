@@ -1976,7 +1976,9 @@ def _split_context_for_group(group_name: str, cross_group_edges: list) -> str:
     )
 
 
-def _assemble_group_specs(resolved, cwd, groups, cross_edges, conventions_digest) -> list[dict]:
+def _assemble_group_specs(
+    resolved, cwd, groups, cross_edges, conventions_digest, *, frozen_sources=None
+) -> list[dict]:
     """Native grouped diff partition and per-group prompt context construction."""
     from .diff import split_diff_for_groups
 
@@ -1992,6 +1994,7 @@ def _assemble_group_specs(resolved, cwd, groups, cross_edges, conventions_digest
             cwd,
             _gdiff,
             conventions_digest=conventions_digest,
+            **({} if frozen_sources is None else {"frozen_sources": frozen_sources}),
         )
         _specs.append(
             {
@@ -2018,6 +2021,7 @@ def _assemble_post_image(
     context_lines: int = 40,
     *,
     conventions_digest: str | None = None,
+    frozen_sources: Mapping[str, bytes] | None = None,
 ) -> tuple[str, str]:
     """Build post-image content and conventions digest for reviewer context.
 
@@ -2040,6 +2044,8 @@ def _assemble_post_image(
     Metadata-only changes use the existing destination file. Git-deleted
     entries are excluded even if local contents remain on disk. Missing
     positive paths and binary contents are skipped by the reader below.
+    The explicit frozen experiment may supply previously verified blob bytes;
+    then the reader must not consult mutable files, even for missing paths.
     """
     from .diff import get_changed_files, get_removed_files, parse_diff_hunks
 
@@ -2053,12 +2059,22 @@ def _assemble_post_image(
             continue
         fp = cwd / cf
         try:
-            st = fp.stat()
-            if st.st_size > cap:
-                with open(fp, "rb") as fh:
-                    raw = fh.read(cap)
-                if b"\x00" in raw[:1024]:
+            if frozen_sources is not None:
+                raw = frozen_sources.get(cf)
+                if raw is None:
                     continue
+                truncated = len(raw) > cap
+                raw = raw[:cap]
+            else:
+                truncated = fp.stat().st_size > cap
+                if truncated:
+                    with open(fp, "rb") as fh:
+                        raw = fh.read(cap)
+                else:
+                    raw = fp.read_bytes()
+            if b"\x00" in raw[:1024]:
+                continue
+            if truncated:
                 # Cut at the last newline, not mid-line: a partial final
                 # line would make splitlines() report one giant first
                 # line, every diff hunk would fall past it, and the
@@ -2068,14 +2084,7 @@ def _assemble_post_image(
                 nl = raw.rfind(b"\n")
                 if nl != -1:
                     raw = raw[:nl]
-                text = raw.decode("utf-8", errors="replace")
-                truncated = True
-            else:
-                raw = fp.read_bytes()
-                if b"\x00" in raw[:1024]:
-                    continue
-                text = raw.decode("utf-8", errors="replace")
-                truncated = False
+            text = raw.decode("utf-8", errors="replace")
             text, windowed = _window_file_text(
                 text,
                 hunk_map.get(cf, []),

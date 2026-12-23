@@ -131,3 +131,14 @@ normal parsing, audit, DAG, falsification, or settlement. The existing
 added-line-based graph nomination does not establish nominations for
 pure deletion changes; handle that separately. G1 production role/group
 provider integration and G2+ remain unqualified.
+
+
+The grouped lane revalidates the copied frozen inventory immediately after
+the semantic diff subprocess and before source assembly, as well as after
+assembly. Native post-image and cross-group def-use context are assembled
+from the already verified Git blob bytes, not from paths in the mutable
+sem copy; a transient change restored before the final check cannot alter
+these source reads. Ordinary native review keeps its existing worktree
+reader. Complete group/role staging, including the cumulative 2 MiB limit,
+precedes any POST; a partial receiver transcript on transport failure does
+not establish complete wire verification or graph qualification.

@@ -292,7 +292,7 @@ def _typed_graph(
         raise SemRefusal("sem_graph_schema") from exc
 
 
-def _role_specs(review, root, role_mode, fd, binary, env, deadline, provenance):
+def _role_specs(review, root, role_mode, fd, binary, env, deadline, provenance, inventory):
     from .baseline import ResolvedReview
     from .cli import _assemble_group_specs, _assemble_post_image
     from .diff import get_changed_files
@@ -314,8 +314,13 @@ def _role_specs(review, root, role_mode, fd, binary, env, deadline, provenance):
         subject_tree=review.tree,
         repo_root=str(root),
     )
+    # All prompt-bearing source reads use exact Git object bytes previously
+    # verified by _read_git_files, never paths in the mutable sem copy.
+    frozen_sources = {path: row["raw"] for path, row in inventory.items()}
     if role_mode == "single":
-        post, conv = _assemble_post_image(root, review.diff, conventions_digest="")
+        post, conv = _assemble_post_image(
+            root, review.diff, conventions_digest="", frozen_sources=frozen_sources
+        )
         provenance["role_group_acquisition"] = "native_single"
         return (
             {
@@ -334,6 +339,10 @@ def _role_specs(review, root, role_mode, fd, binary, env, deadline, provenance):
         raw = _tool_run(
             fd, binary, ("diff", "--patch", "--format", "json"), root, env, deadline, stdin=patch
         )
+    # The diff subprocess may change its workspace before assembly.
+    # Reject a persistent change here, before native source reads. The
+    # immutable reads above/below also make a restored (ABA) change harmless.
+    _verify_copy(root, inventory, deadline)
     provenance["raw_sem_diff"] = raw.decode("utf-8", errors="strict")
     provenance["sem_diff_sha256"] = _sha(raw)
     try:
@@ -373,6 +382,7 @@ def _role_specs(review, root, role_mode, fd, binary, env, deadline, provenance):
             root,
             changed_files=get_changed_files(review.diff),
             required_files=required_review_files(review.diff),
+            frozen_sources=frozen_sources,
         )
         groups, fallback = review_groups(grouping, required_review_files(review.diff))
         if (
@@ -381,7 +391,14 @@ def _role_specs(review, root, role_mode, fd, binary, env, deadline, provenance):
             or any(group.passes != 3 for group in groups)
         ):
             raise SemRefusal("unsupported_role_group_inventory")
-        specs = _assemble_group_specs(resolved, root, groups, grouping.cross_group_edges, "")
+        specs = _assemble_group_specs(
+            resolved,
+            root,
+            groups,
+            grouping.cross_group_edges,
+            "",
+            frozen_sources=frozen_sources,
+        )
         if not all(spec["resolved"].git_diff for spec in specs):
             raise SemRefusal("empty_role_group_diff")
     except (KeyError, TypeError, GroupingCoverageError) as exc:
@@ -453,7 +470,7 @@ def acquire(
                 if role_mode is not None:
                     _verify_copy(root, inventory, deadline)
                     role_specs = _role_specs(
-                        review, root, role_mode, fd, binary, env, deadline, provenance
+                        review, root, role_mode, fd, binary, env, deadline, provenance, inventory
                     )
                 _verify_copy(root, inventory, deadline)
                 if _tool_digest(fd, deadline) != pinned_sha:

@@ -255,7 +255,7 @@ def classify_file(
     return role, direction
 
 
-def extract_names(path: Path) -> tuple[set[str], set[str]]:
+def extract_names(path: Path, *, source_bytes: bytes | None = None) -> tuple[set[str], set[str]]:
     """Module-level definitions and load-context usages for one Python file.
 
     Scope is the whole point. Collecting every assignment via ast.walk made
@@ -271,7 +271,12 @@ def extract_names(path: Path) -> tuple[set[str], set[str]]:
     if path.suffix != ".py":
         return set(), set()
     try:
-        source = path.read_text(encoding="utf-8", errors="replace")
+        if source_bytes is None:
+            source = path.read_text(encoding="utf-8", errors="replace")
+        else:
+            source = (
+                source_bytes.decode("utf-8", errors="replace").replace("\r\n", "\n").replace("\r", "\n")
+            )
     except OSError:
         return set(), set()
     try:
@@ -303,6 +308,8 @@ def extract_names(path: Path) -> tuple[set[str], set[str]]:
 def build_edges(
     by_file: dict[str, list[dict]],
     repo_root: Path,
+    *,
+    frozen_sources: dict[str, bytes] | None = None,
 ) -> tuple[dict[str, set[str]], dict[str, set[str]], dict[str, set[str]]]:
     """Direct def-use edges between changed files.
 
@@ -317,7 +324,13 @@ def build_edges(
         # tree. Strip the leading separator so a malformed or hostile entry
         # can only ever resolve inside the repo.
         rel = fpath.lstrip("/\\")
-        file_defined[fpath], file_used[fpath] = extract_names(repo_root / rel)
+        if frozen_sources is None:
+            file_defined[fpath], file_used[fpath] = extract_names(repo_root / rel)
+        else:
+            # Deleted paths have no post-image; do not read the mutable copy.
+            file_defined[fpath], file_used[fpath] = extract_names(
+                repo_root / rel, source_bytes=frozen_sources.get(rel, b"")
+            )
 
     edges: dict[str, set[str]] = defaultdict(set)
     for user_file, used_names in file_used.items():
@@ -458,6 +471,7 @@ def group_diff(
     *,
     changed_files: list[str] | None = None,
     required_files: frozenset[str] = frozenset(),
+    frozen_sources: dict[str, bytes] | None = None,
 ) -> GroupingResult:
     """Group one diff's entity changes. The module's entry point.
 
@@ -483,7 +497,10 @@ def group_diff(
     if not by_file:
         return GroupingResult()
 
-    edges, file_defined, file_used = build_edges(by_file, repo_root)
+    if frozen_sources is None:
+        edges, file_defined, file_used = build_edges(by_file, repo_root)
+    else:
+        edges, file_defined, file_used = build_edges(by_file, repo_root, frozen_sources=frozen_sources)
     groups, orphans = build_groups(
         by_file, file_defined, file_used, engine_churn, integration_churn, required_files
     )
