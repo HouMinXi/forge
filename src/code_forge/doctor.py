@@ -361,6 +361,7 @@ def _check_hook_drift(
             presubmit_entries=config.presubmit_entries,
             non_ascii_mode=config.non_ascii_mode,
             planning_leak_guard=config.planning_leak_guard,
+            review_policy=config.review_policy,
         )
 
     try:

@@ -27,7 +27,7 @@ def test_guard_gets_the_configured_timeout(tmp_path, monkeypatch, retry):
         root,
         *,
         allow_strip_retry,
-        timeout=120,
+        timeout=None,
         run_command=None,
         retry_cause=None,
         first_attempt=None,
@@ -51,7 +51,9 @@ def test_guard_gets_the_configured_timeout(tmp_path, monkeypatch, retry):
     assert calls == ([2400, 2400] if retry else [2400])
 
 
-def test_default_stays_120_for_direct_callers(tmp_path, monkeypatch):
+def test_default_passes_test_timeout_to_guard(tmp_path, monkeypatch):
+    from code_forge import mutation_config
+
     calls = []
 
     def guard(
@@ -60,7 +62,7 @@ def test_default_stays_120_for_direct_callers(tmp_path, monkeypatch):
         root,
         *,
         allow_strip_retry,
-        timeout=120,
+        timeout=None,
         run_command=None,
         retry_cause=None,
         first_attempt=None,
@@ -71,7 +73,7 @@ def test_default_stays_120_for_direct_callers(tmp_path, monkeypatch):
     monkeypatch.setattr(fixval, "_run_baseline_guard", guard)
     candidate = fixval.FixvalCandidate(["tests/test_mod.py"], ["src/pkg/mod.py"])
     fixval.run_fixval(candidate, ["python3", "-m", "pytest"], tmp_path, "fix", PATCH)
-    assert calls == [120]
+    assert calls == [mutation_config.DEFAULT_TEST_TIMEOUT]
 
 
 def _git(root, *args):

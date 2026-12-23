@@ -3,7 +3,7 @@
   "$id": "https://github.com/HouMinXi/forge/blob/main/src/code_forge/gate.schema.json",
   "title": "code-forge gate.yaml schema",
   "description": "JSON Schema for .code-forge/gate.yaml configuration files.",
-  "$comment": "Loader-only constraints: (a) at most one entry may set default: true (cross-item, enforced by loader). (b) outlet value 'cli' is a deprecated alias for 'subprocess'; intentionally excluded from this enum because it is not a canonical value. Note: load_gate_config does NOT validate the outlet field (gate_check.py ignores it); alias resolution happens via resolve_outlet (outlet_resolver.py:53 _DEPRECATED_OUTLET_ALIASES) called from the cli runtime path, not from the config loader.",
+  "$comment": "Loader-only constraints: (a) at most one entry may set default: true (cross-item, enforced by loader). (b) outlet value 'cli' is a deprecated alias for 'subprocess'; intentionally excluded from this enum because it is not a canonical value. Note: load_gate_config does NOT validate the outlet field (gate_check.py ignores it); alias resolution happens via resolve_outlet (outlet_resolver.py:53 _DEPRECATED_OUTLET_ALIASES) called from the cli runtime path, not from the config loader. JSON Schema type integer accepts 1.0; the test-section integer fields 'timeout_seconds', 'mutation_timeout_seconds', 'mutation_baseline_timeout_seconds', 'mutation_max_children', and 'mutation_memory_limit_mb' reject float values in the loader.",
   "type": "object",
   "additionalProperties": true,
   "properties": {
@@ -23,6 +23,12 @@
       "type": "string",
       "description": "Areas to prioritize during review. Injected as a '## Review Focus' section in the review prompt. Requires re-running 'code-forge trust' after changing."
     },
+    "review_policy": {
+      "type": "string",
+      "enum": ["forge", "six-lens", "either"],
+      "default": "forge",
+      "description": "Static review evidence accepted by the generated pre-commit hook. Reinstall hooks after changing this setting. Six-lens reports are unsigned local evidence, not authenticated reviewer identities."
+    },
     "review_lenses": {
       "type": "boolean",
       "default": false,
@@ -38,7 +44,19 @@
           "type": "array",
           "items": {"type": "string"},
           "minItems": 1,
-          "description": "Test runner command as a list. First element must be a known runner (pytest, python, python3, cargo, go, make, npm, npx, node)."
+          "description": "Test runner command as a list. gate-check applies a known-runner whitelist and shell-metacharacter checks when it executes the command. Other consumers preserve the existing command behavior."
+        },
+        "mutation_command": {
+          "type": "array",
+          "items": {"type": "string"},
+          "minItems": 1,
+          "description": "Optional test command for mutation baseline and execution across mutation-check, staged INDEX, LOCAL L2 and CI review (inline and detached). Defaults to test.command. An explicit mutation_command is validated at load time; test.command list shape is checked at load and its runner whitelist and shell metacharacters when gate-check executes it.",
+          "$comment": "Runner and metacharacter restrictions are enforced by load_gate_config through validate_command_safety, not by JSON Schema. The loader also rejects CR and LF characters in explicit mutation_command arguments to prevent config-file injection; fallback test.command is guarded at setup.cfg generation."
+        },
+        "mutation_baseline_timeout_seconds": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "Optional timeout for mutation baseline tests. Defaults to test.timeout_seconds."
         },
         "timeout_seconds": {
           "type": "integer",
@@ -50,6 +68,16 @@
           "minimum": 1,
           "default": 600,
           "description": "Timeout for mutmut run, separate from the baseline test deadline. An explicit mutation-check --timeout overrides this value."
+        },
+        "mutation_max_children": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "Maximum mutmut worker processes."
+        },
+        "mutation_memory_limit_mb": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "Per-process memory limit for mutation runs, in MiB."
         },
         "env": {
           "type": "object",

@@ -10,7 +10,11 @@ the whole source tree is mirrored for importability.
 
 import os
 import subprocess
+import sys
+from pathlib import Path
 from unittest.mock import patch
+
+import pytest
 
 from code_forge.disposition import Disposition
 from code_forge.mutation import (
@@ -581,7 +585,7 @@ class TestMutatedImportSurvivesAnEmptyCwd:
             os.chdir(old)
 
     def test_planted_cfg_lets_guess_succeed(self, tmp_path):
-        from mutmut.configuration import _load_config, Config
+        from mutmut.configuration import Config, _load_config
 
         marker = "# managed-by-code-forge-mutation"
         (tmp_path / "setup.cfg").write_text(
@@ -992,3 +996,250 @@ def test_mutation_check_passes_its_config_globs_explicitly(tmp_path):
             pass
     assert seen["mutation_skip_globs"] == ["lib/**"]
     assert seen["mutation_include_globs"] == ["lib/keep.py"]
+
+
+def test_mutation_check_uses_the_diff_scoped_command_and_baseline_timeout(tmp_path):
+    import argparse
+    from unittest.mock import patch
+
+    from code_forge.cli import _run_mutation_check
+
+    (tmp_path / ".code-forge").mkdir()
+    (tmp_path / ".code-forge/gate.yaml").write_text(
+        "test:\n  command: [python3, -m, pytest, -q]\n"
+        "  timeout_seconds: 2400\n"
+        "  mutation_command: [python3, -m, pytest, -q, tests/test_six_lens.py]\n"
+        "  mutation_baseline_timeout_seconds: 600\n"
+        "  mutation_timeout_seconds: 900\n",
+        encoding="utf-8",
+    )
+    diff = tmp_path / "x.diff"
+    diff.write_text(
+        "diff --git a/lib/x.py b/lib/x.py\n--- a/lib/x.py\n+++ b/lib/x.py\n@@ -1 +1 @@\n-a\n+b\n",
+        encoding="utf-8",
+    )
+    seen = {}
+
+    def fake(**kwargs):
+        seen.update(kwargs)
+        raise RuntimeError("stop after capture")
+
+    args = argparse.Namespace(subcommand="mutation-check", diff=str(diff), timeout=None, paths=None)
+    with patch("code_forge.mutation.run_mutation", side_effect=fake):
+        try:
+            _run_mutation_check(args, cwd=tmp_path)
+        except RuntimeError:
+            pass
+    assert seen["baseline_cmd"] == ["python3", "-m", "pytest", "-q", "tests/test_six_lens.py"]
+    assert seen["baseline_timeout"] == 600
+    assert seen["timeout"] == 900
+
+
+def test_mutation_check_defaults_to_the_full_test_command(tmp_path):
+    import argparse
+    from unittest.mock import patch
+
+    from code_forge.cli import _run_mutation_check
+
+    (tmp_path / ".code-forge").mkdir()
+    (tmp_path / ".code-forge/gate.yaml").write_text(
+        "test:\n  command: [python3, -m, pytest, -q]\n  timeout_seconds: 2400\n",
+        encoding="utf-8",
+    )
+    diff = tmp_path / "x.diff"
+    diff.write_text(
+        "diff --git a/lib/x.py b/lib/x.py\n--- a/lib/x.py\n+++ b/lib/x.py\n@@ -1 +1 @@\n-a\n+b\n",
+        encoding="utf-8",
+    )
+    seen = {}
+
+    def fake(**kwargs):
+        seen.update(kwargs)
+        raise RuntimeError("stop after capture")
+
+    args = argparse.Namespace(subcommand="mutation-check", diff=str(diff), timeout=10, paths=None)
+    with patch("code_forge.mutation.run_mutation", side_effect=fake):
+        try:
+            _run_mutation_check(args, cwd=tmp_path)
+        except RuntimeError:
+            pass
+    assert seen["baseline_cmd"] == ["python3", "-m", "pytest", "-q"]
+    assert seen["baseline_timeout"] == 2400
+    assert seen["timeout"] == 10
+
+
+def test_mutmut_config_rejects_newline_values(tmp_path, capsys) -> None:
+    import argparse
+
+    from code_forge.cli import EXIT_CLI_ERROR, _run_mutation_check
+    from code_forge.mutation import _build_mutmut_config
+
+    for baseline in (["pytest", "a\nb"], ["pytest", "a\rb"]):
+        with pytest.raises(
+            ValueError, match="^mutmut config values must not contain newline characters$"
+        ):
+            _build_mutmut_config(["src/app.py"], baseline)
+    for files in (["src\npkg/app.py"], ["src/app\nname.py"]):
+        with pytest.raises(
+            ValueError, match="^mutmut config values must not contain newline characters$"
+        ):
+            _build_mutmut_config(files, ["pytest"])
+    for extra in (["fixtures\nalso_mutate=x"], ["fixtures\ralso_mutate=x"]):
+        with pytest.raises(
+            ValueError, match="^mutmut config values must not contain newline characters$"
+        ):
+            _build_mutmut_config(["src/app.py"], ["pytest"], also_copy=extra)
+
+    (tmp_path / ".code-forge").mkdir()
+    (tmp_path / ".code-forge/gate.yaml").write_text(
+        'test:\n  command: ["pytest", "a\\nb"]\n  timeout_seconds: 2400\n', encoding="utf-8"
+    )
+    diff = tmp_path / "x.diff"
+    diff.write_text(
+        "diff --git a/lib/x.py b/lib/x.py\n--- a/lib/x.py\n+++ b/lib/x.py\n@@ -1 +1 @@\n-a\n+b\n",
+        encoding="utf-8",
+    )
+    from unittest.mock import patch
+
+    def call_real_sink(**kwargs):
+        _build_mutmut_config(kwargs["diff_files"], kwargs["baseline_cmd"], kwargs["also_copy"])
+        raise AssertionError("newline value reached past the config sink")
+
+    args = argparse.Namespace(subcommand="mutation-check", diff=str(diff), timeout=10, paths=None)
+    with patch("code_forge.mutation.run_mutation", side_effect=call_real_sink):
+        rc = _run_mutation_check(args, cwd=tmp_path)
+    assert rc == EXIT_CLI_ERROR
+    assert "mutmut config values must not contain newline characters" in capsys.readouterr().err
+
+
+def test_mutation_and_fixval_default_signatures_use_shared_constants():
+    import inspect
+
+    from code_forge import mutation, mutation_config
+
+    assert mutation_config.DEFAULT_MUTATION_TIMEOUT == 600
+    assert mutation_config.DEFAULT_TEST_TIMEOUT == 120
+    for function in (mutation.run_mutation, mutation.launch_detached_mutation):
+        parameters = inspect.signature(function).parameters
+        assert parameters["timeout"].default == mutation_config.DEFAULT_MUTATION_TIMEOUT
+        assert parameters["baseline_timeout"].default == mutation_config.DEFAULT_TEST_TIMEOUT
+    script = (
+        "import code_forge.mutation_config as mc; "
+        "mc.DEFAULT_MUTATION_TIMEOUT = 7; mc.DEFAULT_TEST_TIMEOUT = 11; "
+        "import importlib, code_forge.mutation as m; "
+        "importlib.reload(m); import inspect; "
+        "p = inspect.signature(m.run_mutation).parameters; "
+        "assert p['timeout'].default == 7 and p['baseline_timeout'].default == 11; "
+        "q = inspect.signature(m.launch_detached_mutation).parameters; "
+        "assert q['timeout'].default == 7 and q['baseline_timeout'].default == 11; "
+        "import code_forge.factories as fc; importlib.reload(fc); "
+        "f = inspect.signature(fc._MissingMutmutRunner.__call__).parameters; "
+        "assert f['timeout'].default == 7 and f['baseline_timeout'].default == 11; "
+        "mc.DEFAULT_TEST_TIMEOUT = 13; "
+        "import code_forge.fixval as fx, code_forge.baseline_guard as bg; "
+        "importlib.reload(bg); importlib.reload(m); importlib.reload(fx); "
+        "assert fx._run_baseline_guard is bg._run_baseline_guard; "
+        "assert m._run_baseline_guard is bg._run_baseline_guard; "
+        "assert inspect.signature(fx.run_fixval).parameters['baseline_timeout'].default == 13; "
+        "assert inspect.signature(bg._run_baseline_guard).parameters['timeout'].default == 13"
+    )
+    env = os.environ.copy()
+    env["PYTHONPATH"] = str(Path(__file__).resolve().parents[1] / "src")
+    subprocess.run([sys.executable, "-c", script], check=True, env=env, timeout=30)
+    import ast
+
+    from code_forge import fixval
+
+    assert fixval.DEFAULT_FIXVAL_REVERT_TIMEOUT == 600
+    import inspect
+
+    for function in (
+        fixval._test_reverted_candidate,
+        fixval._reverted_run,
+        fixval.run_overfit_guard,
+    ):
+        assert inspect.signature(function).parameters["timeout"].default == 600
+
+    tree = ast.parse(Path(fixval.__file__).read_text(encoding="utf-8"))
+    defaults = {}
+    for node in ast.walk(tree):
+        if isinstance(node, ast.FunctionDef) and node.name in {
+            "_test_reverted_candidate",
+            "_reverted_run",
+            "run_overfit_guard",
+        }:
+            positional = (
+                list(zip(node.args.args[-len(node.args.defaults) :], node.args.defaults, strict=True))
+                if node.args.defaults
+                else []
+            )
+            pairs = positional + list(zip(node.args.kwonlyargs, node.args.kw_defaults, strict=True))
+            defaults[node.name] = [
+                ast.unparse(value) for arg, value in pairs if arg.arg == "timeout" and value is not None
+            ]
+    assert defaults == {
+        "_test_reverted_candidate": ["DEFAULT_FIXVAL_REVERT_TIMEOUT"],
+        "_reverted_run": ["DEFAULT_FIXVAL_REVERT_TIMEOUT"],
+        "run_overfit_guard": ["DEFAULT_FIXVAL_REVERT_TIMEOUT"],
+    }
+
+
+def test_mutation_test_command_does_not_require_an_unused_fallback():
+    from code_forge.mutation_config import mutation_test_command
+
+    assert mutation_test_command({"mutation_command": ["python3"]}) == ["python3"]
+
+
+def test_mutation_baseline_timeout_uses_the_shared_default():
+    from code_forge import mutation_config
+
+    config = {"command": ["pytest"], "mutation_timeout_seconds": 1}
+    with patch("code_forge.mutation_config.DEFAULT_TEST_TIMEOUT", 7):
+        assert mutation_config.mutation_baseline_timeout(config) == 7
+
+
+def test_mutation_command_and_baseline_timeout_have_independent_defaults(tmp_path):
+    import argparse
+    from unittest.mock import patch
+
+    from code_forge.cli import _run_mutation_check
+
+    cases = [
+        (
+            "  mutation_command: [python3, -m, pytest, tests/test_six_lens.py]\n",
+            ["python3", "-m", "pytest", "tests/test_six_lens.py"],
+            2400,
+        ),
+        (
+            "  mutation_baseline_timeout_seconds: 600\n",
+            ["python3", "-m", "pytest", "-q"],
+            600,
+        ),
+    ]
+    for index, (extra, expected_cmd, expected_timeout) in enumerate(cases):
+        root = tmp_path / str(index)
+        (root / ".code-forge").mkdir(parents=True)
+        (root / ".code-forge/gate.yaml").write_text(
+            "test:\n  command: [python3, -m, pytest, -q]\n  timeout_seconds: 2400\n" + extra,
+            encoding="utf-8",
+        )
+        diff = root / "x.diff"
+        diff.write_text(
+            "diff --git a/lib/x.py b/lib/x.py\n--- a/lib/x.py\n+++ b/lib/x.py\n@@ -1 +1 @@\n-a\n+b\n",
+            encoding="utf-8",
+        )
+        seen = {}
+
+        def fake(*, _seen=seen, **kwargs):
+            _seen.update(kwargs)
+            raise RuntimeError("stop after capture")
+
+        args = argparse.Namespace(subcommand="mutation-check", diff=str(diff), timeout=10, paths=None)
+        with patch("code_forge.mutation.run_mutation", side_effect=fake):
+            try:
+                _run_mutation_check(args, cwd=root)
+            except RuntimeError:
+                pass
+        assert seen["baseline_cmd"] == expected_cmd
+        assert seen["baseline_timeout"] == expected_timeout
+        assert seen["timeout"] == 10

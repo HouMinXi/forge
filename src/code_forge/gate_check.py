@@ -23,7 +23,7 @@ from typing import IO, Mapping, Optional
 
 import yaml
 
-from .exit_codes import EXIT_FAIL, EXIT_PASS
+from . import mutation_config
 from ._gate_pytest import (
     child_sigint_options,
     compare_failed_nodes,
@@ -31,7 +31,19 @@ from ._gate_pytest import (
     read_pytest_evidence,
     run_captured_pytest,
 )
-from .mutation_config import validate_mutation_timeout
+from .exit_codes import EXIT_FAIL, EXIT_PASS
+
+
+class InvalidTestConfig(ValueError):
+    """The test section is missing, malformed, or has an invalid value."""
+
+
+class InvalidPresubmitConfig(ValueError):
+    """The presubmit section is malformed or has an invalid entry."""
+
+
+class InvalidMutationTestConfig(InvalidTestConfig):
+    """A mutation-specific command, glob, resource limit, or timeout is invalid."""
 
 
 # Known test runners for command safety validation
@@ -56,9 +68,60 @@ SHELL_METACHARACTERS = set("|;&$><`")
 _INTERRUPT_BANNER = re.compile(r"!{3,}\s*KeyboardInterrupt\s*!{3,}")
 
 
-class GateWithoutTestSection(ValueError):
+class GateWithoutTestSection(InvalidTestConfig):
     """A well-formed gate.yaml mapping with no ``test`` section: mutation is
     not configured (a review-keys-only gate), as opposed to a malformed file."""
+
+
+def _validate_mutation_test_keys(test: Mapping) -> None:
+    if "mutation_skip_globs" in test:
+        entries = test["mutation_skip_globs"]
+        if not isinstance(entries, list) or not all(isinstance(e, str) for e in entries):
+            raise ValueError("'test.mutation_skip_globs' must be a list of strings")
+
+    if "mutation_include_globs" in test:
+        entries = test["mutation_include_globs"]
+        if not isinstance(entries, list) or not all(isinstance(e, str) for e in entries):
+            raise ValueError("'test.mutation_include_globs' must be a list of strings")
+
+    if "mutation_max_children" in test:
+        children = test["mutation_max_children"]
+        if not mutation_config.is_positive_int(children):
+            raise ValueError("'test.mutation_max_children' must be a positive integer")
+
+    if "mutation_memory_limit_mb" in test:
+        mem_mb = test["mutation_memory_limit_mb"]
+        if not mutation_config.is_positive_int(mem_mb):
+            raise ValueError("'test.mutation_memory_limit_mb' must be a positive integer (MiB)")
+
+    if "mutation_timeout_seconds" in test:
+        mutation_config.validate_mutation_timeout(
+            test["mutation_timeout_seconds"], "test.mutation_timeout_seconds"
+        )
+
+
+def _validate_command_list(command: object, label: str) -> None:
+    if not isinstance(command, list):
+        raise ValueError(f"'{label}' must be a list")  # noqa: TRY004
+    if not command:
+        raise ValueError(f"'{label}' cannot be empty")
+    for arg in command:
+        if not isinstance(arg, str):
+            raise ValueError(f"'{label}' elements must be strings")  # noqa: TRY004
+
+
+def _validate_timeout_value(value: object, label: str, error_type: type[ValueError]) -> None:
+    # Error wording is part of the public loader contract; error_type keeps
+    # the typed exception category for install-hooks diagnostics.
+    try:
+        if value is False:
+            raise ValueError(f"{label} must be positive")
+        if not isinstance(value, int) or isinstance(value, bool):
+            raise ValueError(f"{label} must be an integer")  # noqa: TRY004
+        if not mutation_config.is_positive_int(value):
+            raise ValueError(f"{label} must be positive")
+    except ValueError as exc:
+        raise error_type(str(exc)) from exc
 
 
 def load_gate_config(
@@ -86,8 +149,10 @@ def load_gate_config(
     except yaml.YAMLError as e:
         raise ValueError("Invalid YAML in gate.yaml: %s" % e) from e
 
-    if not isinstance(data, dict) or "test" not in data:
-        raise (GateWithoutTestSection if isinstance(data, dict) else ValueError)(
+    if not isinstance(data, dict):
+        raise ValueError("gate.yaml root must be a mapping")  # noqa: TRY004
+    if "test" not in data:
+        raise GateWithoutTestSection(
             "gate.yaml needs an active 'test' section for the commit gate. "
             "Add:\n"
             "test:\n"
@@ -97,80 +162,87 @@ def load_gate_config(
 
     test = data["test"]
     if not isinstance(test, dict):
-        raise ValueError("'test' section must be a mapping")  # noqa: TRY004  # callers and tests catch ValueError for config shape
+        raise InvalidTestConfig("'test' section must be a mapping")  # noqa: TRY004
 
     # Validate required fields
     if "command" not in test:
-        raise ValueError("'test.command' is required")
-    if not isinstance(test["command"], list):
-        raise ValueError("'test.command' must be a list")  # noqa: TRY004  # callers and tests catch ValueError for config shape
-    if not test["command"]:
-        raise ValueError("'test.command' cannot be empty")
-    for arg in test["command"]:
-        if not isinstance(arg, str) or isinstance(arg, bool):
-            raise ValueError("'test.command' elements must be strings")  # noqa: TRY004  # callers and tests catch ValueError for config shape
+        raise InvalidTestConfig("'test.command' is required")
+    try:
+        _validate_command_list(test["command"], "test.command")
+    except ValueError as exc:
+        raise InvalidTestConfig(str(exc)) from exc
+
+    if "mutation_command" in test:
+        try:
+            _validate_command_list(test["mutation_command"], "test.mutation_command")
+        except ValueError as exc:
+            raise InvalidMutationTestConfig(str(exc)) from exc
+        for arg in test["mutation_command"]:
+            if "\n" in arg or "\r" in arg:
+                raise InvalidMutationTestConfig(
+                    "'test.mutation_command' arguments must not contain newline characters"
+                )
+        try:
+            validate_command_safety(test["mutation_command"])
+        except ValueError as exc:
+            raise InvalidMutationTestConfig(f"'test.mutation_command': {exc}") from exc
+
+    if "mutation_baseline_timeout_seconds" in test:
+        _validate_timeout_value(
+            test["mutation_baseline_timeout_seconds"],
+            "'test.mutation_baseline_timeout_seconds'",
+            InvalidMutationTestConfig,
+        )
 
     # Optional fields with defaults
     if "env" in test and not isinstance(test.get("env"), dict):
-        raise ValueError("'test.env' must be a mapping if present")
+        raise InvalidTestConfig("'test.env' must be a mapping if present")
 
     if "timeout_seconds" in test:
-        if not isinstance(test["timeout_seconds"], int):
-            raise ValueError("'test.timeout_seconds' must be an integer")
-        if test["timeout_seconds"] <= 0:
-            raise ValueError("'test.timeout_seconds' must be positive")
+        _validate_timeout_value(test["timeout_seconds"], "'test.timeout_seconds'", InvalidTestConfig)
 
     if "cwd" in test and not isinstance(test["cwd"], str):
-        raise ValueError("'test.cwd' must be a string if present")
+        raise InvalidTestConfig("'test.cwd' must be a string if present")
 
     if "source_patterns" in test:
         if not isinstance(test["source_patterns"], list):
-            raise ValueError("'test.source_patterns' must be a list if present")
+            raise InvalidTestConfig("'test.source_patterns' must be a list if present")
 
     if "also_copy" in test:
         entries = test["also_copy"]
         if not isinstance(entries, list) or not all(isinstance(e, str) for e in entries):
-            raise ValueError("'test.also_copy' must be a list of strings")
+            raise InvalidTestConfig("'test.also_copy' must be a list of strings")
 
-    if "mutation_skip_globs" in test:
-        entries = test["mutation_skip_globs"]
-        if not isinstance(entries, list) or not all(isinstance(e, str) for e in entries):
-            raise ValueError("'test.mutation_skip_globs' must be a list of strings")
-
-    if "mutation_include_globs" in test:
-        entries = test["mutation_include_globs"]
-        if not isinstance(entries, list) or not all(isinstance(e, str) for e in entries):
-            raise ValueError("'test.mutation_include_globs' must be a list of strings")
-
-    if "mutation_max_children" in test:
-        children = test["mutation_max_children"]
-        if not isinstance(children, int) or isinstance(children, bool) or children < 1:
-            raise ValueError("'test.mutation_max_children' must be a positive integer")
-
-    if "mutation_memory_limit_mb" in test:
-        mem_mb = test["mutation_memory_limit_mb"]
-        if not isinstance(mem_mb, int) or isinstance(mem_mb, bool) or mem_mb < 1:
-            raise ValueError("'test.mutation_memory_limit_mb' must be a positive integer (MiB)")
-
-    if "mutation_timeout_seconds" in test:
-        validate_mutation_timeout(test["mutation_timeout_seconds"], "test.mutation_timeout_seconds")
+    try:
+        _validate_mutation_test_keys(test)
+    except ValueError as exc:
+        raise InvalidMutationTestConfig(str(exc)) from exc
 
     # Validate optional non_ascii field (top-level)
     if "non_ascii" in data:
         if data["non_ascii"] not in ("ai-smell", "strict"):
             raise ValueError("non_ascii must be 'ai-smell' or 'strict', got: %r" % data["non_ascii"])
 
+    # Validate optional review_policy field (top-level); explicit null is invalid.
+    if "review_policy" in data:
+        from .review_policy import validate_review_policy
+
+        validate_review_policy(data["review_policy"])
+
     # Validate optional presubmit section
     if "presubmit" in data:
-        if not isinstance(data["presubmit"], list):
-            raise ValueError(
-                "gate.yaml 'presubmit' must be a list, got: %s" % type(data["presubmit"]).__name__
-            )
-        for idx, entry in enumerate(data["presubmit"]):
-            try:
-                validate_presubmit_entry(entry)
-            except ValueError as e:
-                raise ValueError("presubmit[%d]: %s" % (idx, e)) from e
+        try:
+            if not isinstance(data["presubmit"], list):
+                raise ValueError(  # noqa: TRY004
+                    "gate.yaml 'presubmit' must be a list, got: %s" % type(data["presubmit"]).__name__
+                )
+            for idx, entry in enumerate(data["presubmit"]):
+                try:
+                    validate_presubmit_entry(entry)
+                except ValueError as e:
+                    raise ValueError("presubmit[%d]: %s" % (idx, e)) from e
+        except ValueError as exc:
+            raise InvalidPresubmitConfig(str(exc)) from exc
 
     # Validate optional graph_triage section
     if "graph_triage" in data:
@@ -1244,12 +1316,14 @@ def validate_command_safety(command: list[str]) -> None:
     Raises:
         ValueError: if command is unsafe
     """
-    if not command:
-        raise ValueError("command cannot be empty")
     if not isinstance(command, list):
         raise ValueError("command must be a list")  # noqa: TRY004  # callers and tests catch ValueError for config shape
+    if not command:
+        raise ValueError("command cannot be empty")
 
-    # First element must be a known runner
+    # First element must be a string and a known runner
+    if not isinstance(command[0], str):
+        raise ValueError("command[0] must be a string")  # noqa: TRY004
     if command[0] not in KNOWN_RUNNERS:
         raise ValueError(
             "Unknown test runner: %s (expected one of: %s)"
@@ -1258,7 +1332,7 @@ def validate_command_safety(command: list[str]) -> None:
 
     # No element may contain shell metacharacters
     for arg in command:
-        if not isinstance(arg, str) or isinstance(arg, bool):
+        if not isinstance(arg, str):
             raise ValueError("command elements must be strings")  # noqa: TRY004  # callers and tests catch ValueError for config shape
         for char in SHELL_METACHARACTERS:
             if char in arg:
@@ -1532,7 +1606,7 @@ def run_gate_check(
     # Run test command
     command = test_config["command"]
     test_env = {**env, **test_config.get("env", {})}
-    timeout = test_config.get("timeout_seconds", 120)
+    timeout = test_config.get("timeout_seconds", mutation_config.DEFAULT_TEST_TIMEOUT)
     test_cwd = cwd / test_config.get("cwd", ".")
 
     # Put the repository's own source root first on the import path. An

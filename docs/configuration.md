@@ -55,12 +55,17 @@ scripts/forge-provider.py trust  # audit every gate.yaml on the host
 
 ### Trusted `test.*` configuration (review time)
 
-During `code-forge review`, every `test.*` key (`command`, `timeout_seconds`,
-`env`, `also_copy`, `mutation_timeout_seconds`, `mutation_max_children`,
-`mutation_memory_limit_mb`, `mutation_skip_globs`/`mutation_include_globs`)
-is read by the rule below, so a change cannot apply its own `test.*` edits
-in its own review. This covers L2 mutation
+During `code-forge review`, the following review-time `test.*` keys are read
+by the rule below, so a change cannot apply its own `test.*` edits in its own
+review: `command`, `mutation_command`, `timeout_seconds`,
+`mutation_baseline_timeout_seconds`, `also_copy`, `mutation_timeout_seconds`,
+`mutation_max_children`, `mutation_memory_limit_mb`,
+`mutation_skip_globs`/`mutation_include_globs`. This covers L2 mutation
 (inline and the CI detached launch), FIXVAL and INDEX/COMMIT admission.
+`gate-check` reads the full workspace `test.*` and checks command safety
+when it runs the command; top-level `kernel_context` is validated during
+configuration loading. `env`, `cwd` and `source_patterns` are simply not
+listed among the review-time keys above.
 `trust` records hash only the `backends` block, so they do not cover `test.*`.
 
 | Situation | gate.yaml used |
@@ -76,6 +81,23 @@ in its own review. This covers L2 mutation
 The PR that changes `test.command` is reviewed with the old command; after it
 merges, later reviews use the new one. An invalid baseline gate.yaml is
 reported as an invalid config. It never falls back to the reviewed copy.
+`mutation_command` defaults to `command` and selects only the tests used for
+mutation baseline and execution; `mutation_baseline_timeout_seconds` defaults
+to `timeout_seconds` and limits each mutation baseline attempt (FIXVAL keeps
+using `timeout_seconds`). `mutation_timeout_seconds` defaults to 600 and
+limits the mutation run itself. An explicit `mutation_command` uses the runner
+whitelist and shell-metacharacter rules; it is validated when `gate.yaml` is
+loaded, before any mutation entry point runs. `test.command` list shape is
+checked when `gate.yaml` is loaded, and its runner whitelist and shell
+metacharacters are checked when `gate-check` executes it. When the key is
+absent, the existing `test.command` runner behavior is kept, with one
+config-file guard: values written into the temporary mutmut `setup.cfg`
+(including fallback `test.command` arguments and `also_copy`) are rejected
+when that file is written if they contain CR or LF. Explicit `mutation_command`
+arguments containing CR/LF are rejected earlier when `gate.yaml` is loaded.
+These checks are not a sandbox: Python `-c` and test code can execute arbitrary
+code, so the configuration must be trusted.
+
 A change that touches `.code-forge/gate.yaml` or `.code-forge` (including a
 first-ever gate or a symlink/submodule swap) gets a `GATE_YAML_EDIT_NOT_APPLIED`
 advisory: "test.* and mutation globs from this change's gate.yaml were not
@@ -88,6 +110,101 @@ the staged files, including staged tests, in a temporary directory. Submodule
 paths are empty directories in this snapshot; their checkout contents are not
 copied or fetched. Tests that need those contents must still pass the baseline
 check before a commit can proceed.
+
+## Commit review policy
+
+Set `review_policy` at the top level of `.code-forge/gate.yaml`, alongside
+the existing `test` section. Omit it to keep the current Forge checks.
+
+```yaml
+review_policy: either
+test:
+  command: [python3, -m, pytest, -q]
+```
+
+| Policy | What the generated pre-commit hook does for code changes |
+| --- | --- |
+| `forge` (default) | Verify Forge receipts and run the usual model review. |
+| `six-lens` | Require a valid local record of six independent reviews. Do not call the model. |
+| `either` | Try the six-lens record first. If the check fails, require the full `forge` path. |
+
+Inspect the configuration before running `code-forge install-hooks`. The
+installer writes the policy into the hook. Editing the YAML alone does not
+change an installed hook. Reinstall after a change and run `code-forge doctor`
+to check for drift. Linked worktrees normally share hooks, but each needs its
+own evidence. To restore the default, remove the setting and reinstall.
+
+The policy does not change the review performed by `code-forge review`, ordinary
+`code-forge verify`, or the `review_lenses` prompt option. An invalid policy
+still fails configuration loading. Existing exemptions, text checks,
+presubmit commands, staged mutation checks, chained hooks, the test gate and
+commit signing settings are unchanged. A failed test does not trigger a
+second review route.
+
+### Supply six independent reports
+
+Use this option only where you trust the local review process and the people
+who can write to the Git directory. **The record is unsigned.** The checks
+detect stale input and inconsistent reports. They cannot authenticate authors,
+prove that the reviews were independent, or prevent someone with write access
+from replacing both a report and its digest. The review coordinator must
+check independence and the actual findings before recording a pass.
+
+1. Freeze the candidate **before** review. Record the full commit ID from
+   `git rev-parse HEAD` as `base` and the staged tree ID from `git write-tree`
+   as `tree`. Give all six reviewers the same pair. Do not substitute a new
+   ID after review. Before the repository has any `HEAD` commit, this route
+   cannot be used.
+2. Have separate reviewers or independent contexts check correctness (L1),
+   structure (L2), safety (L3), impact (L4), redundancy (L5) and tests (L6).
+   Resolve findings and retain each final report.
+3. Save a UTF-8 JSON file named `code-forge-six-lens.json` directly in the
+   directory printed by `git rev-parse --absolute-git-dir`. Use a regular
+   file with a single hard link, not a symlink. The complete file must fit
+   within 8 MiB. Keep the reports out of the checkout. Do not commit them.
+4. Run `code-forge verify --six-lens --head INDEX`. This checks only the local
+   record, without contacting a model. `WORKING` and `--required-cycles` are
+   not supported here. If `HEAD` or the staged tree changes, review the new
+   candidate before submitting another record. Git commands use the candidate
+   directory explicitly and ignore `GIT_DIR`, `GIT_WORK_TREE`, `GIT_COMMON_DIR`,
+   and other repository-selection environment variables, so an external
+   repository cannot be substituted through the environment. For partial
+   commits, `GIT_INDEX_FILE` is preserved when locating the caller's index and
+   replaced only inside the private temporary index used for `write-tree`.
+
+The top-level JSON object has four fields: `version` (integer `1`), `base`,
+`tree` and `lenses`. The `lenses` object must contain exactly `L1` through
+`L6`. Each entry contains the following fields:
+
+| Field | Required value |
+| --- | --- |
+| `reviewer` | Nonempty identifier unique to that review context. |
+| `verdict` | The string `pass`. |
+| `open` | `{"P0":0,"P1":0,"P2":0,"P3":0}`. Counts are integers, not booleans. |
+| `report` | The nonempty, distinct text of the final report, including its original line endings. |
+| `sha256` | Lowercase SHA-256 hex digest of the UTF-8 bytes of `report` after JSON decoding. |
+
+Forge compares reviewer IDs and report texts case-sensitively after trimming
+leading and trailing whitespace, but computes the digest on the original text. It rejects
+duplicate JSON keys and extra fields. For example, a coordinator can build
+one entry from an existing report as follows. Supply the actual verdict and
+unresolved counts from that review, not a default pass.
+
+```python
+import hashlib
+from pathlib import Path
+
+
+def lens_entry(path, reviewer, verdict, open_counts):
+    raw = Path(path).read_bytes()
+    return {
+        "reviewer": reviewer,
+        "verdict": verdict,
+        "open": open_counts,
+        "report": raw.decode("utf-8"),
+        "sha256": hashlib.sha256(raw).hexdigest(),
+    }
+```
 
 ## Environment Variables
 

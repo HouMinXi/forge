@@ -120,11 +120,13 @@ idle window:
 
     idle window = max(backend invoke timeout, longest silent test step) + 600 s
 
-The longest silent test step is the larger of `test.timeout_seconds` (default
-120; one run of the test command) and `test.mutation_timeout_seconds`, but only
-when a `test.command` is configured. These are read from the same trusted gate
-the review uses: `FORGE_TEST_CONFIG_ROOT` when set, otherwise the HEAD
-(baseline) copy of `.code-forge/gate.yaml`, never an uncommitted edit to it.
+The longest silent test step is the maximum of `test.timeout_seconds` (default
+120; one run of the test command), `test.mutation_baseline_timeout_seconds`
+(default `test.timeout_seconds`), and `test.mutation_timeout_seconds` (default
+600), but only when a `test.command` is configured. These are read from the
+same trusted gate the review uses: `FORGE_TEST_CONFIG_ROOT` when set, otherwise
+the HEAD (baseline) copy of `.code-forge/gate.yaml`, never an uncommitted edit
+to it.
 With `timeout_seconds: 2400` and a CLI backend (300 s invoke timeout), the
 window is 2400 + 600 = 3000 s, and a review of any length keeps running as
 long as it reports progress within that window.

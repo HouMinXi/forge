@@ -33,22 +33,25 @@ from pathlib import Path
 
 import unidiff
 
-from . import progress
-from .advisory import AdvisoryFinding
-from ._fixval_junit import AddedNames, added_names, red_witness
-from ._fixval_transaction import FixvalTransaction, TransactionError
-from ._mutation_process import child_sigint_options
-from .disposition import Disposition
-from .diff import changed_files_in_order, iter_diff_sections, patched_file_path
 from code_forge.baseline_guard import (
     _run_baseline_guard,
     _strip_venv_from_env,
     env_retry_note,
     env_retry_record,
 )
+from code_forge.mutation_config import DEFAULT_TEST_TIMEOUT
+
+from . import progress
+from ._fixval_junit import AddedNames, added_names, red_witness
+from ._fixval_transaction import FixvalTransaction, TransactionError
+from ._mutation_process import child_sigint_options
+from .advisory import AdvisoryFinding
+from .diff import changed_files_in_order, iter_diff_sections, patched_file_path
+from .disposition import Disposition
 from .state import StateFinding
 
 _logger = logging.getLogger("code_forge")
+DEFAULT_FIXVAL_REVERT_TIMEOUT = 600
 
 
 class FixvalStatus(str, Enum):
@@ -605,7 +608,7 @@ def _test_reverted_candidate(
     reverted_files=None,
     *,
     require_witness=False,
-    timeout=600,
+    timeout=DEFAULT_FIXVAL_REVERT_TIMEOUT,
     added: AddedNames | None = None,
 ) -> FixvalResult | None:
     """Run the tests on reverted code. With `require_witness`, a nonzero run
@@ -890,7 +893,7 @@ def run_fixval(
     diff_text: str | None,
     *,
     recovery_parent: Path | None = None,
-    baseline_timeout: int = 120,
+    baseline_timeout: int = DEFAULT_TEST_TIMEOUT,
 ) -> FixvalResult:
     """Run FIXVAL gate on a candidate diff.
 
@@ -911,7 +914,7 @@ def run_fixval(
         recovery_parent: optional preservation parent outside participating source roots.
         baseline_timeout: per-run deadline for the baseline guard, from the
             trusted gate's test.timeout_seconds (a full-suite command needs
-            far more than the 120s default).
+            far more than the default test timeout).
 
     Returns:
         FixvalResult with status, findings, advisories, block_message.
@@ -1065,7 +1068,7 @@ def _reverted_run(
     recovery_parent: Path | None,
     *,
     require_witness: bool = False,
-    timeout: int = 600,
+    timeout: int = DEFAULT_FIXVAL_REVERT_TIMEOUT,
 ) -> FixvalResult | None:
     """Revert `non_test_patch`, run the scoped tests, restore the fix.
 
@@ -1241,7 +1244,7 @@ def run_overfit_guard(
     candidate: FixvalCandidate,
     test_cmd: list[str],
     cwd: Path,
-    timeout: int = 600,
+    timeout: int = DEFAULT_FIXVAL_REVERT_TIMEOUT,
 ) -> list[AdvisoryFinding]:
     """Run STING overfit guard: advisory only, never blocking.
 

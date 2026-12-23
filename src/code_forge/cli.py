@@ -1393,6 +1393,15 @@ def _build_parser() -> argparse.ArgumentParser:
         help="verify staged changes (INDEX) or the checkout against HEAD (WORKING)",
     )
     verify_parser.add_argument(
+        "--six-lens",
+        action="store_true",
+        help=(
+            "verify the per-worktree six-lens credential instead of review "
+            "receipts; requires --head INDEX and cannot be combined with "
+            "--required-cycles"
+        ),
+    )
+    verify_parser.add_argument(
         "--required-cycles",
         type=int,
         default=None,
@@ -3696,6 +3705,27 @@ def main() -> int:
         import subprocess
 
         cwd = Path.cwd()
+        if getattr(args, "six_lens", False):
+            if args.head != "INDEX":
+                if not args.quiet:
+                    print(
+                        "code-forge: verify --six-lens requires --head INDEX",
+                        file=sys.stderr,
+                    )
+                return EXIT_CLI_ERROR
+            if getattr(args, "required_cycles", None) is not None:
+                if not args.quiet:
+                    print(
+                        "code-forge: verify --six-lens does not accept --required-cycles",
+                        file=sys.stderr,
+                    )
+                return EXIT_CLI_ERROR
+            from .six_lens import verify_six_lens
+
+            result = verify_six_lens(cwd)
+            if not args.quiet:
+                print("verify: %s -- %s" % ("PASS" if result.passed else "FAIL", result.reason))
+            return EXIT_PASS if result.passed else EXIT_FAIL
         try:
             if args.head == "INDEX":
                 from .git import cached_diff, git_diff, tree_of, write_tree
@@ -6597,7 +6627,12 @@ def _run_mutation_check(args, cwd: Path) -> int:
         print(f"code-forge: mutation-check: {exc}", file=sys.stderr)
         return EXIT_CLI_ERROR
 
-    from .mutation_config import DEFAULT_MUTATION_TIMEOUT, validate_mutation_timeout
+    from .mutation_config import (
+        DEFAULT_MUTATION_TIMEOUT,
+        mutation_baseline_timeout,
+        mutation_test_command,
+        validate_mutation_timeout,
+    )
 
     timeout = (
         args.timeout
@@ -6610,21 +6645,28 @@ def _run_mutation_check(args, cwd: Path) -> int:
         print(f"code-forge: mutation-check: {exc}", file=sys.stderr)
         return EXIT_CLI_ERROR
 
+    test_config.setdefault("command", ["pytest", "--tb=no", "-q"])
+    baseline_cmd = mutation_test_command(test_config)
+    baseline_timeout = mutation_baseline_timeout(test_config)
     memory_mb = test_config.get("mutation_memory_limit_mb")
     evidence = {}
-    findings, infra_errors = run_mutation(
-        diff_files=diff_files,
-        baseline_cmd=test_config.get("command", ["pytest", "--tb=no", "-q"]),
-        timeout=timeout,
-        cwd=cwd,
-        baseline_timeout=test_config.get("timeout_seconds", 120),
-        also_copy=test_config.get("also_copy"),
-        max_children=test_config.get("mutation_max_children"),
-        memory_limit_bytes=memory_mb * 1024**2 if memory_mb is not None else None,
-        mutation_skip_globs=test_config.get("mutation_skip_globs"),
-        mutation_include_globs=test_config.get("mutation_include_globs"),
-        _evidence=evidence,
-    )
+    try:
+        findings, infra_errors = run_mutation(
+            diff_files=diff_files,
+            baseline_cmd=baseline_cmd,
+            timeout=timeout,
+            cwd=cwd,
+            baseline_timeout=baseline_timeout,
+            also_copy=test_config.get("also_copy"),
+            max_children=test_config.get("mutation_max_children"),
+            memory_limit_bytes=memory_mb * 1024**2 if memory_mb is not None else None,
+            mutation_skip_globs=test_config.get("mutation_skip_globs"),
+            mutation_include_globs=test_config.get("mutation_include_globs"),
+            _evidence=evidence,
+        )
+    except ValueError as exc:
+        print(f"code-forge: mutation-check: {exc}", file=sys.stderr)
+        return EXIT_CLI_ERROR
     if "baseline_env_retry" in evidence:
         from .baseline_guard import env_retry_note
 

@@ -35,11 +35,12 @@ import stat
 import subprocess
 import sys
 import tempfile
-from code_forge import host_idle
-from code_forge.baseline_guard import _run_baseline_guard, _strip_venv_from_env, env_retry_record
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal, NotRequired, TypedDict
+
+from code_forge import host_idle
+from code_forge.baseline_guard import _run_baseline_guard, _strip_venv_from_env, env_retry_record
 
 from ._mutation_process import (
     MutationProcessError,
@@ -50,7 +51,7 @@ from ._mutation_process import (
 from ._mutation_workspace import MutationWorkspace, MutationWorkspaceError, OrphanMutationContainerError
 from .disposition import Disposition
 from .errors import BaselineResolutionError
-from .mutation_config import DEFAULT_MUTATION_TIMEOUT, validate_mutation_timeout
+from .mutation_config import DEFAULT_MUTATION_TIMEOUT, DEFAULT_TEST_TIMEOUT, validate_mutation_timeout
 from .state import StateFinding
 
 # Marker in the scoped setup.cfg. User files without it are snapshotted
@@ -429,10 +430,13 @@ def _build_mutmut_config(
     # The selection is narrowed to unit scope: integration tests spawn real
     # mutation runs and would nest a mutmut tree inside every mutant child.
     selection = _exclude_unmirrorable_tests(_baseline_test_selection(baseline_cmd))
+    also_copy = [p for p in (also_copy or []) if p.strip()]
+    for value in (*roots, *mutate, *selection, *also_copy):
+        if "\n" in value or "\r" in value:
+            raise ValueError("mutmut config values must not contain newline characters")
     if selection:
         lines.append("pytest_add_cli_args_test_selection=" + selection[0])
         lines.extend("    " + a for a in selection[1:])
-    also_copy = [p for p in (also_copy or []) if p.strip()]
     if also_copy:
         # First path on the key line. An empty also_copy= plus
         # indented continuations parses, but leaves a leading
@@ -1207,7 +1211,7 @@ def run_mutation(
     baseline_cmd: list[str],
     timeout: int = DEFAULT_MUTATION_TIMEOUT,
     cwd: Path | None = None,
-    baseline_timeout: int = 120,
+    baseline_timeout: int = DEFAULT_TEST_TIMEOUT,
     also_copy: list[str] | None = None,
     max_children: int | None = None,
     memory_limit_bytes: int | None = None,
@@ -1838,7 +1842,6 @@ def _run_mutation(
     controlled_baseline = None
     if _native_exec_declaration is not None:
         from ._mutation_legacy_controlled import ControlledInputError, prepare_controlled_input
-
         from .git import repository_root
 
         project = Path(repo_root).resolve()
@@ -2364,7 +2367,7 @@ def launch_detached_mutation(
     baseline_cmd: list[str],
     cwd: Path,
     result_path: Path,
-    baseline_timeout: int = 120,
+    baseline_timeout: int = DEFAULT_TEST_TIMEOUT,
     also_copy: list[str] | None = None,
     max_children: int | None = None,
     memory_limit_bytes: int | None = None,
@@ -2395,6 +2398,7 @@ def launch_detached_mutation(
     import subprocess
     import sys
     import time
+
     from code_forge._mutation_native_compat import (
         canonicalize_native_exec_declaration,
         capture_native_exec_declaration,

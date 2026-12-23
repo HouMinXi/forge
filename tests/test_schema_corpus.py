@@ -207,6 +207,19 @@ def test_valid_non_ascii_strict() -> None:
     assert _loader_accepts(VALID_YAML_WITH_TEST + "\nnon_ascii: strict\n") is True
 
 
+@pytest.mark.parametrize("policy", ["forge", "six-lens", "either"])
+def test_hook_review_policy(policy: str) -> None:
+    _schema_validate({"review_policy": policy})
+    assert _loader_accepts(VALID_YAML_WITH_TEST + f"review_policy: {policy}\n")
+
+
+@pytest.mark.parametrize("policy", [None, False, "off", "unknown"])
+def test_invalid_hook_review_policy(policy) -> None:
+    with pytest.raises(jsonschema.ValidationError):
+        _schema_validate({"review_policy": policy})
+    assert not _loader_accepts(VALID_YAML_WITH_TEST + f"review_policy: {json.dumps(policy)}\n")
+
+
 def test_valid_graph_triage_enabled() -> None:
     """graph_triage with enabled: true is valid."""
     _schema_validate({"graph_triage": {"enabled": True}})
@@ -537,6 +550,81 @@ def test_invalid_test_timeout_zero() -> None:
     assert _loader_accepts(yaml_text) is False
 
 
+def test_invalid_test_timeout_bool() -> None:
+    with pytest.raises(jsonschema.ValidationError):
+        _schema_validate({"test": {"command": ["pytest"], "timeout_seconds": True}})
+    yaml_text = "test:\n  command: [pytest]\n  timeout_seconds: true\n"
+    assert _loader_accepts(yaml_text) is False
+
+
+def test_valid_mutation_command_and_baseline_timeout() -> None:
+    doc = {
+        "test": {
+            "command": ["python3", "-m", "pytest"],
+            "mutation_command": ["python3", "-m", "pytest", "tests/test_six_lens.py"],
+            "mutation_baseline_timeout_seconds": 600,
+        }
+    }
+    _schema_validate(doc)
+    yaml_text = (
+        "test:\n  command: [python3, -m, pytest]\n"
+        "  mutation_command: [python3, -m, pytest, tests/test_six_lens.py]\n"
+        "  mutation_baseline_timeout_seconds: 600\n"
+    )
+    assert _loader_accepts(yaml_text) is True
+
+
+def test_invalid_mutation_command_string() -> None:
+    with pytest.raises(jsonschema.ValidationError):
+        _schema_validate({"test": {"command": ["pytest"], "mutation_command": "pytest tests/"}})
+    yaml_text = "test:\n  command: [pytest]\n  mutation_command: 'pytest tests/'\n"
+    assert _loader_accepts(yaml_text) is False
+
+
+def test_invalid_mutation_command_runner_or_metachar() -> None:
+    for command in (["echo", "ok"], ["python3", "-m", "pytest", "|", "cat"]):
+        yaml_text = (
+            "test:\n  command: [python3, -m, pytest]\n  mutation_command: " + json.dumps(command) + "\n"
+        )
+        assert _loader_accepts(yaml_text) is False
+
+
+@pytest.mark.parametrize(
+    "value",
+    [True, False, 1.5, "600", None],
+    ids=["true", "false", "float", "string", "null"],
+)
+def test_invalid_mutation_baseline_timeout_type(value) -> None:
+    with pytest.raises(jsonschema.ValidationError):
+        _schema_validate(
+            {
+                "test": {
+                    "command": ["pytest"],
+                    "mutation_baseline_timeout_seconds": value,
+                }
+            }
+        )
+    yaml_text = (
+        "test:\n  command: [pytest]\n  mutation_baseline_timeout_seconds: " + json.dumps(value) + "\n"
+    )
+    assert _loader_accepts(yaml_text) is False
+
+
+@pytest.mark.parametrize("value", [0, -1], ids=["zero", "negative"])
+def test_invalid_mutation_baseline_timeout_zero(value) -> None:
+    with pytest.raises(jsonschema.ValidationError):
+        _schema_validate(
+            {
+                "test": {
+                    "command": ["pytest"],
+                    "mutation_baseline_timeout_seconds": value,
+                }
+            }
+        )
+    yaml_text = "test:\n  command: [pytest]\n  mutation_baseline_timeout_seconds: " + str(value) + "\n"
+    assert _loader_accepts(yaml_text) is False
+
+
 def test_invalid_backend_missing_type() -> None:
     """Backend entry with no type field is rejected by BOTH schema and loader."""
     data = {"backends": {"noType": {"format": "openai"}}}
@@ -839,6 +927,198 @@ def test_invalid_siblings_ref_shell_chars(tmp_path: pathlib.Path) -> None:
     siblings = [{"repo": "../sibling", "ref": "main; rm -rf /..feature"}]
     with pytest.raises(ValueError, match="invalid characters"):
         validate_siblings(siblings, gate_yaml_dir=gate_yaml_dir)
+
+
+@pytest.mark.parametrize("key", ["mutation_max_children", "mutation_memory_limit_mb"])
+@pytest.mark.parametrize(
+    "value",
+    [0, -1, True, False, 1.5, "4", None],
+    ids=["zero", "negative", "bool", "false", "float", "string", "null"],
+)
+def test_mutation_resource_limits_reject_invalid_values(key, value) -> None:
+    with pytest.raises(jsonschema.ValidationError):
+        _schema_validate({"test": {"command": ["pytest"], key: value}})
+    yaml_text = json.dumps({"test": {"command": ["pytest"], key: value}})
+    assert _loader_accepts(yaml_text) is False
+    for extra in ([], {}):
+        doc = {"test": {"command": ["pytest"], key: extra}}
+        with pytest.raises(jsonschema.ValidationError):
+            _schema_validate(doc)
+        assert not _loader_accepts(json.dumps(doc))
+
+
+@pytest.mark.parametrize("key", ["mutation_max_children", "mutation_memory_limit_mb"])
+def test_mutation_resource_limits_accept_positive_integers(key) -> None:
+    for value in (1, 4):
+        _schema_validate({"test": {"command": ["pytest"], key: value}})
+        yaml_text = json.dumps({"test": {"command": ["pytest"], key: value}})
+        assert _loader_accepts(yaml_text) is True
+
+
+@pytest.mark.parametrize(
+    "key",
+    ["timeout_seconds", "mutation_timeout_seconds", "mutation_baseline_timeout_seconds"],
+)
+def test_timeout_fields_schema_loader_edges(key) -> None:
+    _schema_validate({"test": {"command": ["pytest"], key: 1}})
+    assert _loader_accepts(json.dumps({"test": {"command": ["pytest"], key: 1}}))
+    for value in (0, -1, True, False, None, 1.5, "600", [], {}):
+        with pytest.raises(jsonschema.ValidationError):
+            _schema_validate({"test": {"command": ["pytest"], key: value}})
+        assert not _loader_accepts(json.dumps({"test": {"command": ["pytest"], key: value}}))
+
+
+def test_mutation_resource_limits_integer_float_loader_split() -> None:
+    for key in (
+        "mutation_max_children",
+        "mutation_memory_limit_mb",
+        "timeout_seconds",
+        "mutation_timeout_seconds",
+        "mutation_baseline_timeout_seconds",
+    ):
+        doc = {"test": {"command": ["pytest"], key: 1.0}}
+        _schema_validate(doc)
+        assert not _loader_accepts(json.dumps(doc))
+
+
+def test_mutation_command_schema_loader_boundaries() -> None:
+    for value in (None, False, {}, 1.0, [], [3], [["pytest"]], [{"a": 1}], "pytest"):
+        doc = {"test": {"command": ["pytest"], "mutation_command": value}}
+        with pytest.raises(jsonschema.ValidationError):
+            _schema_validate(doc)
+        assert not _loader_accepts(json.dumps(doc))
+    newline_doc = {"test": {"command": ["pytest"], "mutation_command": ["pytest", "a\nb"]}}
+    _schema_validate(newline_doc)
+    assert not _loader_accepts(json.dumps(newline_doc))
+    for command in (["echo", "a;rm"], ["unknown-runner"]):
+        doc = {"test": {"command": ["pytest"], "mutation_command": command}}
+        _schema_validate(doc)
+        assert not _loader_accepts(json.dumps(doc))
+
+
+def test_review_policy_schema_loader_matrix() -> None:
+    for value in ("forge", "six-lens", "either"):
+        doc = {"test": {"command": ["pytest"]}, "review_policy": value}
+        _schema_validate(doc)
+        assert _loader_accepts(json.dumps(doc))
+    for value in (None, "", 1, True, [], {}, "FORGE"):
+        doc = {"test": {"command": ["pytest"]}, "review_policy": value}
+        with pytest.raises(jsonschema.ValidationError):
+            _schema_validate(doc)
+        assert not _loader_accepts(json.dumps(doc))
+
+
+def test_integer_float_comment_lists_expected_fields() -> None:
+    expected = (
+        "the test-section integer fields 'timeout_seconds', 'mutation_timeout_seconds', "
+        "'mutation_baseline_timeout_seconds', 'mutation_max_children', and "
+        "'mutation_memory_limit_mb' reject float values in the loader."
+    )
+    assert SCHEMA["$comment"].endswith(expected)
+
+
+def test_gate_schema_has_no_duplicate_keys_and_preserves_comment_rules() -> None:
+    duplicates = []
+
+    def reject_duplicates(pairs):
+        seen = set()
+        result = {}
+        for key, value in pairs:
+            if key in seen:
+                duplicates.append(key)
+            seen.add(key)
+            result[key] = value
+        return result
+
+    schema = json.loads(_SCHEMA_TEXT, object_pairs_hook=reject_duplicates)
+    assert duplicates == []
+    comment = schema["properties"]["test"]["properties"]["mutation_command"]["$comment"]
+    assert "CR and LF" in comment
+    assert "fallback test.command" in comment
+    assert "setup.cfg" in comment
+
+
+def test_mutation_command_safety_errors_are_labeled(tmp_path) -> None:
+    from code_forge.gate_check import KNOWN_RUNNERS, validate_command_safety
+
+    with pytest.raises(ValueError, match="^command\\[0\\] must be a string$"):
+        validate_command_safety([[1]])
+    with pytest.raises(ValueError, match="^command must be a list$"):
+        validate_command_safety(None)
+    for command, expected in (
+        ("pytest -q", "'test.mutation_command' must be a list"),
+        ([], "'test.mutation_command' cannot be empty"),
+        (["python3", 3], "'test.mutation_command' elements must be strings"),
+    ):
+        path = tmp_path / "shape.yaml"
+        path.write_text(
+            json.dumps({"test": {"command": ["pytest"], "mutation_command": command}}),
+            encoding="utf-8",
+        )
+        with pytest.raises(ValueError) as caught:
+            load_gate_config(path)
+        assert str(caught.value) == expected
+    cases = [
+        (
+            ["pytest", "a\rb"],
+            "'test.mutation_command' arguments must not contain newline characters",
+        ),
+        (
+            ["pytest", "a\nb"],
+            "'test.mutation_command' arguments must not contain newline characters",
+        ),
+        (
+            ["unknown-runner"],
+            f"'test.mutation_command': Unknown test runner: unknown-runner (expected one of: {', '.join(sorted(KNOWN_RUNNERS))})",
+        ),
+        (
+            ["pytest", "a;rm"],
+            "'test.mutation_command': Shell metacharacter ';' not allowed in command args",
+        ),
+    ]
+    for command, expected in cases:
+        path = tmp_path / "gate.yaml"
+        path.write_text(
+            json.dumps({"test": {"command": ["pytest"], "mutation_command": command}}),
+            encoding="utf-8",
+        )
+        with pytest.raises(ValueError) as caught:
+            load_gate_config(path)
+        assert str(caught.value) == expected
+
+
+def test_mutation_timeout_seconds_error_message_contract(tmp_path) -> None:
+    cases = [
+        ("mutation_timeout_seconds", "0", "test.mutation_timeout_seconds must be a positive integer"),
+        (
+            "mutation_baseline_timeout_seconds",
+            "false",
+            "'test.mutation_baseline_timeout_seconds' must be positive",
+        ),
+        (
+            "mutation_baseline_timeout_seconds",
+            "0",
+            "'test.mutation_baseline_timeout_seconds' must be positive",
+        ),
+        (
+            "mutation_baseline_timeout_seconds",
+            '"bad"',
+            "'test.mutation_baseline_timeout_seconds' must be an integer",
+        ),
+        ("timeout_seconds", "false", "'test.timeout_seconds' must be positive"),
+        ("timeout_seconds", "null", "'test.timeout_seconds' must be an integer"),
+    ]
+    for key, literal, expected in cases:
+        path = tmp_path / f"{key}.yaml"
+        path.write_text(f"test:\n  command: [pytest]\n  {key}: {literal}\n", encoding="utf-8")
+        with pytest.raises(ValueError) as caught:
+            load_gate_config(path)
+        assert str(caught.value) == expected
+    path = tmp_path / "command-items.yaml"
+    path.write_text(json.dumps({"test": {"command": ["python3", 3]}}), encoding="utf-8")
+    with pytest.raises(ValueError) as caught:
+        load_gate_config(path)
+    assert str(caught.value) == "'test.command' elements must be strings"
 
 
 class TestBaseUrlDescription:

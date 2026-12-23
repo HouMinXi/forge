@@ -4,6 +4,7 @@
 
 import json
 import os
+import subprocess
 import sys
 import tempfile
 from io import StringIO
@@ -14,8 +15,6 @@ import pytest
 import yaml
 
 from code_forge.exit_codes import EXIT_FAIL, EXIT_PASS
-import subprocess
-
 from code_forge.gate_check import (
     compute_baseline_delta,
     fnmatch_to_grep,
@@ -266,7 +265,8 @@ class TestFailureWaiverEvidence:
     @pytest.mark.parametrize("passing", [False, True])
     def test_final_capture_close_error_preserves_runner_outcome(self, tmp_path, monkeypatch, passing):
         import errno
-        from code_forge import gate_check, _gate_pytest
+
+        from code_forge import _gate_pytest, gate_check
 
         original_prepare = gate_check.prepare_pytest_capture
         original_close = os.close
@@ -511,7 +511,7 @@ class TestFailureWaiverEvidence:
         ],
     )
     def test_early_cleanup_identity_preserves_execution(self, tmp_path, monkeypatch, shape, passing):
-        from code_forge import gate_check, _gate_pytest
+        from code_forge import _gate_pytest, gate_check
 
         plugin = """from pathlib import Path
 from types import MethodType
@@ -682,6 +682,7 @@ def pytest_unconfigure(config):
     @pytest.mark.parametrize("success", [False, True])
     def test_public_e2big_fallback_preserves_original_result(self, tmp_path, monkeypatch, success):
         import errno
+
         from code_forge import _gate_pytest
 
         original = _gate_pytest.subprocess.Popen
@@ -1270,6 +1271,25 @@ class TestFailOpenGuard:
             result = run_gate_check(args=None, env={}, cwd=cwd, stdout=StringIO(), stderr=stderr)
             assert result == EXIT_FAIL
 
+    def test_timeout_defaults_to_shared_constant(self, tmp_path, monkeypatch):
+        gate_dir = tmp_path / ".code-forge"
+        gate_dir.mkdir()
+        (gate_dir / "gate.yaml").write_text("test:\n  command: [make]\n", encoding="utf-8")
+        seen = []
+
+        def fake_run(command, **kwargs):
+            if command[:2] == ["git", "diff"]:
+                return subprocess.CompletedProcess(command, 0, stdout=b"change.py\0", stderr=b"")
+            seen.append(kwargs["timeout"])
+            raise subprocess.TimeoutExpired(command, kwargs["timeout"])
+
+        monkeypatch.setattr("code_forge.gate_check.subprocess.run", fake_run)
+        monkeypatch.setattr("code_forge.gate_check.prepare_pytest_capture", lambda *a, **k: None)
+        monkeypatch.setattr("code_forge.mutation_config.DEFAULT_TEST_TIMEOUT", 777)
+        result = run_gate_check(args=None, env={}, cwd=tmp_path, stdout=StringIO(), stderr=StringIO())
+        assert result == EXIT_FAIL
+        assert seen == [777]
+
     def test_never_returns_exit_2(self):
         """Assert return != 2 for all error paths."""
         # This is a meta-test: run_gate_check MUST never return 2
@@ -1400,8 +1420,7 @@ class TestGateCheckIntegration:
     @pytest.fixture(autouse=True)
     def controlled_direct_boundary(self, monkeypatch):
         """Unit policy controls have explicit receipt authority; real runs live above."""
-        from code_forge import _gate_pytest
-        from code_forge import gate_check
+        from code_forge import _gate_pytest, gate_check
 
         def captured(command, **kwargs):
             result = gate_check.subprocess.run(
@@ -2039,6 +2058,62 @@ presubmit:
         m = mock_open(read_data=yaml_content)
         with pytest.raises(ValueError):
             load_gate_config("gate.yaml", fs_open=m)
+
+    def test_mutation_command_not_list_raises(self):
+        yaml_content = """
+test:
+  command: ["python3", "-m", "pytest"]
+  mutation_command: "python3 -m pytest tests/test_six_lens.py"
+"""
+        m = mock_open(read_data=yaml_content)
+        with pytest.raises(ValueError, match="mutation_command.*list"):
+            load_gate_config("gate.yaml", fs_open=m)
+
+    def test_mutation_command_rejects_empty_and_non_string_items(self):
+        for command in ([], ["python3", 3]):
+            yaml_content = yaml.safe_dump(
+                {"test": {"command": ["python3", "-m", "pytest"], "mutation_command": command}}
+            )
+            m = mock_open(read_data=yaml_content)
+            with pytest.raises(ValueError, match="mutation_command"):
+                load_gate_config("gate.yaml", fs_open=m)
+
+    def test_mutation_baseline_timeout_must_be_positive(self):
+        for value in (0, -1, True):
+            yaml_content = yaml.safe_dump(
+                {
+                    "test": {
+                        "command": ["python3", "-m", "pytest"],
+                        "mutation_baseline_timeout_seconds": value,
+                    }
+                }
+            )
+            m = mock_open(read_data=yaml_content)
+            with pytest.raises(
+                ValueError, match="mutation_baseline_timeout_seconds.*(positive|integer)"
+            ):
+                load_gate_config("gate.yaml", fs_open=m)
+
+    def test_mutation_command_uses_command_safety_rules(self):
+        for command in (["echo", "ok"], ["python3", "-m", "pytest", "|", "cat"]):
+            yaml_content = yaml.safe_dump(
+                {"test": {"command": ["python3", "-m", "pytest"], "mutation_command": command}}
+            )
+            m = mock_open(read_data=yaml_content)
+            with pytest.raises(ValueError):
+                load_gate_config("gate.yaml", fs_open=m)
+
+    def test_mutation_command_and_timeout_are_accepted(self):
+        yaml_content = """
+test:
+  command: ["python3", "-m", "pytest"]
+  mutation_command: ["python3", "-m", "pytest", "tests/test_six_lens.py"]
+  mutation_baseline_timeout_seconds: 600
+"""
+        m = mock_open(read_data=yaml_content)
+        config = load_gate_config("gate.yaml", fs_open=m)
+        assert config["test"]["mutation_command"][-1] == "tests/test_six_lens.py"
+        assert config["test"]["mutation_baseline_timeout_seconds"] == 600
 
     def test_on_message_raises(self):
         """gate.yaml with presubmit entry with on='message' raises ValueError."""

@@ -89,6 +89,7 @@ def test_a_failed_run_keeps_the_return_code_and_node(monkeypatch):
 
 def test_supplied_executor_is_used_at_the_physical_guard_site(monkeypatch):
     import subprocess
+
     from code_forge.baseline_guard import _run_baseline_guard
 
     calls = []
@@ -508,9 +509,8 @@ def test_progress_line_counts_as_session_evidence():
 
 def test_crashed_quiet_session_end_to_end_is_not_a_strip_retry(tmp_path):
     """The issue's probe through the real guard and a real pytest child."""
-    import sys
-
     import os
+    import sys
 
     from code_forge.baseline_guard import _run_baseline_guard
 
