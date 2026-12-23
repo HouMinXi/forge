@@ -20,10 +20,14 @@ import hashlib
 import json
 import logging
 import re
+import threading
+import unicodedata
+from collections.abc import Mapping
 from dataclasses import dataclass
 from enum import Enum
 from itertools import combinations
 from pathlib import Path
+from types import MappingProxyType
 
 from .basis import (
     AUTHORITY_DETERMINISTIC_EXECUTED,
@@ -1719,7 +1723,42 @@ def normalize_finding_path(file, known, *, cwd=None):
     return None
 
 
-def finding_excerpt_binding(diff_text, file, line, excerpt, *, cwd=None):
+@dataclass(frozen=True)
+class _FindingDiffIndex:
+    """Only immutable information extracted from a single frozen diff string."""
+
+    paths: Mapping[str, str]
+    post_image: Mapping[str, Mapping[int, str]]
+    hunks: Mapping[str, tuple[tuple[int, int], ...]]
+
+
+class _FindingDiffContext:
+    """Lazily share pure parsing within one adjudication batch, not Git evidence."""
+
+    def __init__(self, diff_text: str):
+        self._diff_text = diff_text
+        self._lock = threading.Lock()
+        self._index: _FindingDiffIndex | None = None
+
+    def index_for(self, diff_text) -> _FindingDiffIndex | None:
+        # Exact builtin string and object identity: do not cache another
+        # repository's diff or compare user-provided objects by equality.
+        if type(diff_text) is not str or diff_text is not self._diff_text:
+            return None
+        with self._lock:
+            if self._index is None:
+                post_image, hunks, _ = _diff_validation_context(diff_text)
+                self._index = _FindingDiffIndex(
+                    MappingProxyType({unicodedata.normalize("NFC", k): k for k in post_image}),
+                    MappingProxyType({k: MappingProxyType(dict(v)) for k, v in post_image.items()}),
+                    MappingProxyType(
+                        {k: tuple((h["start"], h["end"]) for h in spans) for k, spans in hunks.items()}
+                    ),
+                )
+            return self._index
+
+
+def finding_excerpt_binding(diff_text, file, line, excerpt, *, cwd=None, _diff_context=None):
     """Check a finding's own excerpt against the frozen reviewed source.
 
     True: the excerpt quotes contiguous post-image lines of the finding's
@@ -1740,8 +1779,6 @@ def finding_excerpt_binding(diff_text, file, line, excerpt, *, cwd=None):
     keep the older non-blank rule there. Envelope code_excerpts never
     count here.
     """
-    import unicodedata
-
     if not diff_text:
         return None
     if not isinstance(excerpt, str) or not excerpt.strip():
@@ -1757,19 +1794,30 @@ def finding_excerpt_binding(diff_text, file, line, excerpt, *, cwd=None):
     # change during the Git reads. The relative-path fast path needs no
     # filesystem-dependent path selection.
     absolute_path = isinstance(file, str) and file.strip().replace("\\", "/").startswith("/")
-    post_image, hunk_map, _exempt = _diff_validation_context(
-        diff_text, cwd=cwd if absolute_path else None
+    frozen = (
+        _diff_context.index_for(diff_text) if _diff_context is not None and not absolute_path else None
     )
-    if not post_image:
+    if frozen is None:
+        post_image, hunk_map, _exempt = _diff_validation_context(
+            diff_text, cwd=cwd if absolute_path else None
+        )
+        # Preserve the last raw path for each NFC key, just as normalization
+        # of the full enriched maps did. Never select a different spelling's blob.
+        raw_paths = {unicodedata.normalize("NFC", k): k for k in post_image}
+    else:
+        raw_paths = frozen.paths
+    if not raw_paths:
         # A diff with no content hunks has no frozen source to bind to.
         return None
-    # Preserve the last raw path for each NFC key, just as normalization
-    # of the full enriched maps did. Never select a different spelling's blob.
-    raw_paths = {unicodedata.normalize("NFC", k): k for k in post_image}
     path = normalize_finding_path(file, raw_paths, cwd=cwd)
     if path is None:
         return False
     raw_path = raw_paths[path]
+    if frozen is not None:
+        # Enrichment is deliberately fresh and local to this finding. No
+        # borrowed mutable maps, previously read blobs or resolved cwd.
+        post_image = {raw_path: dict(frozen.post_image[raw_path])}
+        hunk_map = {raw_path: [{"start": a, "end": b} for a, b in frozen.hunks[raw_path]]}
     if cwd is not None and not absolute_path:
         _enrich_diff_validation_context(diff_text, cwd, post_image, hunk_map, only_file=raw_path)
     source = post_image[raw_path]

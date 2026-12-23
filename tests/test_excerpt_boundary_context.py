@@ -1101,3 +1101,271 @@ def test_finding_binding_absolute_path_preserves_full_reads_before_root_resoluti
     assert stable_reads == [target_oid, other_oid]
     assert reads == [target_oid, other_oid, "0" * len(other_oid)]
     assert root.resolve() == right
+
+
+def test_finding_diff_index_concurrent_enrichment_rereads_removed_blob(tmp_path, monkeypatch):
+    from collections import Counter
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Barrier, Lock
+
+    from code_forge import git as git_module
+    from code_forge import verify
+
+    git(tmp_path, "init", "-q")
+    text = "first\nsource context\nnew\n"
+    oid = _finding_blob(tmp_path, text)
+    diff = _finding_section("target.py", oid)
+    context = verify._FindingDiffContext(diff)
+    original_parse = verify._diff_validation_context
+    original_read = git_module.read_diff_blob
+    parses = []
+    reads = []
+    lock = Lock()
+    barrier = Barrier(4)
+
+    def parse(*args, **kwargs):
+        with lock:
+            parses.append(args[0])
+        return original_parse(*args, **kwargs)
+
+    def read(oid, cwd):
+        with lock:
+            reads.append(oid)
+        return original_read(oid, cwd)
+
+    def bind(quote):
+        return verify.finding_excerpt_binding(
+            diff, "target.py", 3, quote, cwd=tmp_path, _diff_context=context
+        )
+
+    def concurrent(_):
+        barrier.wait(timeout=5)
+        return bind("source context\nnew")
+
+    monkeypatch.setattr(verify, "_diff_validation_context", parse)
+    monkeypatch.setattr(git_module, "read_diff_blob", read)
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        assert list(pool.map(concurrent, range(4))) == [True] * 4
+    assert parses == [diff]
+    assert Counter(reads) == {oid: 4}
+    frozen = context.index_for(diff)
+    assert frozen.post_image["target.py"] == {3: "new"}
+    with pytest.raises(TypeError):
+        frozen.post_image["target.py"][2] = "injected"
+    with pytest.raises(TypeError):
+        frozen.paths["other.py"] = "target.py"
+    assert frozen.hunks["target.py"] == ((3, 3),)
+    # Source availability can change after the pure parse, even when the
+    # working file would still support the excerpt. Never reuse enrichment.
+    (tmp_path / ".git" / "objects" / oid[:2] / oid[2:]).unlink()
+    (tmp_path / "target.py").write_text(text)
+    assert bind("source context\nnew") is False
+    assert bind("new") is True
+    assert _finding_blob(tmp_path, text) == oid
+    assert bind("source context\nnew") is True
+    assert parses == [diff]
+    assert reads.count(oid) == 7
+    assert frozen.post_image["target.py"] == {3: "new"}
+
+
+def test_finding_diff_index_identity_fallback_and_failed_parse_not_cached(tmp_path, monkeypatch):
+    from code_forge import verify
+
+    git(tmp_path, "init", "-q")
+    oid = _finding_blob(tmp_path, "first\ncontext\nnew\n")
+    diff = _finding_section("target.py", oid)
+    equal = (" " + diff)[1:]
+    assert equal == diff and equal is not diff
+    context = verify._FindingDiffContext(diff)
+    original_parse = verify._diff_validation_context
+    calls = []
+
+    def parse(text, **kwargs):
+        calls.append(text)
+        if len(calls) == 1:
+            raise RuntimeError("synthetic parser failure")
+        return original_parse(text, **kwargs)
+
+    monkeypatch.setattr(verify, "_diff_validation_context", parse)
+    with pytest.raises(RuntimeError, match="synthetic parser failure"):
+        verify.finding_excerpt_binding(diff, "target.py", 3, "new", _diff_context=context)
+    assert verify.finding_excerpt_binding(diff, "target.py", 3, "new", _diff_context=context)
+    assert verify.finding_excerpt_binding(equal, "target.py", 3, "new", _diff_context=context)
+    assert context.index_for(equal) is None
+    assert verify.finding_excerpt_binding(diff, "target.py", 3, "new", _diff_context=context)
+    assert calls == [diff, diff, equal]
+    assert calls[2] is equal
+    malformed = object()
+    with pytest.raises(AttributeError):
+        verify.finding_excerpt_binding(malformed, "target.py", 3, "new", _diff_context=context)
+    assert calls[-1] is malformed
+    assert verify.finding_excerpt_binding(diff, "target.py", 3, "new", _diff_context=context)
+
+
+def test_finding_diff_index_preserves_nfc_duplicate_sections(tmp_path, monkeypatch):
+    from code_forge import git as git_module
+    from code_forge import verify
+
+    git(tmp_path, "init", "-q")
+    nfc, nfd = "caf\u00e9.py", "cafe\u0301.py"
+    first = _finding_blob(tmp_path, "first\nwrong spelling\nnew\n")
+    selected = _finding_blob(tmp_path, "first\nselected spelling\nnew\n")
+    later = _finding_blob(tmp_path, "first\nconflicting context\nnew\n")
+    diff = _finding_section(nfc, first) + _finding_section(nfd, selected) + _finding_section(nfd, later)
+    context = verify._FindingDiffContext(diff)
+    reads = []
+    original = git_module.read_diff_blob
+
+    def read(oid, cwd):
+        reads.append(oid)
+        return original(oid, cwd)
+
+    monkeypatch.setattr(git_module, "read_diff_blob", read)
+    for path, quote, expected in (
+        (nfc, "selected spelling\nnew", True),
+        (nfd, "wrong spelling\nnew", False),
+        (nfc, "conflicting context\nnew", False),
+    ):
+        assert (
+            verify.finding_excerpt_binding(diff, path, 3, quote, cwd=tmp_path, _diff_context=context)
+            is expected
+        )
+    assert reads == [selected, later] * 3
+    assert context.index_for(diff).paths[nfc] == nfd
+
+
+def test_finding_diff_index_keeps_absolute_root_resolution_after_all_git_reads(tmp_path, monkeypatch):
+    from code_forge import git as git_module
+    from code_forge import verify
+
+    left, right = tmp_path / "left", tmp_path / "right"
+    for repo in (left, right):
+        repo.mkdir()
+        git(repo, "init", "-q")
+    root = tmp_path / "root"
+    root.symlink_to(left, target_is_directory=True)
+    target_oid = _finding_blob(left, "first\nsource context\nnew\n")
+    other_oid = _finding_blob(left, "first\nother context\nnew\n")
+    diff = _finding_section("target.py", target_oid) + _finding_section("other.py", other_oid)
+    context = verify._FindingDiffContext(diff)
+    context.index_for(diff)  # warm pure index, which absolute path must bypass
+    reads = []
+    original = git_module.read_diff_blob
+
+    def switch(oid, cwd):
+        reads.append(oid)
+        value = original(oid, cwd)
+        if oid == target_oid:
+            root.unlink()
+            root.symlink_to(right, target_is_directory=True)
+        return value
+
+    monkeypatch.setattr(git_module, "read_diff_blob", switch)
+    assert not verify.finding_excerpt_binding(
+        diff, str(left / "target.py"), 3, "source context\nnew", cwd=root, _diff_context=context
+    )
+    assert reads == [target_oid, other_oid, "0" * len(other_oid)]
+    assert root.resolve() == right
+    assert context.index_for(diff).post_image["other.py"] == {3: "new"}
+
+
+def test_adjudication_diff_index_is_batch_local_and_cross_repo_falls_back(tmp_path, monkeypatch):
+    from threading import Lock
+
+    from code_forge import verify
+    from code_forge.disposition import Disposition
+    from code_forge.falsify import Falsifier
+    from code_forge.l1_adjudication import adjudicate_candidates
+    from code_forge.state import StateFinding
+
+    git(tmp_path, "init", "-q")
+    oid = _finding_blob(tmp_path, "first\ncontext\nnew\n")
+    diff = _finding_section("target.py", oid)
+    distinct_equal = (" " + diff)[1:]
+    other_root = tmp_path / "other-repo"
+    other_root.mkdir()
+    git(other_root, "init", "-q")
+    other_oid = _finding_blob(other_root, "first\nother context\nnew\n")
+    different = _finding_section("other.py", other_oid)
+    assert distinct_equal == diff and distinct_equal is not diff
+    calls = []
+    lock = Lock()
+    original = verify._diff_validation_context
+
+    def observe(text, **kwargs):
+        with lock:
+            calls.append(text)
+        return original(text, **kwargs)
+
+    class Confirm(Falsifier):
+        def falsify(self, finding):
+            return Disposition.CONFIRMED
+
+        def evidence_scope(self, finding):
+            if finding.id == "equal":
+                return distinct_equal, "target.py", tmp_path
+            if finding.id == "cross":
+                return different, "other.py", other_root
+            if finding.id == "missing-cross":
+                # Same pure diff object, but the owning repository does
+                # not have its blob. No earlier enrichment may follow it.
+                return diff, "target.py", other_root
+            return None
+
+    def run_batch():
+        candidates = [
+            StateFinding(
+                id=name,
+                fingerprint=name,
+                source="L1",
+                disposition=Disposition.UNCERTAIN,
+                file="target.py",
+                line_range=[3, 3],
+                description="fixture",
+                excerpt=quote,
+            )
+            for name, quote in (
+                ("first", "context\nnew"),
+                ("second", "new"),
+                ("wrong", "invented"),
+                ("equal", "new"),
+                ("cross", "other context\nnew"),
+                ("missing-cross", "context\nnew"),
+                ("blocked", "new"),
+            )
+        ]
+        infra = []
+        batch = adjudicate_candidates(
+            candidates,
+            Confirm(),
+            review_diff=diff,
+            cwd=tmp_path,
+            workers=4,
+            protocol_findings=[],
+            failed_findings=[],
+            infra_errors=infra,
+            context_blocked_ids={"blocked"},
+        )
+        assert batch.findings == candidates
+        assert [f.disposition for f in batch.findings] == [
+            Disposition.CONFIRMED,
+            Disposition.CONFIRMED,
+            Disposition.UNCERTAIN,
+            Disposition.CONFIRMED,
+            Disposition.CONFIRMED,
+            Disposition.UNCERTAIN,
+            Disposition.UNCERTAIN,
+        ]
+        assert sorted(batch.evidence_incomplete) == ["missing-cross", "wrong"]
+        assert len(infra) == 2 and all(
+            any(name in error for error in infra) for name in ("wrong", "missing-cross")
+        )
+
+    monkeypatch.setattr(verify, "_diff_validation_context", observe)
+    for _ in range(2):
+        run_batch()
+        assert sum(text is diff for text in calls) == 1
+        assert sum(text is distinct_equal for text in calls) == 1
+        assert sum(text is different for text in calls) == 1
+        assert len(calls) == 3
+        calls.clear()
