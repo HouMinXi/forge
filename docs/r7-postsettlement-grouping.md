@@ -1,0 +1,91 @@
+# Explicit R7 post-settlement display grouping
+
+This standalone offline consumer accepts compatible externally produced,
+completed numbered pilot receipts. This change does **not** add a producer,
+wire receipt collection, pilot route, or ordinary review integration. The
+synthetic contract tests are runnable without any producer. It is not a
+production verdict, model inference, or review credit. First
+independently verify the immutable receipt (including its original audit
+seal). Supply the verified SHA-256, not a checksum returned by the model.
+
+```bash
+python -m code_forge.r7_postsettlement receipt.json \
+  --receipt-sha256 <verified-receipt-sha256>
+```
+
+Without a separately reviewed attestation all native findings remain
+individual, even if they share an anchor or description. To group only
+confirmed findings whose **same cause, failure condition and repair obligation**
+have been independently checked, the operator prepares an explicit mapping:
+
+```json
+{
+  "schema": "r7-postsettlement-attestation-v1",
+  "receipt_sha256": "<verified-receipt-sha256>",
+  "reviewer": "<independent review identifier>",
+  "members": [
+    {
+      "finding_id": "<exact native finding identity>",
+      "root_identity": "<reviewed root identity>",
+      "failure_condition": "<reviewed condition>",
+      "repair_obligation": "<reviewed obligation>",
+      "proof_sha256": "<reference to independently verified proof>"
+    }
+  ]
+}
+```
+
+Repeat the member object for other verified equivalent findings; different
+conditions/obligations must have distinct exact values. The independent
+operator must verify the proof and review the mapping, then seal the exact
+mapping bytes separately.
+
+```bash
+python -m code_forge.r7_postsettlement receipt.json \
+  --receipt-sha256 <verified-receipt-sha256> \
+  --attestation attest.json --attestation-sha256 <verified-attestation-sha256>
+```
+
+A digest pins bytes, not a claim's correctness or reviewer's identity.
+The tool does not verify the external proof assertions; it is a trusted
+operator projection, not an automated semantic deduplicator. Do not pass
+untrusted model-generated attestations. It refuses mismatched receipt/map
+digests, duplicate/malformed memberships, unbound or uncertain members,
+and incomplete binding envelopes. A separately retained original receipt
+is required to inspect original evidence or dispositions. The output is
+JSON only, containing every native finding ID and all known original slot
+references, response and slot hashes, work identities and original native
+dispositions. Original verdict and no-credit status are unchanged.
+
+
+Host INFRA diagnostic findings are never candidate groups or eligible
+attestation members. They remain separate occurrences, including repeated
+IDs, in original native index order; each has its source, disposition,
+fingerprint and canonical original-record digest. Native finding count
+still includes diagnostics; display counts do not. The complete receipt
+remains the source of every occurrence, including its original details.
+Missing numbered binding (even if INFRA diagnostics exist) refuses the
+entire projection; it is not interpreted as an empty group.
+
+## Reproduce the consumer contract
+
+Run the synthetic fixture suite, including the actual CLI entrypoint:
+
+    python -m pytest -q tests/test_r7_postsettlement.py
+
+A compatible receipt identifies its numbered arm, completed wire status,
+no-credit status, native terminal/verdict/findings, and every response slot
+under numbered.role_requests[].binding, including the originating attempt ID.
+Bound slots identify the exact native finding and work identity; unbound slots
+remain unbound. A compatible receipt must already be independently verified.
+The optional numbered.candidate_adjudication list has rows carrying
+receipt_sha256, finding_id, work_identity, native_disposition, slots, and
+producer wire_evidence_valid. A claimed valid wire receipt also references
+actual_body_sha256, attempt_id, response_sha256, artifact_id and corroborating
+entered_requests/adopted_wire_responses/physical_scopes in the same export.
+Each row's digest covers canonical sorted JSON excluding receipt_sha256.
+The consumer checks consistency against the original binding, disposition,
+and completed/nonpartial wire records. Missing older fields are reported
+as unknown. Consistent claims do not establish independent transmission,
+semantic truth, a base span read, or repair preservation. No credit is
+awarded; a trusted operator still owns independent proof verification.
