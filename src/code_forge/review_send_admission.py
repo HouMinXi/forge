@@ -143,6 +143,8 @@ def _encoded_cost(request, max_bytes):
         raise _denied("invalid encoded request") from None
     if type(body) is not dict:
         raise _denied("invalid encoded request")
+    if "n" in body and (type(body["n"]) is not int or body["n"] != 1):
+        raise _denied("OpenAI n must be omitted or integer 1")
     caps = [body[key] for key in ("max_tokens", "max_completion_tokens") if key in body]
     if len(caps) != 1 or type(caps[0]) is not int or caps[0] <= 0:
         raise _denied("one explicit positive output cap required")

@@ -127,6 +127,8 @@ def audit_round(
             issues.append("binding does not preserve original slots")
             incomplete = True
         if batch.error is not None:
+            if not observed.incomplete:
+                issues.append("binding error not recorded incomplete")
             incomplete = True
         seen: set[int] = set()
         for item in observed.slots:

@@ -133,6 +133,24 @@ def test_failed_envelope_not_zero():
     assert not audit_round(None, None, replace(record, clean_after=1, incomplete=True)).consistent
 
 
+def test_binding_error_requires_incomplete_and_blocks_new_credit():
+    env, _, record = fixture([])
+    batch = bind(env, VisibleManifest("r1", "b" * 64, ()))
+    assert batch.error == "request body digest mismatch"
+
+    complete = audit_round(env, batch, record)
+    assert not complete.reported_new_credit
+    assert not complete.consistent
+    assert "binding error not recorded incomplete" in complete.issues
+
+    incomplete = audit_round(env, batch, replace(record, incomplete=True))
+    assert incomplete.consistent
+
+    credit = audit_round(env, batch, replace(record, clean_after=1, incomplete=True))
+    assert not credit.consistent
+    assert "new clean credit unsupported by recorded evidence" in credit.issues
+
+
 def test_repeated_replay_does_not_change_credit_or_origin():
     _, _, record = fixture([])
     settled = replace(record, clean_after=1)
