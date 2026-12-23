@@ -19,7 +19,13 @@ from pathlib import Path
 from typing import IO, Callable, Mapping, NamedTuple, Optional
 
 from .exit_codes import EXIT_FAIL, EXIT_PASS
-from .gate_check import load_gate_config
+from .gate_check import (
+    InvalidMutationTestConfig,
+    InvalidPresubmitConfig,
+    InvalidTestConfig,
+    load_gate_config,
+)
+from .review_policy import InvalidReviewPolicy, review_policy_from_config, validate_review_policy
 
 
 def resolve_hooks_dir(
@@ -438,12 +444,65 @@ def _build_review_block(forge_invocation: str) -> str:
     return result
 
 
+def _verify_attempt(
+    command: str,
+    indent: str,
+    *,
+    output_var: str = "VERIFY_OUT",
+    on_failure: str | None = None,
+) -> str:
+    """Build one verify command block that replays failure output."""
+    body = on_failure
+    if body is None:
+        body = f'{indent}    echo "${output_var}" >&2\n{indent}    exit 1\n'
+    return f"{indent}{output_var}=$({command}) || {{\n{body}{indent}}}\n"
+
+
+def _build_attestation_block(forge_command: str, review_policy: str) -> str:
+    """Build the receipt attestation block for one review policy."""
+    forge_verify = f"{forge_command} verify --head INDEX 2>&1"
+    six_lens_verify = f"{forge_command} verify --six-lens --head INDEX 2>&1"
+    if review_policy == "forge":
+        return (
+            "# code-forge receipt attestation check"
+            " (skipped for declared-class commits)\n"
+            'if [ -z "$_FORGE_DECLARED" ]; then\n' + _verify_attempt(forge_verify, "    ") + "fi\n\n"
+        )
+    if review_policy == "six-lens":
+        return (
+            "# code-forge six-lens attestation check"
+            " (skipped for declared-class commits)\n"
+            'if [ -z "$_FORGE_DECLARED" ]; then\n' + _verify_attempt(six_lens_verify, "    ") + "fi\n\n"
+        )
+    inner_failure = (
+        '            echo "$SIX_LENS_OUT" >&2\n            echo "$VERIFY_OUT" >&2\n            exit 1\n'
+    )
+    fallback = (
+        _verify_attempt(forge_verify, "        ", on_failure=inner_failure)
+        + "        _FORGE_SIX_LENS_FALLBACK=1\n"
+    )
+    return (
+        "# code-forge six-lens attestation with full Forge fallback"
+        " (skipped for declared-class commits)\n"
+        "_FORGE_SIX_LENS_FALLBACK=\n"
+        'if [ -z "$_FORGE_DECLARED" ]; then\n'
+        + _verify_attempt(
+            six_lens_verify,
+            "    ",
+            output_var="SIX_LENS_OUT",
+            on_failure=fallback,
+        )
+        + "fi\n\n"
+    )
+
+
 def generate_hook_content(
     forge_invocation: str,
     chain_path: Path | None,
     presubmit_entries: list[dict] | None = None,
     non_ascii_mode: str = "ai-smell",
     planning_leak_guard: bool = False,
+    review_policy: str = "forge",
 ) -> str:
     """Generate pre-commit hook shell script content.
 
@@ -453,7 +512,9 @@ def generate_hook_content(
       1.  carveout block           -- non-code commits exit 0 here
       2.  declared-class block     -- FORGE_COMMIT_CLASS=docs|config|chore|wip
                                       marks _FORGE_DECLARED
-      3.  attestation              -- code-forge verify, skipped for declared
+      3.  attestation              -- per review_policy: verify receipts, the
+                                      six-lens credential, or six-lens with
+                                      full Forge fallback; skipped for declared
                                       commits (output captured, shown on failure)
       4.  built-in staged-diff     -- non-ASCII + AI-vocab on staged diff;
                                       ALSO runs for declared commits
@@ -463,7 +524,8 @@ def generate_hook_content(
                                       including declared commits
       7.  declared-class exit      -- declared commits exit 0 here: no LLM
                                       review, no chain, no gate-check
-      8.  LLM review               -- code-forge review (graceful degradation)
+      8.  LLM review               -- code-forge review for forge, or for the
+                                      either fallback; skipped when six-lens passes
       9.  chain call               -- existing hook (if chaining)
      10.  gate-check               -- R1 test gate
      11.  staged identity          -- reject changes to the checked candidate
@@ -474,13 +536,16 @@ def generate_hook_content(
         presubmit_entries: validated presubmit entry dicts from gate.yaml, or None
         non_ascii_mode: "ai-smell" (default) or "strict"
         planning_leak_guard: if True, emit planning-leak guard before carveout
+        review_policy: "forge" (default), "six-lens", or "either"
 
     Returns:
         Shell script content as string
 
     Raises:
-        ValueError: if any presubmit entry has an unexpected 'on' value
+        ValueError: if review_policy is invalid or a presubmit entry has an
+            unexpected 'on' value
     """
+    review_policy = validate_review_policy(review_policy)
     # 0a. .git jurisdiction check -- non-git dirs silently skip
     git_check_block = (
         "# .git jurisdiction check: silently skip in non-git directories\n"
@@ -544,17 +609,7 @@ def generate_hook_content(
         "\n"
     )
     forge_command = forge_invocation.rsplit(" gate-check", 1)[0]
-    attestation_block = (
-        "# code-forge receipt attestation check"
-        " (skipped for declared-class commits)\n"
-        'if [ -z "$_FORGE_DECLARED" ]; then\n'
-        f"    VERIFY_OUT=$({forge_command} verify --head INDEX 2>&1) || {{\n"
-        '        echo "$VERIFY_OUT" >&2\n'
-        "        exit 1\n"
-        "    }\n"
-        "fi\n"
-        "\n"
-    )
+    attestation_block = _build_attestation_block(forge_command, review_policy)
     d12_block = _build_d12_precommit_block(non_ascii_mode)
 
     effective_entries = presubmit_entries if presubmit_entries else []
@@ -573,7 +628,16 @@ def generate_hook_content(
     )
     gate_block = f"{forge_invocation} || exit $?\n_forge_check_staged_identity\n"
 
-    review_block = _build_review_block(forge_invocation)
+    if review_policy == "forge":
+        review_block = _build_review_block(forge_invocation)
+    elif review_policy == "six-lens":
+        review_block = ""
+    else:
+        review_block = (
+            'if [ -n "$_FORGE_SIX_LENS_FALLBACK" ]; then\n'
+            + _build_review_block(forge_invocation)
+            + "fi\n"
+        )
 
     if chain_path is not None:
         return (
@@ -659,11 +723,11 @@ def generate_commit_msg_hook_content(
 
 
 class HookInputs(NamedTuple):
-    """Everything the hook generators read besides the chain path.
+    """Public four-field installation inputs for hook generation.
 
-    Assembled once so install-hooks and any consumer that needs to know
-    what the hook SHOULD look like read the same inputs. A new generator
-    input added here reaches both callers instead of only the installer.
+    Kept as a stable tuple for existing callers. review_policy is read
+    separately through _collect_hook_config so this public shape stays
+    compatible.
     """
 
     forge_invocation: str
@@ -676,27 +740,39 @@ class _HookConfig(NamedTuple):
     presubmit_entries: list[dict] | None
     non_ascii_mode: str
     planning_leak_guard: bool
+    review_policy: str
 
 
 def _collect_hook_config(cwd: Path) -> _HookConfig:
     """Read configuration before any executable resolution, as installation does."""
     presubmit_entries = None
     non_ascii_mode = "ai-smell"
+    review_policy = "forge"
     try:
         gate_config = load_gate_config(cwd / ".code-forge" / "gate.yaml")
         non_ascii_mode = gate_config.get("non_ascii", "ai-smell")
+        review_policy = review_policy_from_config(gate_config)
         if "presubmit" in gate_config:
             presubmit_entries = gate_config["presubmit"]
     except FileNotFoundError:
         pass
 
     is_forge_repo = (cwd / "src" / "code_forge" / "__init__.py").is_file()
-    return _HookConfig(presubmit_entries, non_ascii_mode, is_forge_repo)
+    return _HookConfig(presubmit_entries, non_ascii_mode, is_forge_repo, review_policy)
 
 
 def collect_hook_inputs(cwd: Path) -> HookInputs:
-    """Read configuration and then resolve the installation's invocation."""
+    """Read configuration and then resolve the installation's invocation.
+
+    This public four-field compatibility entry only supports the default
+    forge policy. Use run_install_hooks for policy-aware installation.
+    """
     config = _collect_hook_config(cwd)
+    if config.review_policy != "forge":
+        raise ValueError(
+            "collect_hook_inputs only supports the default forge review_policy; "
+            "use run_install_hooks for policy-aware hook installation"
+        )
     return HookInputs(
         forge_invocation=resolve_forge_path(),
         presubmit_entries=config.presubmit_entries,
@@ -884,31 +960,60 @@ def run_install_hooks(
                 "code-forge hook will chain after existing hooks."
             )
 
-        # Step d: resolve code-forge path, gate.yaml presubmit/non_ascii
-        # config, and forge-repo detection
+        # Step d: resolve code-forge path, gate.yaml presubmit/non_ascii/review
+        # policy config, and forge-repo detection
         try:
-            hook_inputs = collect_hook_inputs(cwd)
+            config = _collect_hook_config(cwd)
+            forge_invocation = resolve_forge_path()
         except ValueError as e:
-            # Malformed presubmit config: fail-closed.
-            # Silently proceeding would generate a hook that omits configured
-            # linters, which is worse than blocking install.
-            print(
-                "code-forge: error: gate.yaml presubmit config invalid: %s" % e,
-                file=stderr,
-            )
+            # Malformed gate config: fail-closed. Silently proceeding would
+            # generate a hook that omits configured linters or policy.
+            if isinstance(e, InvalidReviewPolicy):
+                print(
+                    "code-forge: error: gate.yaml review_policy invalid: %s" % e,
+                    file=stderr,
+                )
+            elif isinstance(e, InvalidMutationTestConfig):
+                print(
+                    "code-forge: error: gate.yaml mutation test config invalid: %s" % e,
+                    file=stderr,
+                )
+            elif isinstance(e, InvalidTestConfig):
+                print(
+                    "code-forge: error: gate.yaml test config invalid: %s" % e,
+                    file=stderr,
+                )
+            elif isinstance(e, InvalidPresubmitConfig):
+                print(
+                    "code-forge: error: gate.yaml presubmit config invalid: %s" % e,
+                    file=stderr,
+                )
+            else:
+                print(
+                    "code-forge: error: gate.yaml config invalid: %s" % e,
+                    file=stderr,
+                )
             return EXIT_FAIL
-        non_ascii_mode = hook_inputs.non_ascii_mode
+        non_ascii_mode = config.non_ascii_mode
+        if config.review_policy != "forge":
+            if not getattr(args, "quiet", False):
+                print(
+                    "code-forge: installing review_policy=%s from %s"
+                    % (config.review_policy, cwd / ".code-forge" / "gate.yaml"),
+                    file=stderr,
+                )
 
         # Plan both upgrades before writing either hook. An ambiguous
         # commit-msg chain must not leave pre-commit partially upgraded.
         pre_commit = _plan_hook_upgrade(hooks_dir, "pre-commit")
         commit_msg = _plan_hook_upgrade(hooks_dir, "commit-msg")
         hook_content = generate_hook_content(
-            hook_inputs.forge_invocation,
+            forge_invocation,
             pre_commit.chain,
-            presubmit_entries=hook_inputs.presubmit_entries,
+            presubmit_entries=config.presubmit_entries,
             non_ascii_mode=non_ascii_mode,
-            planning_leak_guard=hook_inputs.planning_leak_guard,
+            planning_leak_guard=config.planning_leak_guard,
+            review_policy=config.review_policy,
         )
         commit_msg_content = generate_commit_msg_hook_content(
             commit_msg.chain, non_ascii_mode=non_ascii_mode
@@ -928,11 +1033,24 @@ def run_install_hooks(
             plan.path.write_text(content, encoding="utf-8")
             plan.path.chmod(0o755)  # noqa: S103 -- Git hooks must be executable by their users.
             info("code-forge: %s hook installed at %s" % (plan.path.name, plan.path))
-        info(
-            "code-forge: code commits now require a passing review. "
-            "Run 'code-forge review' on staged changes before your "
-            "first commit."
-        )
+        if config.review_policy == "forge":
+            info(
+                "code-forge: code commits now require a passing review. "
+                "Run 'code-forge review' on staged changes before your "
+                "first commit."
+            )
+        elif config.review_policy == "six-lens":
+            info(
+                "code-forge: code commits now require a passing six-lens credential. "
+                "Run 'code-forge verify --six-lens --head INDEX' on staged changes "
+                "before your first commit."
+            )
+        else:
+            info(
+                "code-forge: code commits now require a passing six-lens credential "
+                "or a full Forge review. Run 'code-forge verify --six-lens --head INDEX' "
+                "or 'code-forge review' on staged changes before your first commit."
+            )
 
         # Register check_worktree.sh in .claude/settings.local.json so Claude
         # Code's Edit|Write PreToolUse hook chain blocks direct main-tree edits.

@@ -201,6 +201,85 @@ def test_capture_binding_fails_closed_missing_also_copy(tmp_path: Path) -> None:
         assert capture_l2_snapshot_binding(sm) is None
 
 
+def test_capture_binding_probes_venv_with_mutation_command(tmp_path: Path) -> None:
+    mutation_cmd = ["python3", "-m", "venv", "/mutation-target"]
+    repo, _ = _init_repo(
+        tmp_path,
+        gate_cfg={
+            "test": {
+                "command": ["python3", "-m", "venv", "/full-test-target"],
+                "mutation_command": mutation_cmd,
+            }
+        },
+    )
+    sm = _make_sm(repo, enable_reuse=True)
+    seen = []
+    with (
+        patch("code_forge.l2_snapshot_reuse._system_runtime_binds", return_value=["/usr"]),
+        patch("code_forge.l2_snapshot_reuse._worktree_manifest_digest", return_value=("digest", 1)),
+        patch(
+            "code_forge.l2_snapshot_reuse.isolated_target_venv",
+            side_effect=lambda command: seen.append(command) or None,
+        ),
+    ):
+        assert capture_l2_snapshot_binding(sm) is None
+    assert seen == [mutation_cmd]
+
+
+def test_capture_binding_digest_binds_mutation_command(tmp_path: Path) -> None:
+    repo, _ = _init_repo(
+        tmp_path,
+        gate_cfg={"test": {"command": ["python3", "-m", "pytest"]}},
+    )
+    sm = _make_sm(repo, enable_reuse=True)
+    configs = [
+        {
+            "test": {
+                "command": ["python3", "-m", "pytest"],
+                "mutation_command": ["python3", "-m", "pytest", "test_a.py"],
+            }
+        },
+        {
+            "test": {
+                "command": ["python3", "-m", "pytest"],
+                "mutation_command": ["python3", "-m", "pytest", "test_b.py"],
+            }
+        },
+    ]
+    with (
+        patch.object(sm, "_load_trusted_gate_config", side_effect=configs),
+        patch("code_forge.l2_snapshot_reuse._system_runtime_binds", return_value=["/usr"]),
+        patch("code_forge.l2_snapshot_reuse._worktree_manifest_digest", return_value=("digest", 1)),
+        patch("code_forge.l2_snapshot_reuse.isolated_target_venv", return_value=str(tmp_path)),
+        patch(
+            "code_forge.l2_snapshot_reuse.capture_runtime_env_binding",
+            return_value={"digest": "runtime"},
+        ),
+        patch("code_forge.l2_snapshot_reuse._fingerprint_system_runtime", return_value="system"),
+    ):
+        first = capture_l2_snapshot_binding(sm)
+        second = capture_l2_snapshot_binding(sm)
+    assert first is not None and second is not None
+    assert (
+        first["components"]["effective_trusted_test_config"]
+        != second["components"]["effective_trusted_test_config"]
+    )
+    assert first["snapshot_digest"] != second["snapshot_digest"]
+
+
+@pytest.mark.parametrize("section", [{}, []], ids=["empty", "non-mapping"])
+def test_capture_binding_without_any_command_fails_closed(tmp_path: Path, section) -> None:
+    repo, _ = _init_repo(tmp_path, gate_cfg={"test": {"command": ["pytest", "-q"]}})
+    sm = _make_sm(repo, enable_reuse=True)
+    with (
+        patch.object(sm, "_load_trusted_gate_config", return_value={"test": section}),
+        patch.object(sm, "_trusted_mutation_globs", return_value=(None, None)),
+        patch("code_forge.l2_snapshot_reuse._system_runtime_binds", return_value=["/usr"]),
+        patch("code_forge.l2_snapshot_reuse._worktree_manifest_digest", return_value=("digest", 1)),
+    ):
+        assert capture_l2_snapshot_binding(sm) is None
+
+
 def test_run_l2_phase_fail_closed_falls_back_when_binding_none(tmp_path: Path) -> None:
     repo, _ = _init_repo(tmp_path, gate_cfg={"test": {"command": ["pytest", "-q"]}})
     calls: list[int] = []

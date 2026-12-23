@@ -12,8 +12,8 @@ import subprocess
 
 from code_forge._gate_pytest import child_sigint_options
 from code_forge.disposition import Disposition
+from code_forge.mutation_config import DEFAULT_TEST_TIMEOUT
 from code_forge.state import StateFinding
-
 
 # Flake-detection runs per baseline guard, each bounded by test.timeout_seconds.
 BASELINE_MAX_RUNS = 3
@@ -343,7 +343,7 @@ def _run_baseline_guard(
     repo_root: str,
     *,
     allow_strip_retry: bool,
-    timeout: int = 120,
+    timeout: int = DEFAULT_TEST_TIMEOUT,
     run_command=None,
     retry_cause: list[str] | None = None,
     first_attempt: str | None = None,

@@ -159,8 +159,8 @@ code-forge install-hooks
 **What this means for your workflow:**
 
 - **Code commits** (`.py`, `.go`, `.rs`, etc.) require a passing review first.
-  The hook runs `code-forge verify --head INDEX` to check the review receipts
-  for the staged diff. The hook blocks the commit if the receipts are missing.
+  By default, `code-forge verify --head INDEX` blocks a commit without valid
+  Forge receipts. A repository can also accept [six independent reports](docs/configuration.md#commit-review-policy).
 - **Doc/config commits** (`.md`, `.yaml`, `.toml`, `LICENSE`, etc.) skip the
   gate automatically -- no review or `--no-verify` needed.
 
@@ -169,6 +169,8 @@ that require mutation testing. Alternatively, set `FORGE_TEST_CONFIG_ROOT`
 to a trusted configuration directory outside the repository.
 
 ### 5. Commit with the gate active
+
+For the default `forge` policy:
 
 ```bash
 # 1. Stage your changes
@@ -643,13 +645,42 @@ For running this gate in CI rather than as a local hook, see
      timeout_seconds: 900
    ```
 
-   `timeout_seconds` also bounds the mutation baseline run. In CI mode a
-   baseline that exceeds it means no mutation evidence, so the review FAILs
-   with `CI: mutation not measured: baseline tests timed out after Ns`
+   By default, `timeout_seconds` also bounds each mutation baseline attempt;
+   set `mutation_baseline_timeout_seconds` to give mutation its own limit. In
+   CI mode a baseline that exceeds its limit means no mutation evidence, so the
+   review FAILs with `CI: mutation not measured: baseline tests timed out after Ns`
    (`LOCAL` mode records a dismissed skip instead).
 
-   `command[0]` must be a known runner (`python3`, `python`, `pytest`, `cargo`,
-   `go`, `make`, `npm`, `npx`, `node`); no shell metacharacters are allowed.
+   For `gate-check`, `command[0]` must be a known runner (`python3`, `python`,
+   `pytest`, `cargo`, `go`, `make`, `npm`, `npx`, `node`); no shell
+   metacharacters are allowed. Other consumers preserve the existing command
+   behavior.
+
+   `mutation_command` is optional and defaults to `command`. It selects the
+   tests used for mutation baseline and execution across `mutation-check`,
+   staged INDEX checks, LOCAL L2 and CI review (inline and detached), so a
+   large repository can keep the full `command` for `gate-check` while
+   measuring only the tests that cover the staged change. An explicit
+   `mutation_command` uses the runner whitelist and shell-metacharacter rules;
+   it is validated when `gate.yaml` is loaded, before any mutation entry point
+   runs. `command` list shape is checked at load time, and its runner whitelist
+   and shell metacharacters when `gate-check` executes it. Fallback keeps the
+   existing `command` runner behavior; as a config-file guard, values written
+   into the temporary mutmut `setup.cfg` (including fallback `command` arguments
+   and `also_copy`) are rejected when that file is written if they contain CR or
+   LF characters. Explicit `mutation_command` arguments with CR or LF are
+   rejected earlier when `gate.yaml` is loaded.
+   `mutation_baseline_timeout_seconds` defaults to `timeout_seconds` and bounds
+   each mutation baseline attempt; `mutation_timeout_seconds` defaults to 600
+   and bounds the mutation run itself.
+
+   By default, code commits require Forge review receipts. To accept an
+   independent six-lens review instead, set the top-level `review_policy`
+   to `six-lens` (only these reports) or `either` (try these reports first,
+   then Forge). A valid set of six reports replaces both the receipt check
+   and the automatic model review, not the tests. Read the
+   [unsigned evidence format and trust limits](docs/configuration.md#commit-review-policy)
+   before enabling it.
 
 2. Install the hook:
 
@@ -657,7 +688,7 @@ For running this gate in CI rather than as a local hook, see
    code-forge install-hooks
    ```
 
-   The hook verifies receipts against the staged changes. For staged Python
+   The hook checks the selected evidence against the staged changes. For staged Python
    changes covered by the mutation policy, it runs `mutmut` on a temporary copy
    of the Git index. It stops the commit if a mutant survives without an accepted
    disposition or if the measurement cannot finish. The later `gate-check`
@@ -683,7 +714,8 @@ For running this gate in CI rather than as a local hook, see
    exec code-forge gate-check
    ```
 
-   This example runs only these three commands. Nothing runs after `exec`.
+   This example uses Forge receipts, not the generated hook's `review_policy`.
+   It runs only these three commands. Nothing runs after `exec`.
    Keep `HEAD` and the index unchanged throughout. The generated hook also
    checks for changes to the commit candidate during the run.
 

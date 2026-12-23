@@ -22,7 +22,6 @@ from code_forge.receipt import write_receipts
 from code_forge.source import compute_source_hash
 from code_forge.state import StateFinding
 
-
 STAGED_SOURCE = b"def add_one(x):\n    return x + 7\n"
 STAGED_TEST = b"from calc import add_one\n\n\ndef test_step():\n    assert add_one(2) == 9\n"
 WEAK_TEST = b"from calc import add_one\n\n\ndef test_step():\n    assert isinstance(add_one(2), int)\n"
@@ -106,6 +105,66 @@ def test_runs_from_staged_blobs_and_uses_the_baseline_policy(staged, tmp_path, m
     assert alternate.read_bytes() == original
     assert git(staged, "show", ":src/calc.py") == STAGED_SOURCE
     assert (staged / "tests/test_calc.py").read_bytes() == UNSTAGED_TEST
+
+
+def test_staged_index_uses_the_diff_scoped_command_and_baseline_timeout(staged, tmp_path, monkeypatch):
+    policy = tmp_path / "policy"
+    (policy / ".code-forge").mkdir(parents=True)
+    (policy / ".code-forge/gate.yaml").write_text(
+        'test:\n  command: ["false"]\n'
+        "  timeout_seconds: 2400\n"
+        '  mutation_command: ["python3", "-m", "pytest", "tests/test_calc.py", "-q"]\n'
+        "  mutation_baseline_timeout_seconds: 600\n"
+    )
+    monkeypatch.setenv("FORGE_TEST_CONFIG_ROOT", str(policy))
+    seen = []
+
+    def run(diff_files, baseline_cmd, *, cwd, _evidence, **kwargs):
+        seen.append((baseline_cmd, kwargs["baseline_timeout"]))
+        assert diff_files == ["src/calc.py"]
+        assert (cwd / "src/calc.py").read_bytes() == STAGED_SOURCE
+        measured(_evidence)
+        return [], []
+
+    monkeypatch.setattr(mutation, "run_mutation", run)
+    assert invoke_staged(monkeypatch) == EXIT_PASS
+    assert seen == [(["python3", "-m", "pytest", "tests/test_calc.py", "-q"], 600)]
+
+
+@pytest.mark.parametrize(
+    ("extra", "expected"),
+    [
+        pytest.param(
+            '  mutation_command: ["python3", "-m", "pytest", "tests/test_calc.py", "-q"]\n',
+            (["python3", "-m", "pytest", "tests/test_calc.py", "-q"], 2400),
+            id="command-only",
+        ),
+        pytest.param(
+            "  mutation_baseline_timeout_seconds: 600\n",
+            (["python3", "-m", "pytest", "-q"], 600),
+            id="timeout-only",
+        ),
+    ],
+)
+def test_staged_index_mutation_command_and_timeout_have_independent_defaults(
+    staged, tmp_path, monkeypatch, extra, expected
+):
+    policy = tmp_path / "policy"
+    (policy / ".code-forge").mkdir(parents=True)
+    (policy / ".code-forge/gate.yaml").write_text(
+        'test:\n  command: ["python3", "-m", "pytest", "-q"]\n  timeout_seconds: 2400\n' + extra
+    )
+    monkeypatch.setenv("FORGE_TEST_CONFIG_ROOT", str(policy))
+    seen = []
+
+    def run(diff_files, baseline_cmd, *, cwd, _evidence, **kwargs):
+        seen.append((baseline_cmd, kwargs["baseline_timeout"]))
+        measured(_evidence)
+        return [], []
+
+    monkeypatch.setattr(mutation, "run_mutation", run)
+    assert invoke_staged(monkeypatch) == EXIT_PASS
+    assert seen == [expected]
 
 
 @pytest.mark.parametrize("already_committed", [False, True])
@@ -485,4 +544,26 @@ def test_trusted_gate_test_section_without_a_command_is_a_refusal(staged, monkey
     monkeypatch.chdir(staged)
 
     with pytest.raises(StagedMutationError):
+        measure_index(staged, config_root=None, timeout=60)
+
+
+def test_staged_newline_config_sink_error_is_a_refusal(staged, monkeypatch):
+    from code_forge.mutation import _build_mutmut_config
+    from code_forge.staged_mutation import StagedMutationError, measure_index
+
+    (staged / ".code-forge/gate.yaml").write_text(
+        yaml.safe_dump({"test": {"command": ["pytest", "a\nb"]}})
+    )
+    git(staged, "add", "-f", "--", ".code-forge/gate.yaml")
+    git(staged, "commit", "-qm", "gate with newline command")
+    (staged / "src/calc.py").write_text("def add_one(x):\n    return x + 4\n")
+    git(staged, "add", "--", "src/calc.py")
+    monkeypatch.chdir(staged)
+
+    def run_with_real_sink(diff_files, baseline_cmd, **kwargs):
+        _build_mutmut_config(diff_files, baseline_cmd, kwargs.get("also_copy"))
+        raise AssertionError("newline reached past config sink")
+
+    monkeypatch.setattr("code_forge.mutation.run_mutation", run_with_real_sink)
+    with pytest.raises(StagedMutationError, match="must not contain newline characters"):
         measure_index(staged, config_root=None, timeout=60)

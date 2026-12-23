@@ -105,6 +105,65 @@ def _l2_calls(machine):
     return calls
 
 
+def test_fixval_uses_the_shared_default_timeout(tmp_path, monkeypatch):
+    repo, base = _repo(tmp_path, gate_at_base=True)
+    (repo / "tests").mkdir()
+    (repo / "tests" / "test_mod.py").write_text("def test_x():\n    pass\n", encoding="utf-8")
+    (repo / GATE).write_text(yaml.safe_dump({"test": {"command": BASE_CMD}}), encoding="utf-8")
+    _git(repo, "add", str(GATE))
+    _git(repo, "commit", "-qm", "use shared default timeout")
+    base = _git(repo, "rev-parse", "HEAD")
+    machine = _machine(repo, base, files=("src/pkg/mod.py", "tests/test_mod.py"))
+    machine._state.verdict = Verdict.PASS
+    monkeypatch.setattr(StateMachine, "_receipt_gate_round_errors", lambda self: [])
+    monkeypatch.setattr(StateMachine, "_receipt_gate_terminal_errors", lambda self: [])
+    monkeypatch.setattr("code_forge.mutation_config.DEFAULT_TEST_TIMEOUT", 7)
+    seen = []
+
+    def fake_run_fixval(candidate, test_cmd, *args, **kwargs):
+        seen.append(kwargs.get("baseline_timeout"))
+        return FixvalResult(status=FixvalStatus.PASS, findings=[], advisories=[])
+
+    with patch("code_forge.fixval.run_fixval", fake_run_fixval):
+        machine._finalize_local_terminal()
+    assert seen == [7]
+
+
+def test_fixval_does_not_use_mutation_command_or_baseline_timeout(tmp_path, monkeypatch):
+    repo, base = _repo(tmp_path, gate_at_base=True)
+    (repo / "tests").mkdir()
+    (repo / "tests" / "test_mod.py").write_text("def test_x():\n    pass\n", encoding="utf-8")
+    (repo / GATE).write_text(
+        yaml.safe_dump(
+            {
+                "test": {
+                    "command": BASE_CMD,
+                    "timeout_seconds": 111,
+                    "mutation_command": ["python3", "-c", "print('mutation')"],
+                    "mutation_baseline_timeout_seconds": 222,
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    _git(repo, "add", str(GATE))
+    _git(repo, "commit", "-qm", "separate full and mutation commands")
+    base = _git(repo, "rev-parse", "HEAD")
+    machine = _machine(repo, base, files=("src/pkg/mod.py", "tests/test_mod.py"))
+    machine._state.verdict = Verdict.PASS
+    monkeypatch.setattr(StateMachine, "_receipt_gate_round_errors", lambda self: [])
+    monkeypatch.setattr(StateMachine, "_receipt_gate_terminal_errors", lambda self: [])
+    seen = []
+
+    def fake_run_fixval(candidate, test_cmd, *args, **kwargs):
+        seen.append((test_cmd, kwargs.get("baseline_timeout")))
+        return FixvalResult(status=FixvalStatus.PASS, findings=[], advisories=[])
+
+    with patch("code_forge.fixval.run_fixval", fake_run_fixval):
+        machine._finalize_local_terminal()
+    assert seen == [(BASE_CMD, 111)]
+
+
 def test_pr_edit_to_test_command_and_timeout_does_not_reach_l2(tmp_path):
     repo, base = _repo(tmp_path, gate_at_base=True)
     _write_gate(repo, PR_CMD, timeout=999)  # the reviewed change edits gate.yaml
@@ -136,6 +195,30 @@ def test_outside_config_root_is_used_verbatim(tmp_path):
     machine = _machine(repo, base)
     machine.cwd, machine.source_root = outside, repo
     assert _l2_calls(machine) == [([sys.executable, "-c", "print('outside')"], 7)]
+
+
+def test_l2_uses_mutation_command_and_its_own_baseline_timeout(tmp_path):
+    repo, base = _repo(tmp_path, gate_at_base=True)
+    (repo / ".code-forge/gate.yaml").write_text(
+        yaml.safe_dump(
+            {
+                "test": {
+                    "command": BASE_CMD,
+                    "timeout_seconds": 111,
+                    "mutation_command": ["python3", "-c", "print('changed by the PR')"],
+                    "mutation_baseline_timeout_seconds": 222,
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    _git(repo, "add", str(GATE))
+    _git(repo, "commit", "-qm", "configure mutation tests")
+    base = _git(repo, "rev-parse", "HEAD")
+    machine = _machine(repo, base)
+    assert _l2_calls(machine) == [(["python3", "-c", "print('changed by the PR')"], 222)], (
+        machine._state.infra_errors
+    )
 
 
 def test_fixval_runs_the_baseline_test_command(tmp_path, monkeypatch):

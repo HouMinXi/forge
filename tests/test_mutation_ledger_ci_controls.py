@@ -26,25 +26,23 @@ carrier decoder, native source guards, or final verdict.
 """
 
 import ast
-from copy import deepcopy
-from dataclasses import replace
 import hashlib
 import json
-import re
 import os
-from pathlib import Path
+import re
 import shutil
 import subprocess
 import sys
 import time
+from copy import deepcopy
+from dataclasses import replace
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 
 from code_forge import cli, mutation
 from code_forge.autofix import StubAutoFixer
-from tests.test_index_mutation_admission import reviewed
-
 from code_forge.baseline import (
     EmptyBaseline,
     GitRefBaseline,
@@ -62,8 +60,8 @@ from code_forge.ledger import (
     TerminalState,
     append_row,
     finding_suppression_key,
-    resolve_ledger_root,
     iter_rows,
+    resolve_ledger_root,
 )
 from code_forge.llm_invoke import LLMResult, Usage
 from code_forge.machine import StateMachine
@@ -75,7 +73,7 @@ from code_forge.mutation_findings import (
 from code_forge.source import compute_source_hash
 from code_forge.state import Mode, StateFinding, Verdict, load_state
 from code_forge.trust import record_trust
-
+from tests.test_index_mutation_admission import reviewed
 
 REVIEW_ARGV = [
     "code-forge",
@@ -2776,6 +2774,55 @@ def test_write_tree_keeps_a_split_index_readable(ci_project):
     )
     assert listed.returncode == 0, listed.stderr
     assert index.read_bytes() == before
+
+
+def test_write_tree_uses_alternate_index_and_preserves_git_config(ci_project, monkeypatch):
+    from code_forge.git import write_tree
+    from tests._git_env import REPOSITORY_ENV as repository_env
+
+    default_tree = write_tree(ci_project.root)
+    assert default_tree
+    alternate = ci_project.root.parent / "partial-index"
+    shutil.copyfile(ci_project.root / ".git" / "index", alternate)
+    (ci_project.root / "calc.py").write_text("def add(a, b):\n    return a + b + 2\n", encoding="utf-8")
+    env = os.environ.copy()
+    env["GIT_INDEX_FILE"] = str(alternate)
+    subprocess.run(["git", "add", "calc.py"], cwd=ci_project.root, env=env, check=True)
+    expected = subprocess.run(
+        ["git", "write-tree"], cwd=ci_project.root, env=env, capture_output=True, text=True, check=True
+    ).stdout.strip()
+    assert expected != default_tree
+    monkeypatch.setenv("GIT_DIR", "/foreign")
+    for name in repository_env:
+        monkeypatch.setenv(name, "/foreign")
+    monkeypatch.setenv("GIT_INDEX_FILE", str(alternate))
+    custom_config = ci_project.root.parent / "custom-gitconfig"
+    custom_config.write_text("[user]\n\tname = custom\n", encoding="utf-8")
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", str(custom_config))
+    monkeypatch.setenv("GIT_CONFIG_COUNT", "1")
+    monkeypatch.setenv("GIT_CONFIG_KEY_0", "user.name")
+    monkeypatch.setenv("GIT_CONFIG_VALUE_0", "custom")
+    monkeypatch.setenv("GIT_CEILING_DIRECTORIES", "/ceiling")
+    real_run = subprocess.run
+    calls = []
+
+    def recording_run(*args, **kwargs):
+        calls.append((args, kwargs.get("env")))
+        return real_run(*args, **kwargs)
+
+    monkeypatch.setattr("code_forge.git.subprocess.run", recording_run)
+    assert write_tree(ci_project.root) == expected
+    assert calls
+    assert calls[0][1]["GIT_INDEX_FILE"] == str(alternate)
+    assert calls[0][1]["GIT_CONFIG_GLOBAL"] == str(custom_config)
+    assert all(call_env["GIT_CONFIG_GLOBAL"] == str(custom_config) for _, call_env in calls)
+    assert all(call_env["GIT_CONFIG_COUNT"] == "1" for _, call_env in calls)
+    assert all(call_env["GIT_CONFIG_KEY_0"] == "user.name" for _, call_env in calls)
+    assert all(call_env["GIT_CONFIG_VALUE_0"] == "custom" for _, call_env in calls)
+    assert all(call_env["GIT_CEILING_DIRECTORIES"] == "/ceiling" for _, call_env in calls)
+    assert all(repository_env.isdisjoint(call_env) for _, call_env in calls)
+    assert calls[-1][1]["GIT_INDEX_FILE"] != str(alternate)
+    assert calls[1][1]["GIT_INDEX_FILE"] == calls[-1][1]["GIT_INDEX_FILE"]
 
 
 def test_replace_refs_are_read_the_same_way_by_diff_and_tree(ci_project):

@@ -125,7 +125,12 @@ def measure_index(
 ) -> StagedMeasurement:
     """Require complete native evidence for applicable staged Python changes."""
     from .mutation import run_mutation
-    from .mutation_config import DEFAULT_MUTATION_TIMEOUT, validate_mutation_timeout
+    from .mutation_config import (
+        DEFAULT_MUTATION_TIMEOUT,
+        mutation_baseline_timeout,
+        mutation_test_command,
+        validate_mutation_timeout,
+    )
 
     try:
         root = repository_root(cwd).resolve()
@@ -176,9 +181,7 @@ def measure_index(
             # configuration error, not a crash: report it as a staged measurement
             # refusal so the caller's exit-code contract still holds.
             raise StagedMutationError(str(exc)) from exc
-        command = config.get("command")
-        if not command:
-            raise StagedMutationError("trusted gate.yaml has a test section without a command")
+        command = mutation_test_command(config)
         skip = config.get("mutation_skip_globs")
         include = config.get("mutation_include_globs")
         selected = [name for name in python if not _is_test_path(name, skip, include, root)]
@@ -214,7 +217,7 @@ def measure_index(
                 command,
                 cwd=dest,
                 timeout=timeout,
-                baseline_timeout=config.get("timeout_seconds", 120),
+                baseline_timeout=mutation_baseline_timeout(config),
                 also_copy=config.get("also_copy"),
                 max_children=config.get("mutation_max_children"),
                 memory_limit_bytes=memory_mb * 1024**2 if memory_mb is not None else None,

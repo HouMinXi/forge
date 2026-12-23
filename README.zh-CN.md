@@ -147,7 +147,8 @@ test:
 code-forge install-hooks
 ```
 
-普通代码提交需要有效的评审回执。如果 `mutmut` 无法完成测量，或有未处置的
+默认情况下，普通代码提交需要有效的 Forge 评审回执。仓库也可以选择接受[六份独立报告](docs/configuration.md#commit-review-policy)。
+如果 `mutmut` 无法完成测量，或有未处置的
 存活变异，钩子会拒绝提交。仅暂存文档等豁免文件时，钩子跳过这些检查。
 
 新仓库先单独提交测试配置，再提交需要变异测试的 Python 代码。
@@ -155,6 +156,8 @@ code-forge install-hooks
 暂存区里对测试配置的修改不能改变本次变异测试的规则。
 
 ### 5. 在门禁生效的情况下提交
+
+默认 `forge` 策略的提交步骤如下：
 
 ```bash
 git add -A
@@ -527,8 +530,33 @@ cd forge
      timeout_seconds: 900
    ```
 
-   `command[0]` 必须是已知的运行器（`python3`、`python`、`pytest`、`cargo`、
-   `go`、`make`、`npm`、`npx`、`node`）；不允许 shell 元字符。
+   对 `gate-check`，`command[0]` 必须是已知的运行器（`python3`、`python`、
+   `pytest`、`cargo`、`go`、`make`、`npm`、`npx`、`node`）；不允许 shell 元字符。
+   其他使用方保持原有 `command` 行为。
+
+   默认情况下，`timeout_seconds` 也同时约束每次变异基线尝试；设置
+   `mutation_baseline_timeout_seconds` 可为变异基线单独设上限。在 CI 模式下，
+   基线超时意味着没有变异证据，评审会以
+   `CI: mutation not measured: baseline tests timed out after Ns` 判为失败
+   （`LOCAL` 模式则记录为 dismissed 跳过）。
+
+   `mutation_command` 可选，缺省沿用 `command`。它选择 `mutation-check`、
+   暂存 INDEX 检查、LOCAL L2 和 CI 评审（inline 与 detached）用于变异基线和
+   执行的测试，因此大仓库可以让 `gate-check` 继续跑全量测试，而只对覆盖
+   本次暂存改动的测试做变异测量。显式 `mutation_command` 与 `command` 使用
+   相同的运行器白名单和 shell 元字符规则；它在 `gate.yaml` 加载时校验，
+   早于任何变异入口执行；`command` 的列表形状在加载时校验，运行器白名单和
+   shell 元字符则在 `gate-check` 执行时校验。缺省回退保持原有 `command` 运行器行为；
+   另有一道防止配置文件注入的检查：写入临时 mutmut `setup.cfg` 的值（含回退 `command`
+   参数和 `also_copy`）在生成临时 `setup.cfg` 文件写入时若含 CR/LF 换行字符即被拒绝；
+   显式 `mutation_command` 参数中的 CR/LF 则在 `gate.yaml` 加载时提前拒绝。
+   `mutation_baseline_timeout_seconds` 缺省沿用 `timeout_seconds`，限制每次
+   变异基线尝试；`mutation_timeout_seconds` 缺省为 600，限制变异执行本身。
+
+   默认情况下，提交代码需要 Forge 评审回执。要接受六镜头独立评审，可在 `gate.yaml` 顶层设置
+   `review_policy: six-lens`（只接受六镜头）或 `review_policy: either`（先检查六镜头，不通过再走 Forge）。
+   六份报告通过校验后，钩子不再要求 Forge 回执，也不重复调用模型评审。测试和变异检查照常执行。
+   六镜头凭证无需签名，不能证明评审人身份。启用前请查看[凭证格式和适用范围](docs/configuration.md#commit-review-policy)。
 
 2. 首次安装时，在仓库根目录运行：
 
@@ -552,7 +580,7 @@ cd forge
    exec code-forge gate-check
    ```
 
-   这段示例只运行上述三项检查。`exec` 之后的命令不会执行。
+   这段自定义钩子示例仍用 Forge 回执，不读取 `review_policy`。它只运行上述三项检查，`exec` 之后的命令不会执行。
    检查期间不要更改 `HEAD` 或暂存区。自动安装的钩子还会检查提交内容是否变化。
    前两项检查针对暂存区。最后一项运行工作目录的测试，未暂存改动可能影响结果。
 

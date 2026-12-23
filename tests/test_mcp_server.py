@@ -12,14 +12,10 @@ from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+from mcp.server.fastmcp.exceptions import ToolError
+from mcp.types import CallToolResult, TextContent
 
 from code_forge import mcp_server
-from code_forge.user_config import (
-    load_user_backends,
-    user_config_path,
-)
-
-
 from code_forge.mcp_server import (
     _check_backend,
     _job_cap_s,
@@ -37,8 +33,10 @@ from code_forge.mcp_server import (
     forge_trust,
     mcp,
 )
-from mcp.server.fastmcp.exceptions import ToolError
-from mcp.types import CallToolResult, TextContent
+from code_forge.user_config import (
+    load_user_backends,
+    user_config_path,
+)
 
 
 @pytest.fixture(autouse=True)
@@ -1513,6 +1511,7 @@ class TestUserConfig:
     def test_backend_names_for_load_error_is_logged(self, tmp_path, caplog):
         """A failed project gate load still falls back, and the error is logged."""
         import logging
+
         from code_forge.mcp_server import _backend_names_for
 
         with (
@@ -1531,6 +1530,7 @@ class TestUserConfig:
     def test_backend_names_for_cli_error_is_logged(self, tmp_path, caplog):
         """A corrupt project gate falls back and the CliError is logged."""
         import logging
+
         from code_forge.errors import CliError
         from code_forge.mcp_server import _backend_names_for
 
@@ -1769,8 +1769,9 @@ class TestShutdownInfrastructure:
         mock_exit.assert_called_once_with(1)
 
     def test_install_pdeathsig_warns_on_prctl_failure(self, caplog):
-        import code_forge.mcp_server as mod
         import logging
+
+        import code_forge.mcp_server as mod
 
         mock_libc = MagicMock()
         mock_libc.prctl.return_value = -1
@@ -1788,8 +1789,9 @@ class TestShutdownInfrastructure:
         assert "errno=22" in caplog.text
 
     def test_install_pdeathsig_cdll_oserror_warns(self, caplog):
-        import code_forge.mcp_server as mod
         import logging
+
+        import code_forge.mcp_server as mod
 
         with (
             patch("code_forge.mcp_server.sys") as mock_sys,
@@ -1803,8 +1805,9 @@ class TestShutdownInfrastructure:
         assert "PR_SET_PDEATHSIG unavailable" in caplog.text
 
     def test_install_pdeathsig_loader_bug_is_not_a_warning(self, caplog):
-        import code_forge.mcp_server as mod
         import logging
+
+        import code_forge.mcp_server as mod
 
         with (
             patch("code_forge.mcp_server.sys") as mock_sys,
@@ -1945,8 +1948,9 @@ class TestRootUriToPath:
         the inline urlparse -- and every test above still passes, because
         they all reach the function directly.
         """
-        import code_forge.mcp_server as mod
         from mcp.types import Root
+
+        import code_forge.mcp_server as mod
 
         project = tmp_path / "proj"
         (project / ".code-forge").mkdir(parents=True)
@@ -1999,8 +2003,9 @@ class TestWorkspaceFor:
         cwd -- the assertion on tmp_path fails, proving roots are
         honored.
         """
-        import code_forge.mcp_server as mod
         from mcp.types import Root
+
+        import code_forge.mcp_server as mod
 
         # Create a project dir with gate.yaml under tmp_path
         project = tmp_path / "my project"  # space in name
@@ -2102,8 +2107,9 @@ class TestWorkspaceFor:
     @pytest.mark.asyncio
     async def test_first_root_without_gate_yaml(self, tmp_path):
         """Root without gate.yaml still used as candidate[0]."""
-        import code_forge.mcp_server as mod
         from mcp.types import Root
+
+        import code_forge.mcp_server as mod
 
         project = tmp_path / "no-gate"
         project.mkdir()
@@ -2298,10 +2304,11 @@ class TestActiveFindingsProperty:
     """StateMachine.active_findings filters dismissed."""
 
     def test_dismissed_excluded(self):
-        from code_forge.machine import StateMachine
-        from code_forge.disposition import Disposition
-        from code_forge.state import StateFinding
         from unittest.mock import MagicMock
+
+        from code_forge.disposition import Disposition
+        from code_forge.machine import StateMachine
+        from code_forge.state import StateFinding
 
         sm = MagicMock(spec=StateMachine)
         sm._state = MagicMock()
@@ -2962,6 +2969,56 @@ def test_baseline_guard_runs_at_most_baseline_max_runs(monkeypatch):
     assert len(calls) == 2
 
 
+def test_mutation_step_timeouts_validates_each_component() -> None:
+    from code_forge.mcp_server import _mutation_step_timeouts
+
+    with (
+        patch("code_forge.mutation_config.DEFAULT_TEST_TIMEOUT", 7),
+        patch("code_forge.mutation_config.DEFAULT_MUTATION_TIMEOUT", 11),
+    ):
+        for invalid in (True, False, 0, -1, "bad", 1.5, None):
+            assert _mutation_step_timeouts(
+                {
+                    "command": ["pytest"],
+                    "timeout_seconds": invalid,
+                    "mutation_baseline_timeout_seconds": 1,
+                    "mutation_timeout_seconds": 1,
+                }
+            ) == [7, 1, 1]
+            assert _mutation_step_timeouts(
+                {
+                    "command": ["pytest"],
+                    "timeout_seconds": 1,
+                    "mutation_baseline_timeout_seconds": 1,
+                    "mutation_timeout_seconds": invalid,
+                }
+            ) == [1, 1, 11]
+            assert _mutation_step_timeouts(
+                {
+                    "command": ["pytest"],
+                    "timeout_seconds": 7,
+                    "mutation_baseline_timeout_seconds": invalid,
+                    "mutation_timeout_seconds": 1,
+                }
+            ) == [7, 7, 1]
+            assert _mutation_step_timeouts(
+                {
+                    "command": ["pytest"],
+                    "timeout_seconds": invalid,
+                    "mutation_baseline_timeout_seconds": "bad",
+                    "mutation_timeout_seconds": 1,
+                }
+            ) == [7, 7, 1]
+            assert _mutation_step_timeouts(
+                {
+                    "command": ["pytest"],
+                    "timeout_seconds": 5,
+                    "mutation_baseline_timeout_seconds": "bad",
+                    "mutation_timeout_seconds": 1,
+                }
+            ) == [5, 5, 1]
+
+
 def test_silent_step_is_zero_without_a_test_command():
     """No test.command -> no baseline -> no silent test step to wait for."""
     from code_forge.mcp_server import _silent_step_s
@@ -2973,3 +3030,52 @@ def test_silent_step_is_zero_without_a_test_command():
         return_value={"command": ["pytest"], "timeout_seconds": 2400},
     ):
         assert _silent_step_s(Path("/tmp")) == 2400
+    with patch(
+        "code_forge.mcp_server._trusted_test_block",
+        return_value={
+            "command": ["pytest"],
+            "timeout_seconds": 120,
+            "mutation_baseline_timeout_seconds": 1200,
+            "mutation_timeout_seconds": 300,
+        },
+    ):
+        assert _silent_step_s(Path("/tmp")) == 1200
+    with patch(
+        "code_forge.mcp_server._trusted_test_block",
+        return_value={
+            "command": ["pytest"],
+            "timeout_seconds": True,
+            "mutation_baseline_timeout_seconds": False,
+            "mutation_timeout_seconds": 300,
+        },
+    ):
+        assert _silent_step_s(Path("/tmp")) == 300
+    with patch(
+        "code_forge.mcp_server._trusted_test_block",
+        return_value={
+            "command": ["pytest"],
+            "timeout_seconds": 7,
+            "mutation_baseline_timeout_seconds": "bad",
+            "mutation_timeout_seconds": 1,
+        },
+    ):
+        assert _silent_step_s(Path("/tmp")) == 7
+    from code_forge.mutation_config import DEFAULT_TEST_TIMEOUT
+
+    with patch(
+        "code_forge.mcp_server._trusted_test_block",
+        return_value={"command": ["pytest"], "mutation_timeout_seconds": 60},
+    ):
+        assert _silent_step_s(Path("/tmp")) == DEFAULT_TEST_TIMEOUT
+    with (
+        patch(
+            "code_forge.mcp_server._trusted_test_block",
+            return_value={
+                "command": ["pytest"],
+                "mutation_baseline_timeout_seconds": 1,
+                "mutation_timeout_seconds": 1,
+            },
+        ),
+        patch("code_forge.mutation_config.DEFAULT_TEST_TIMEOUT", 7),
+    ):
+        assert _silent_step_s(Path("/tmp")) == 7

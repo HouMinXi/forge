@@ -177,10 +177,14 @@ outlet: subprocess
 # test: test command run by code-forge gate-check (R1 commit gate).
 # Without this section, gate-check exits with an error.
 # test:
-#   command: [pytest, -q]         # required: list form, first element must be a known runner
+#   command: [pytest, -q]         # required: list form; gate-check requires a known runner
 #   timeout_seconds: 120          # optional: integer > 0 (default: 120)
 #   mutation_timeout_seconds: 600 # optional: mutmut run deadline, separate from test timeout
 #                                 # mutation-check --timeout takes precedence when supplied
+#   mutation_command: [pytest, tests/unit]
+#                               # optional: mutation-only command; defaults to command
+#   mutation_baseline_timeout_seconds: 120
+#                               # optional: mutation baseline deadline; defaults to timeout_seconds
 #   env: {}                       # optional: extra env vars dict (omit = inherit shell env)
 #   cwd: .                        # optional: working directory string (omit = repo root)
 #   source_patterns: ["*.py"]  # optional: list of globs; gate skips if no staged file matches
@@ -188,6 +192,8 @@ outlet: subprocess
 #                              # mutmut mirrors only the source tree, so a test that
 #                              # loads a file by path (scripts/, hooks/) needs it listed
 #                              # here or the mutation gate dies with FileNotFoundError.
+
+# review_policy: forge   # optional: forge (default), six-lens, or either
 
 # non_ascii: non-ASCII detection mode for commit messages and diffs.
 #   ai-smell (default) -- blocks confusable typographic characters only

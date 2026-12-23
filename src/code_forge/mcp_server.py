@@ -38,14 +38,12 @@ from typing import TYPE_CHECKING, Annotated, Any, AsyncIterator
 import anyio
 from anyio import BrokenResourceError, ClosedResourceError, EndOfStream
 from anyio.abc import ObjectReceiveStream, ObjectSendStream
-from mcp.shared.exceptions import McpError
-from mcp.shared.message import SessionMessage
-from pydantic import Field, TypeAdapter, ValidationError
-
 from mcp.server.fastmcp import Context, FastMCP
 from mcp.server.fastmcp import server as _fastmcp_server
 from mcp.server.fastmcp.exceptions import ToolError
 from mcp.server.stdio import stdio_server
+from mcp.shared.exceptions import McpError
+from mcp.shared.message import SessionMessage
 from mcp.types import (
     INVALID_PARAMS,
     CallToolResult,
@@ -56,6 +54,7 @@ from mcp.types import (
     TextContent,
     ToolAnnotations,
 )
+from pydantic import Field, TypeAdapter, ValidationError
 
 import code_forge
 from code_forge import _mcp_diagnostic_history as diagnostic_history
@@ -69,12 +68,13 @@ from code_forge.assertion_outcome import (
 )
 from code_forge.exit_codes import EXIT_CLI_ERROR, EXIT_TIMEOUT
 from code_forge.llm_invoke import effective_invoke_timeout_s
+from code_forge.mutation_config import mutation_step_timeouts
 from code_forge.local_review_report import LOCAL_REPORT_VERSIONS
 from code_forge.mcp_jobs import (
-    ForgeJobRef,
-    ForgeResult,
     UNKNOWN_EXIT_CODE,
     UNKNOWN_VERDICT,
+    ForgeJobRef,
+    ForgeResult,
     _read_stderr_tail,
     _terminate_and_reap,
     cleanup_all,
@@ -84,7 +84,6 @@ from code_forge.mcp_jobs import (
     snapshot_tempfile_paths,
     start_job,
 )
-
 from code_forge.runtime_identity import CAPTURE_ENV, ReviewIdentityCapture
 
 log = logging.getLogger(__name__)
@@ -498,11 +497,9 @@ def _job_idle_s(workspace: Path, backend_name: str = "") -> float:
     a review of any number of rounds is never cut off while it advances."""
     # Lazy import avoids circular dependency (mcp_server <-> cli).
     from code_forge import cli as _cli
-    from code_forge.backend import (
-        DEFAULT_BACKEND as _DEFAULT,
-        load_backend_configs as _load,
-        resolve_backend as _resolve,
-    )
+    from code_forge.backend import DEFAULT_BACKEND as _DEFAULT
+    from code_forge.backend import load_backend_configs as _load
+    from code_forge.backend import resolve_backend as _resolve
 
     try:
         gate_yaml_path = workspace / ".code-forge" / "gate.yaml"
@@ -561,27 +558,21 @@ def _trusted_test_block(workspace: Path) -> dict:
     return test if isinstance(test, dict) else {}
 
 
+def _mutation_step_timeouts(test: dict) -> list[int]:
+    """Return validated full, baseline, and mutation step timeouts in order."""
+    return mutation_step_timeouts(test)
+
+
 def _silent_step_s(workspace: Path) -> int:
     """Longest single test step that may print no progress (#128/#165):
-    one run of test.command (test.timeout_seconds, default 120) or the
-    mutant execution (test.mutation_timeout_seconds, default 600), read from the trusted
-    gate. 0 when no test command is configured (no baseline)."""
+    one run of test.command (test.timeout_seconds, default 120), a mutation
+    baseline (test.mutation_baseline_timeout_seconds, default timeout_seconds),
+    or mutant execution (test.mutation_timeout_seconds, default 600), read from
+    the trusted gate. 0 when no test command is configured (no baseline)."""
     test = _trusted_test_block(workspace)
     if not test.get("command"):
         return 0
-    steps = []
-    from .mutation_config import DEFAULT_MUTATION_TIMEOUT
-
-    # #183: an unset mutation timeout runs mutmut with its real default.
-    for key, default in (
-        ("timeout_seconds", 120),
-        ("mutation_timeout_seconds", DEFAULT_MUTATION_TIMEOUT),
-    ):
-        value = test.get(key, default)
-        if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
-            value = default
-        steps.append(value)
-    return max(steps)
+    return max(_mutation_step_timeouts(test))
 
 
 @asynccontextmanager

@@ -2,13 +2,13 @@
 # Copyright (c) 2026, Minxi Hou <houminxi@gmail.com>
 """Deleted Git entries remain semantic scope without executable post-images."""
 
-from pathlib import Path
 import hashlib
 import os
-import stat
-import sys
 import shutil
+import stat
 import subprocess
+import sys
+from pathlib import Path
 
 import pytest
 
@@ -437,6 +437,30 @@ def test_ci_mutation_dispatch_excludes_retained_deletion(tmp_path, monkeypatch, 
     machine._run_ci()
     assert seen == [([str(f) for f in files if f.name == "live.py"], ["echo", "ok"], tmp_path)]
     assert machine._source_files() == files
+    assert machine._state.infra_errors == []
+
+
+def test_ci_detached_launch_uses_mutation_command_and_baseline_timeout(tmp_path, monkeypatch):
+    diff, paths = _retained_deletion_with_live(tmp_path, "py")
+    (tmp_path / ".code-forge/gate.yaml").write_text(
+        "test:\n  command: [echo, ok]\n"
+        "  mutation_command: [python3, -m, pytest, tests/test_six_lens.py]\n"
+        "  mutation_baseline_timeout_seconds: 222\n",
+        encoding="utf-8",
+    )
+    machine = _machine(tmp_path, diff, paths)
+    seen = []
+    monkeypatch.setattr(StateMachine, "_execute_round", lambda self, round_index: None)
+    monkeypatch.setattr(StateMachine, "_write_ci_ledger_rows", lambda self: None)
+    monkeypatch.setattr(shutil, "which", lambda _: "/fixture/mutmut")
+
+    def launch(inputs, command, cwd, *args, **kwargs):
+        seen.append((command, args[1]))
+        return True
+
+    monkeypatch.setattr("code_forge.machine.launch_detached_mutation", launch)
+    machine._run_ci()
+    assert seen == [(["python3", "-m", "pytest", "tests/test_six_lens.py"], 222)]
     assert machine._state.infra_errors == []
 
 
@@ -2178,6 +2202,7 @@ def test_relative_ruff_alias_refuses_mutating_detection(tmp_path, flag):
 @pytest.mark.parametrize("setting", ["fix", "fix-only"])
 def test_relative_ruff_alias_overrides_mutating_configuration(tmp_path, setting):
     import json
+
     from code_forge.runner import run_tool
 
     command = _relative_ruff(tmp_path)
@@ -2200,6 +2225,7 @@ def test_relative_ruff_alias_overrides_mutating_configuration(tmp_path, setting)
 
 def test_relative_ruff_alias_keeps_machine_abnormal_status_policy(tmp_path, monkeypatch):
     import json
+
     from code_forge.machine import _default_l0_runner
 
     command = _relative_ruff(tmp_path)

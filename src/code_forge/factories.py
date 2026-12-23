@@ -31,6 +31,7 @@ from .falsify import Falsifier, StubFalsifier
 from . import progress
 from .e2e_check import run_e2e_check
 from .mutation import run_mutation
+from .mutation_config import DEFAULT_MUTATION_TIMEOUT, DEFAULT_TEST_TIMEOUT
 from .reviewer_json import (
     GroupedReviewAttempt,
     ReviewGroupScope,
@@ -274,8 +275,8 @@ class _MissingMutmutRunner:
         diff_files: list[str],
         baseline_cmd: list[str],
         *,
-        baseline_timeout: int = 120,
-        timeout: int = 600,
+        baseline_timeout: int = DEFAULT_TEST_TIMEOUT,
+        timeout: int = DEFAULT_MUTATION_TIMEOUT,
         also_copy: list[str] | None = None,
         max_children: int | None = None,
         memory_limit_bytes: int | None = None,
@@ -330,8 +331,8 @@ def build_l2_runner(*, cwd: Path | None = None) -> Callable:
     """Build l2_runner (mutation testing) callable.
 
     Returns a callable with signature:
-        (diff_files: list[str], baseline_cmd: list[str], *, baseline_timeout=120,
-         timeout=600, also_copy=None, max_children=None, memory_limit_bytes=None)
+        (diff_files: list[str], baseline_cmd: list[str], *, baseline_timeout=DEFAULT_TEST_TIMEOUT,
+         timeout=DEFAULT_MUTATION_TIMEOUT, also_copy=None, max_children=None, memory_limit_bytes=None)
         -> tuple[list[StateFinding], list[str]]
 
     If mutmut is not on PATH, returns a callable that reports adapter skips

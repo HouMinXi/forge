@@ -36,7 +36,7 @@ if TYPE_CHECKING:
 import logging
 from datetime import UTC
 
-from . import _env_flags, progress
+from . import _env_flags, mutation_config, progress
 from .autofix import AutoFixer, FixOutcome
 from .baseline import ResolvedReview
 from .claim import derive_claim_type
@@ -994,7 +994,7 @@ class StateMachine:
       l0_runner: callable (registry, files) -> (findings, infra_errors)
       l1_provider: callable returning L1 candidates (default: no L1)
       l2_runner: callable (diff_files, baseline_cmd, *, baseline_timeout,
-        timeout=600, also_copy=None, max_children=None, memory_limit_bytes=None)
+        timeout=DEFAULT_MUTATION_TIMEOUT, also_copy=None, max_children=None, memory_limit_bytes=None)
         -> (findings, infra_errors). Surviving mutants use source MUTANT,
         disposition CONFIRMED and a reserved mutant- ID with a nonempty suffix.
         Other IDs remain findings, not measured surviving mutants.
@@ -1017,7 +1017,7 @@ class StateMachine:
     l0_runner: Callable = field(default=_default_l0_runner)
     l1_provider: L1Provider = field(default=lambda: ([], [], Usage(), 0.0))
     l2_runner: Callable = field(
-        default=lambda diff_files, baseline_cmd, *, baseline_timeout=120, timeout=600, also_copy=None, max_children=None, memory_limit_bytes=None: (
+        default=lambda diff_files, baseline_cmd, *, baseline_timeout=mutation_config.DEFAULT_TEST_TIMEOUT, timeout=mutation_config.DEFAULT_MUTATION_TIMEOUT, also_copy=None, max_children=None, memory_limit_bytes=None: (
             [],
             [],
         )
@@ -1807,9 +1807,9 @@ class StateMachine:
 
             try:
                 config = self._load_trusted_gate_config()
-                baseline_cmd = config["test"]["command"]
+                baseline_cmd = mutation_config.mutation_test_command(config["test"])
                 test_config = config.get("test", {})
-                baseline_timeout = test_config.get("timeout_seconds", 120)
+                baseline_timeout = mutation_config.mutation_baseline_timeout(test_config)
                 also_copy = test_config.get("also_copy")
                 # Resource guards for the mutmut tree. mutmut defaults
                 # --max-children to os.cpu_count(); on a 16-core host that
@@ -1824,7 +1824,7 @@ class StateMachine:
             except UntrackedGateRefused:
                 # #160: an untracked in-tree gate is not trusted in CI.
                 baseline_cmd = None
-                baseline_timeout = 120
+                baseline_timeout = mutation_config.DEFAULT_TEST_TIMEOUT
                 also_copy = None
                 mutation_max_children = None
                 mutation_memory_limit = None
@@ -1836,7 +1836,7 @@ class StateMachine:
                 # #157: a refused outside test config root: mutation cannot be
                 # measured; CI must FAIL with the reason, not PASS with a skip.
                 baseline_cmd = None
-                baseline_timeout = 120
+                baseline_timeout = mutation_config.DEFAULT_TEST_TIMEOUT
                 also_copy = None
                 mutation_max_children = None
                 mutation_memory_limit = None
@@ -1851,7 +1851,7 @@ class StateMachine:
                 # one added by this change #178, or an outside root's that is
                 # missing or invalid) measured nothing: FAIL with the reason.
                 baseline_cmd = None
-                baseline_timeout = 120
+                baseline_timeout = mutation_config.DEFAULT_TEST_TIMEOUT
                 also_copy = None
                 mutation_max_children = None
                 mutation_memory_limit = None
@@ -1861,7 +1861,7 @@ class StateMachine:
                 self._state.infra_errors.append(f"CI: {_gate_ci_reason(exc)}")
             except FileNotFoundError as exc:
                 baseline_cmd = None
-                baseline_timeout = 120
+                baseline_timeout = mutation_config.DEFAULT_TEST_TIMEOUT
                 also_copy = None
                 mutation_max_children = None
                 mutation_memory_limit = None
@@ -1870,7 +1870,7 @@ class StateMachine:
                 self._state.infra_errors.append(f"CI: mutation skipped -- gate.yaml not found: {exc}")
             except Exception as exc:  # noqa: BLE001
                 baseline_cmd = None
-                baseline_timeout = 120
+                baseline_timeout = mutation_config.DEFAULT_TEST_TIMEOUT
                 also_copy = None
                 mutation_max_children = None
                 mutation_memory_limit = None
@@ -3903,8 +3903,8 @@ class StateMachine:
 
             try:
                 config = self._load_trusted_gate_config()
-                baseline_cmd = config["test"]["command"]
-                baseline_timeout = config["test"].get("timeout_seconds", 120)
+                baseline_cmd = mutation_config.mutation_test_command(config["test"])
+                baseline_timeout = mutation_config.mutation_baseline_timeout(config["test"])
                 mutation_timeout = config["test"].get("mutation_timeout_seconds")
                 also_copy = config["test"].get("also_copy")
                 max_children = config["test"].get("mutation_max_children")
@@ -3941,7 +3941,7 @@ class StateMachine:
                 )
                 return []
         else:
-            baseline_timeout = 120
+            baseline_timeout = mutation_config.DEFAULT_TEST_TIMEOUT
             mutation_timeout = None
             also_copy = None
             max_children = None
@@ -5974,9 +5974,11 @@ class StateMachine:
         try:
             config = self._load_trusted_gate_config()
             test_cmd = config["test"]["command"]
-            # The same deadline L2 gives the baseline; FIXVAL used to fall
-            # back to 120s and time out on a full suite every time.
-            fixval_baseline_timeout = config["test"].get("timeout_seconds", 120)
+            # FIXVAL runs the full test command, not mutation_command, so it
+            # keeps the full-test deadline rather than the mutation baseline.
+            fixval_baseline_timeout = config["test"].get(
+                "timeout_seconds", mutation_config.DEFAULT_TEST_TIMEOUT
+            )
         except Exception as exc:  # noqa: BLE001
             self._state.infra_errors.append(
                 f"FIXVAL: gate.yaml missing or test.command not configured: {exc}"

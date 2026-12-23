@@ -15,7 +15,6 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
-
 from code_forge.disposition import Disposition
 from code_forge.fixval import (
     FixvalCandidate,
@@ -27,7 +26,6 @@ from code_forge.fixval import (
     run_overfit_guard,
 )
 from code_forge.state import StateFinding
-
 
 # ---- classify_fixval_candidate tests ----
 
@@ -662,6 +660,7 @@ class TestVariableRenamer:
 
     def test_renames_target_and_uses_consistently(self):
         import ast as _ast
+
         from code_forge.fixval import _VariableRenamer
 
         code = "def f():\n    x = 1\n    return x\n"
@@ -675,6 +674,7 @@ class TestVariableRenamer:
 
     def test_renamed_code_executes_without_name_error(self):
         import ast as _ast
+
         from code_forge.fixval import _VariableRenamer
 
         code = "def compute():\n    result = 42\n    return result\n"
@@ -1422,6 +1422,7 @@ def _retained_deletion_git_fixture(tmp_path, nested):
 def test_transaction_retained_cached_deletion_restores_parent_modes(tmp_path, nested):
     import errno
     import os
+
     from code_forge._fixval_transaction import FixvalTransaction
 
     root, retained, test_file, patch_text, git, original, modes = _retained_deletion_git_fixture(
@@ -1464,6 +1465,7 @@ def test_transaction_retained_cached_deletion_restores_parent_modes(tmp_path, ne
 @pytest.mark.parametrize("nested", [False, True])
 def test_transaction_structural_git_round_trip(tmp_path, direction, forward, nested):
     import os
+
     from code_forge._fixval_transaction import FixvalTransaction
 
     root, path, live, patch_text, git, before, directory_mode = _structural_git_fixture(
@@ -1494,6 +1496,7 @@ def test_transaction_structural_git_round_trip(tmp_path, direction, forward, nes
 @pytest.mark.parametrize("foreign", ["file", "symlink", "directory"])
 def test_transaction_structural_foreign_leaf_is_preserved(tmp_path, direction, foreign):
     import os
+
     from code_forge._fixval_transaction import FixvalTransaction, TransactionError
 
     root, path, live, patch_text, git, before, _ = _structural_git_fixture(tmp_path, direction)
@@ -1537,6 +1540,7 @@ def test_transaction_structural_foreign_leaf_is_preserved(tmp_path, direction, f
 
 def test_transaction_structural_replaced_root_is_foreign(tmp_path):
     import os
+
     from code_forge._fixval_transaction import FixvalTransaction, TransactionError
 
     root, path, live, patch_text, git, _, _ = _structural_git_fixture(tmp_path, "directory_to_file")
@@ -1586,6 +1590,7 @@ def test_transaction_structural_missing_postimage_stays_absent(tmp_path):
 
 def test_transaction_structural_untracked_child_survives_partial_retry(tmp_path):
     import os
+
     from code_forge._fixval_transaction import FixvalTransaction
 
     root, path, live, patch_text, git, _, _ = _structural_git_fixture(
@@ -1612,7 +1617,9 @@ def test_transaction_structural_untracked_child_survives_partial_retry(tmp_path)
 @pytest.mark.parametrize("replacement", ["file", "directory"])
 def test_transaction_structural_unlinked_parent_rejects_foreign_role(tmp_path, replacement):
     import os
+
     import unidiff
+
     from code_forge._fixval_transaction import FixvalTransaction, TransactionError
 
     root, path, live, patch_text, git, _, _ = _structural_git_fixture(tmp_path, "file_to_directory")
@@ -1645,6 +1652,7 @@ def test_transaction_structural_unlinked_parent_rejects_foreign_role(tmp_path, r
 
 def test_transaction_structural_symlink_parent_is_not_followed(tmp_path):
     import os
+
     from code_forge._fixval_transaction import FixvalTransaction
 
     outside = tmp_path / "outside"
@@ -1664,6 +1672,7 @@ def test_transaction_structural_symlink_parent_is_not_followed(tmp_path):
 
 def test_transaction_structural_forward_deleted_directory_is_recovered(tmp_path):
     import os
+
     from code_forge._fixval_transaction import FixvalTransaction
 
     root, path, live, patch_text, git, before, directory_mode = _structural_git_fixture(
@@ -1687,6 +1696,7 @@ def test_transaction_structural_forward_deleted_directory_is_recovered(tmp_path)
 
 def test_transaction_structural_forward_directory_swap_preserves_writer(tmp_path, monkeypatch):
     import os
+
     from code_forge._fixval_transaction import FixvalTransaction
 
     root, path, live, patch_text, git, _, _ = _structural_git_fixture(tmp_path, "file_to_directory")
@@ -1719,6 +1729,7 @@ def test_transaction_structural_forward_directory_swap_preserves_writer(tmp_path
 
 def test_transaction_structural_child_created_during_retirement_is_preserved(tmp_path, monkeypatch):
     import os
+
     from code_forge._fixval_transaction import FixvalTransaction
 
     root, path, live, patch_text, git, _, _ = _structural_git_fixture(tmp_path, "directory_to_file")
@@ -1749,6 +1760,7 @@ def test_transaction_structural_child_created_during_retirement_is_preserved(tmp
 
 def test_transaction_structural_renamed_parent_is_foreign(tmp_path):
     import os
+
     from code_forge._fixval_transaction import FixvalTransaction, TransactionError
 
     root, path, live, patch_text, git, _, _ = _structural_git_fixture(tmp_path, "directory_to_file")
@@ -1774,6 +1786,7 @@ def test_transaction_structural_renamed_parent_is_foreign(tmp_path):
 
 def test_transaction_structural_empty_parent_rename_race_preserves_writer(tmp_path, monkeypatch):
     import os
+
     from code_forge._fixval_transaction import FixvalTransaction
 
     root, path, live, patch_text, git, _, _ = _structural_git_fixture(tmp_path, "directory_to_file")
@@ -2281,6 +2294,7 @@ def test_transaction_cleanup_keeps_snapshot_after_published_inode_changes(
 ):
     """Validate live source again before retiring the independent original snapshot."""
     import os
+
     from code_forge._fixval_transaction import FixvalTransaction, TransactionError
 
     if retained:
@@ -2392,7 +2406,8 @@ def _private_image_fixture(tmp_path):
 @pytest.mark.parametrize("container", [False, True])
 def test_private_image_allocation_and_seal_bind_opened_directory(tmp_path, monkeypatch, container):
     import os
-    from code_forge._fixval_transaction import _PrivateImage, TransactionError
+
+    from code_forge._fixval_transaction import TransactionError, _PrivateImage
 
     transaction, live = _preservation_fixture(tmp_path)
     transaction.prepare()
@@ -2551,6 +2566,7 @@ def test_private_image_retirement_preserves_replacement_and_rolls_back(
 @pytest.mark.parametrize("active", [False, True])
 def test_private_image_cleanup_failure_is_visible_and_closes_owned_descriptors(tmp_path, active):
     import os
+
     from code_forge._fixval_transaction import TransactionError
 
     transaction, live = _preservation_fixture(tmp_path)
@@ -2586,6 +2602,7 @@ def test_fixval_restoration_errors_close_descriptors_and_retain_original(
     tmp_path, monkeypatch, failure, request
 ):
     import os
+
     from code_forge._fixval_transaction import FixvalTransaction
 
     transaction, live = _preservation_fixture(tmp_path)

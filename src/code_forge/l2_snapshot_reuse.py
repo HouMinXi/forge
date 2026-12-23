@@ -45,7 +45,7 @@ from .mutation import (
     MUTATION_RESULTS_TIMEOUT_S,
     is_native_mutation_runner,
 )
-from .mutation_config import DEFAULT_MUTATION_TIMEOUT
+from .mutation_config import DEFAULT_MUTATION_TIMEOUT, mutation_test_command
 from .mutation_dispatch import adapter_for_path
 from .mutation_engines.isolate import SandboxSpec, Supervisor
 from .mutation_findings import mutation_review_context
@@ -665,6 +665,8 @@ def capture_l2_snapshot_binding(sm: Any) -> dict[str, Any] | None:
             return None
         gate_cfg = sm._load_trusted_gate_config()
         test_section = gate_cfg["test"]
+        if not isinstance(test_section, dict):
+            return None
         skip_globs, include_globs = sm._trusted_mutation_globs(test_section)
     except Exception:  # noqa: BLE001
         return None
@@ -738,7 +740,10 @@ def capture_l2_snapshot_binding(sm: Any) -> dict[str, Any] | None:
         ).encode("utf-8")
     ).hexdigest()
 
-    command = test_section.get("command")
+    try:
+        command = mutation_test_command(test_section)
+    except KeyError:
+        return None
     if not isinstance(command, list) or not (target_venv := isolated_target_venv(command)):
         return None
     runtime_binding = capture_runtime_env_binding(

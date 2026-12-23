@@ -218,7 +218,6 @@ def write_tree(cwd: Path) -> str | None:
     against a private copy of the index: a review must never rewrite the file
     the user is working with.
     """
-    import os
     import shutil
     import tempfile
 
@@ -230,6 +229,7 @@ def write_tree(cwd: Path) -> str | None:
         encoding="utf-8",
         errors="replace",
         check=False,
+        env=_git_subprocess_env(keep_index=True),
     )
     if resolved.returncode != 0:
         return None
@@ -244,7 +244,8 @@ def write_tree(cwd: Path) -> str | None:
             shutil.copyfile(index, copy)
         except OSError:
             return None
-        env = {**os.environ, "GIT_INDEX_FILE": str(copy)}
+        env = _git_subprocess_env()
+        env["GIT_INDEX_FILE"] = str(copy)
         # A split index keeps its shared base in the real object directory, and
         # write-tree may replace and expire that base: the user's index would
         # then point at a deleted file. Make the private copy a plain index and
@@ -336,6 +337,49 @@ def _refuse_non_regular_untracked(path: Path, rel_path: str) -> bool:
             f"untracked entry {rel_path!r} is not a regular file (mode {stat.S_IFMT(mode):#o})"
         )
     return True
+
+
+_GIT_REPOSITORY_ENV = {
+    "GIT_DIR",
+    "GIT_WORK_TREE",
+    "GIT_COMMON_DIR",
+    "GIT_OBJECT_DIRECTORY",
+    "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+    "GIT_NAMESPACE",
+    "GIT_SHALLOW_FILE",
+}
+
+
+def _git_subprocess_env(*, keep_index: bool = False) -> dict[str, str]:
+    """Keep Git configuration, but not repository-selection environment."""
+    return {
+        key: value
+        for key, value in os.environ.items()
+        if key not in _GIT_REPOSITORY_ENV and (keep_index or key != "GIT_INDEX_FILE")
+    }
+
+
+def git_output(cwd: Path, *args: str) -> str | None:
+    """Return one bounded Git stdout value without inherited repository state."""
+    try:
+        result = subprocess.run(
+            ["git", *args],
+            cwd=cwd,
+            capture_output=True,
+            check=False,
+            timeout=10,
+            env=_git_subprocess_env(),
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if result.returncode != 0:
+        return None
+    raw = result.stdout
+    if raw.endswith(b"\n"):
+        raw = raw[:-1]
+    if not raw:
+        return None
+    return os.fsdecode(raw)
 
 
 def repository_root(repo_root: Path) -> Path:
