@@ -1949,3 +1949,123 @@ def test_post_capture_only_when_cache_can_be_written(
                 assert all(not path.exists() for path in calls[-1])
                 assert [f.fingerprint for f in second] == [f.fingerprint for f in findings]
                 assert second[0].disposition is Disposition.DISMISSED
+
+
+def test_runtime_tree_digest_preserves_ordered_relative_records_and_link_identity(tmp_path):
+    import hashlib
+    import json
+
+    from code_forge import l2_snapshot_reuse as reuse
+
+    root = tmp_path / "runtime"
+    root.mkdir()
+    other = tmp_path / "standalone"
+    other.write_bytes(b"target bytes")
+    (root / "a").mkdir()
+    (root / "a" / "unicode-\N{LATIN SMALL LETTER E WITH ACUTE}").write_bytes(b"payload")
+    (root / "a" / "symlink").symlink_to(other)
+    (root / "z").write_bytes(b"last")
+    # Independent expected record stream in the existing Path DFS order:
+    # root, directory a, its lexical children, z, then the second root.
+    entries = [
+        (root, ".", root, ""),
+        (root, "a", root / "a", ""),
+        (root, os.path.join("a", "symlink"), root / "a" / "symlink", (str(other), str(other))),
+        (
+            root,
+            os.path.join("a", "unicode-\N{LATIN SMALL LETTER E WITH ACUTE}"),
+            root / "a" / "unicode-\N{LATIN SMALL LETTER E WITH ACUTE}",
+            hashlib.sha256(b"payload").hexdigest(),
+        ),
+        (root, "z", root / "z", hashlib.sha256(b"last").hexdigest()),
+        (other, ".", other, hashlib.sha256(b"target bytes").hexdigest()),
+    ]
+    expected = hashlib.sha256()
+    for owner, relative, path, content in entries:
+        info = path.lstat()
+        record = (str(owner), relative, info.st_mode, info.st_uid, info.st_gid, content)
+        if path in {root / "z", root / "a" / "unicode-\N{LATIN SMALL LETTER E WITH ACUTE}", other}:
+            record += (info.st_mtime_ns,)
+        expected.update(json.dumps(record, ensure_ascii=True).encode() + b"\n")
+    assert reuse._runtime_tree_digest((root, other)) == expected.hexdigest()
+    # A symlink into a previously admitted second root is accepted; the same
+    # link is refused when that root is no longer part of the bind plan.
+    assert reuse._runtime_tree_digest((root,)) is None
+
+
+def test_runtime_tree_digest_still_rechecks_file_after_read(tmp_path, monkeypatch):
+    from code_forge import l2_snapshot_reuse as reuse
+
+    path = tmp_path / "dependency"
+    path.write_bytes(b"ABCD")
+    original = reuse._sha256_file
+    original_stat = path.stat()
+    assert reuse._runtime_tree_digest((path,)) is not None
+
+    def change_after_hash(target):
+        result = original(target)
+        assert target == path and result is not None
+        path.write_bytes(b"WXYZ")
+        os.utime(path, ns=(original_stat.st_atime_ns, original_stat.st_mtime_ns))
+        return result
+
+    monkeypatch.setattr(reuse, "_sha256_file", change_after_hash)
+    assert reuse._runtime_tree_digest((path,)) is None
+    assert path.read_bytes() == b"WXYZ"
+
+
+def test_system_runtime_fingerprint_canonical_order_aliases_and_link_text(tmp_path):
+    import hashlib
+    import json
+
+    from code_forge import l2_snapshot_reuse as reuse
+
+    root = tmp_path / "usr"
+    root.mkdir()
+    child = root / "bin"
+    child.mkdir()
+    executable = child / "x"
+    executable.write_bytes(b"program")
+    link = child / "alias"
+    link.symlink_to("x")
+    (root / "empty").mkdir()
+    # Both exact mount destinations remain represented, but the nested mount
+    # does not duplicate the underlying tree's records.
+    binds = ((str(root), "/usr"), (str(child), "/bin"))
+    expected = hashlib.sha256(json.dumps(list(binds), ensure_ascii=True).encode())
+    for path, tail in [
+        (root, ()),
+        (child, ()),
+        (link, ("x",)),
+        (executable, (executable.stat().st_mtime_ns, hashlib.sha256(b"program").hexdigest())),
+        (root / "empty", ()),
+    ]:
+        info = path.lstat()
+        row = (str(path), info.st_mode, info.st_uid, info.st_gid, *tail)
+        expected.update(json.dumps(row, ensure_ascii=True, separators=(",", ":")).encode() + b"\n")
+    assert reuse._fingerprint_system_runtime(binds) == expected.hexdigest()
+
+
+def test_system_runtime_fingerprint_rejects_mutation_during_actual_read(tmp_path, monkeypatch):
+    import hashlib
+
+    from code_forge import l2_snapshot_reuse as reuse
+
+    root = tmp_path / "usr"
+    root.mkdir()
+    path = root / "dep"
+    path.write_bytes(b"ABCD")
+    original_stat = path.stat()
+    baseline = reuse._fingerprint_system_runtime(((str(root), "/usr"),))
+    assert baseline is not None
+    original = hashlib.file_digest
+
+    def hash_then_change(handle, digest):
+        result = original(handle, digest)
+        path.write_bytes(b"WXYZ")
+        os.utime(path, ns=(original_stat.st_atime_ns, original_stat.st_mtime_ns))
+        return result
+
+    monkeypatch.setattr(hashlib, "file_digest", hash_then_change)
+    assert reuse._fingerprint_system_runtime(((str(root), "/usr"),)) is None
+    assert path.read_bytes() == b"WXYZ"
