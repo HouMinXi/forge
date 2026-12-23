@@ -814,6 +814,8 @@ def build_l1_provider(
     review_lenses: bool = False,
     excerpt_allowance=None,
     change_analysis_text: str = "",
+    *,
+    strict_raw_json: bool = False,
 ) -> "_L1Call":
     """Build l1_provider. Returns (findings, excerpts, Usage, duration_s) 4-tuple.
 
@@ -847,7 +849,13 @@ def build_l1_provider(
         stub.is_stub_l1 = True
         return stub
 
-    from .llm_invoke import InvalidJSONResponseError, LLMInvokeError, SendDeadlineError, llm_invoke
+    from .llm_invoke import (
+        InvalidJSONResponseError,
+        LLMInvokeError,
+        SendDeadlineError,
+        _decode_reply,
+        llm_invoke,
+    )
     from .reviewer_json import (
         REVIEW_REPLY_KEYS,
         ExcerptEvidenceError,
@@ -911,7 +919,8 @@ def build_l1_provider(
         # invocation audit owner, whose lock wait is bounded, and losing that lock
         # refuses the whole session, not just the pass that lost it. CLI stays
         # serial for its own reason.
-        serial = is_cli or _serial_passes_requested()
+        # Daily rounds are all-or-nothing: validate before starting the next pass.
+        serial = strict_raw_json or is_cli or _serial_passes_requested()
 
         def _run_pass(idx):
             if origin is not None and audit_round is not None:
@@ -960,6 +969,17 @@ def build_l1_provider(
         _parallel_wall = 0.0
         if serial:
             for i in range(len(pass_configs)):
+                if strict_raw_json:
+                    result = _run_pass(i)
+                    raw = result.raw_response
+                    if (
+                        result.is_truncated
+                        or not isinstance(raw, str)
+                        or not isinstance(_decode_reply(raw, None, True), dict)
+                    ):
+                        raise ValueError("missing or invalid raw reviewer object")
+                    pass_results.append(result)
+                    continue
                 try:
                     pass_results.append(_run_pass(i))
                 except Exception as exc:  # noqa: BLE001  any failure of one

@@ -698,3 +698,19 @@ def test_explicit_context_falsifier_cannot_inherit_plain_prefix_admission(server
         with pytest.raises(RuntimeError, match="configuration changed"):
             pipeline._check_configuration()
         assert not wire
+
+
+def test_daily_falsification_does_not_speculate(server, tmp_path, monkeypatch):  # noqa: F811
+    from code_forge.review_pipeline import make_pipeline
+
+    with server(lambda *_: (200, VERDICT)) as (be, wire), review_send_admission(_limits()):
+        sm, _, _ = _workspace(tmp_path, be)
+        pipeline = make_pipeline(sm.l1_provider, sm.falsifier, 1, None)
+        assert pipeline is not None
+        for field, value in (("_strict_single_reply", True), ("_patch_boundaries", {"a": "part"})):
+            with monkeypatch.context() as scoped:
+                scoped.setattr(sm.falsifier, field, value, raising=False)
+                assert make_pipeline(sm.l1_provider, sm.falsifier, 1, None) is None
+                with pytest.raises(RuntimeError, match="configuration changed"):
+                    pipeline._check_configuration()
+        assert not wire

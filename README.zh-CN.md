@@ -177,6 +177,9 @@ code-forge doctor    # check backend reachability, config health
 code-forge verify --head INDEX    # 检查暂存区回执
 ```
 
+[Scheduled daily evidence](docs/daily-evidence.md) collects one group without granting commit credit.
+[Offline candidate replay](docs/eval/compact-candidate-replay.md) grants no review or coverage credit.
+
 ## 可选的变更分析
 
 单仓评审时，把 `REPOSITORY` 设为报告读取方约定的仓库名，`BASE` 和 `HEAD_SHA` 分别设为基线和目标提交号。

@@ -73,9 +73,7 @@ class SpeculativePipeline:
         from .falsify_real import RealFalsifier
 
         self._falsifier_input = deepcopy(self._configuration(falsifier))
-        backend, diff, rows, total_timeout, idle_timeout, _observer, _local_context = (
-            self._falsifier_input
-        )
+        backend, diff, rows, total_timeout, idle_timeout, *_ = self._falsifier_input
         self._raw_falsifier = RealFalsifier(
             backend=backend,
             diff_text=diff,
@@ -110,6 +108,8 @@ class SpeculativePipeline:
             falsifier._falsify_idle_timeout_s,
             falsifier._observer,
             getattr(falsifier, "_local_fixture_context", None),
+            falsifier._strict_single_reply,
+            falsifier._patch_boundaries,
         )
 
     def _check_configuration(self):
@@ -285,6 +285,8 @@ def make_pipeline(provider, falsifier, workers, invocation_audit):
         or invocation_audit is not None
         or falsifier._observer is not None
         or getattr(falsifier, "_local_fixture_context", None) is not None
+        or falsifier._strict_single_reply
+        or falsifier._patch_boundaries
         or getattr(provider, "_ordered_group_plain_prefix_body", None) is not provider._body
         or backend is None
         or backend.type != "api"

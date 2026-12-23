@@ -912,6 +912,7 @@ def _build_parser() -> argparse.ArgumentParser:
     # --- REVIEW subcommand: existing pipeline ---
     review_parser = subparsers.add_parser(
         "review",
+        "daily-evidence",
         help="run the full review pipeline (default)",
         description="3-state quality gate for code review",
         epilog=(
@@ -954,6 +955,12 @@ def _build_parser() -> argparse.ArgumentParser:
     review_parser.add_argument("--r7-sem-sha256")
     review_parser.add_argument("--r7-menu-bytes", type=int)
     review_parser.add_argument("--r7-menu-scope")
+    daily = subparsers.add_parser(
+        "daily-evidence", help="Collect private daily evidence, never a commit verdict"
+    )
+    daily.add_argument("--request", required=True, type=Path)
+    daily.add_argument("--request-sha256", required=True)
+    daily.add_argument("--output", required=True, type=Path)
     supplement_group = review_parser.add_mutually_exclusive_group()
     supplement_group.add_argument(
         "--prepare-l1-supplement",
@@ -3524,6 +3531,11 @@ def main() -> int:
     # Backward compat: bare `forge` (no subcommand) defaults to review
     if args.subcommand is None:
         args.subcommand = "review"
+
+    if args.subcommand == "daily-evidence":
+        from .daily_evidence import run
+
+        return run(args.request, args.request_sha256, args.output)
 
     if args.subcommand == "candidate-replay":
         from .candidate_replay import run
