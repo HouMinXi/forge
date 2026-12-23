@@ -713,6 +713,84 @@ def _evidence_only_diff(resolved, reviewed_repositories, backend) -> str | None:
     return getattr(resolved, "git_diff", None) or None
 
 
+def assemble_l1_role_prompts(
+    diff_text: str,
+    *,
+    conventions_digest: str = "",
+    post_image: str = "",
+    graph_impact_context: str = "",
+    contract_spec: str = "",
+    focus_spec: str = "",
+    manifest_spec: str = "",
+    split_context: str = "",
+    context_sources_text: str = "",
+    review_lenses: bool = False,
+    change_analysis_text: str = "",
+) -> tuple[list[tuple[str, str]], list[str]]:
+    """Pure native three-role prompt assembly shared with the local wire probe."""
+    from .reviewer_json import L1_JSON_ENCODING_GUIDANCE, REVIEW_JSON_CONTRACT
+
+    pass_configs = [
+        ("qodo", "structural code reviewer: correctness and logic errors"),
+        ("expert", "senior engineer: SOLID, architecture, security"),
+        ("adversarial", "adversarial QE: assume bugs exist"),
+    ]
+
+    # -- Build all prompts before execution -------------------------
+    # The three passes differ by one role sentence and share everything
+    # else, so the shared body is built ONCE and every prompt opens with
+    # those identical bytes. Backends cache on a common leading prefix:
+    # emitting the role first broke that prefix at character zero and made
+    # each pass pay full price for the same diff and post-image.
+    from .diff import annotated_diff_prompt_block
+
+    annotated_diff = annotated_diff_prompt_block(diff_text)
+
+    shared = REVIEW_JSON_CONTRACT
+    if review_lenses:
+        from .lenses import LENS_BLOCK
+
+        shared += LENS_BLOCK
+    shared += L1_JSON_ENCODING_GUIDANCE
+    if manifest_spec:
+        shared += "\n" + manifest_spec.strip() + "\n"
+    if post_image:
+        shared += "\n## Post-Image (current file content)\n" + post_image + "\n"
+    if conventions_digest:
+        shared += "\n## Conventions Digest\n" + conventions_digest + "\n"
+    if graph_impact_context:
+        shared += "\n## Blast Radius Context\n" + graph_impact_context + "\n"
+    if context_sources_text:
+        # Phase 59-B2: facts from context_sources.gather (MCP servers
+        # and the like). Empty text adds nothing, so every prompt
+        # built before this parameter existed is byte-identical.
+        shared += "\n## Context Sources\n" + context_sources_text + "\n"
+    if contract_spec:
+        shared += "\n## Design Intent\n" + contract_spec + "\n"
+    if focus_spec:
+        shared += (
+            "\n## Review Focus\n"
+            + focus_spec
+            + "\nPrioritize findings in these areas; in your response, "
+            + "state whether each area was checked.\n"
+        )
+    if split_context:
+        shared += "\n## Split Review Context\n" + split_context + "\n"
+    if change_analysis_text:
+        shared += "\n## Behaviour Under Review\n" + change_analysis_text + "\n"
+    shared += annotated_diff
+
+    prompts = [shared + "\nYou are a " + role + ". Review this diff.\n" for _pn, role in pass_configs]
+    if review_lenses:
+        # The selection line is the only per-pass lens byte, so it goes
+        # after the role sentence and the shared prefix stays shared.
+        from .lenses import selection_line
+
+        prompts = [p + selection_line(pn) for p, (pn, _role) in zip(prompts, pass_configs, strict=True)]
+
+    return pass_configs, prompts
+
+
 def build_l1_provider(
     engine: str,
     resolved: "ResolvedReview",
@@ -770,8 +848,6 @@ def build_l1_provider(
 
     from .llm_invoke import InvalidJSONResponseError, LLMInvokeError, SendDeadlineError, llm_invoke
     from .reviewer_json import (
-        L1_JSON_ENCODING_GUIDANCE,
-        REVIEW_JSON_CONTRACT,
         REVIEW_REPLY_KEYS,
         ExcerptEvidenceError,
         MissingExcerptEvidenceError,
@@ -800,67 +876,19 @@ def build_l1_provider(
         if not diff_text:
             return ([], [], Usage(), 0.0)
 
-        pass_configs = [
-            ("qodo", "structural code reviewer: correctness and logic errors"),
-            ("expert", "senior engineer: SOLID, architecture, security"),
-            ("adversarial", "adversarial QE: assume bugs exist"),
-        ]
-
-        # -- Build all prompts before execution -------------------------
-        # The three passes differ by one role sentence and share everything
-        # else, so the shared body is built ONCE and every prompt opens with
-        # those identical bytes. Backends cache on a common leading prefix:
-        # emitting the role first broke that prefix at character zero and made
-        # each pass pay full price for the same diff and post-image.
-        from .diff import annotated_diff_prompt_block
-
-        annotated_diff = annotated_diff_prompt_block(diff_text)
-
-        shared = REVIEW_JSON_CONTRACT
-        if review_lenses:
-            from .lenses import LENS_BLOCK
-
-            shared += LENS_BLOCK
-        shared += L1_JSON_ENCODING_GUIDANCE
-        if manifest_spec:
-            shared += "\n" + manifest_spec.strip() + "\n"
-        if post_image:
-            shared += "\n## Post-Image (current file content)\n" + post_image + "\n"
-        if conventions_digest:
-            shared += "\n## Conventions Digest\n" + conventions_digest + "\n"
-        if graph_impact_context:
-            shared += "\n## Blast Radius Context\n" + graph_impact_context + "\n"
-        if context_sources_text:
-            # Phase 59-B2: facts from context_sources.gather (MCP servers
-            # and the like). Empty text adds nothing, so every prompt
-            # built before this parameter existed is byte-identical.
-            shared += "\n## Context Sources\n" + context_sources_text + "\n"
-        if contract_spec:
-            shared += "\n## Design Intent\n" + contract_spec + "\n"
-        if focus_spec:
-            shared += (
-                "\n## Review Focus\n"
-                + focus_spec
-                + "\nPrioritize findings in these areas; in your response, "
-                + "state whether each area was checked.\n"
-            )
-        if split_context:
-            shared += "\n## Split Review Context\n" + split_context + "\n"
-        if change_analysis_text:
-            shared += "\n## Behaviour Under Review\n" + change_analysis_text + "\n"
-        shared += annotated_diff
-
-        prompts = [
-            shared + "\nYou are a " + role + ". Review this diff.\n" for _pn, role in pass_configs
-        ]
-        if review_lenses:
-            # The selection line is the only per-pass lens byte, so it goes
-            # after the role sentence and the shared prefix stays shared.
-            from .lenses import selection_line
-
-            prompts = [
-                p + selection_line(pn) for p, (pn, _role) in zip(prompts, pass_configs, strict=True)
-            ]
+        pass_configs, prompts = assemble_l1_role_prompts(
+            diff_text,
+            conventions_digest=conventions_digest,
+            post_image=post_image,
+            graph_impact_context=graph_impact_context,
+            contract_spec=contract_spec,
+            focus_spec=focus_spec,
+            manifest_spec=manifest_spec,
+            split_context=split_context,
+            context_sources_text=context_sources_text,
+            review_lenses=review_lenses,
+            change_analysis_text=change_analysis_text,
+        )
 
         supplement = getattr(call, "supplement", None)
         if supplement is not None:

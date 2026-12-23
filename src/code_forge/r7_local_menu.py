@@ -165,6 +165,7 @@ class GraphSnapshot:
     nodes: tuple[GraphNode, ...] = ()
     edges: tuple[tuple[str, str, str], ...] = ()
     provenance: dict | None = None
+    role_specs: tuple[dict, ...] = ()
 
 
 def _graph_snapshot(path: Path, review: FrozenReview, scope: str) -> GraphSnapshot:
@@ -342,14 +343,23 @@ def _final_local_payload(prompt: LocalEvidenceInput, backend: BackendConfig) -> 
 
 
 def _prepare(
-    review: FrozenReview, selection: Nomination, limit: int, backend: BackendConfig
+    review: FrozenReview,
+    selection: Nomination,
+    limit: int,
+    backend: BackendConfig,
+    *,
+    role_prompt: str | None = None,
 ) -> Prepared:
     index = GroupIndex(selection.groups)
     rejected = index.close(selection.initial_deleted)
     selected = {_key(item) for item in selection.aliases.values()} - rejected.members
     initial_ns = uuid.uuid4().hex
     spans: dict[_Key, SourceSpan] = {_key(item): item.span for item in selection.aliases.values()}
-    base_text = "Synthetic local G1 wire probe only. No review verdict.\n" + review.diff
+    base_text = (
+        role_prompt
+        if role_prompt is not None
+        else "Synthetic local G1 wire probe only. No review verdict.\n" + review.diff
+    )
 
     def render(keys: set[_Key], namespace: str) -> LocalEvidenceInput:
         registrations = []
@@ -513,6 +523,7 @@ def run_cli(argv: list[str], cwd: Path) -> int:
     graph_options.add_argument("--r7-local-menu", type=Path)
     graph_options.add_argument("--r7-local-sem", type=Path)
     parser.add_argument("--r7-sem-sha256")
+    parser.add_argument("--r7-local-role-groups", choices=("single", "grouped"))
     parser.add_argument("--r7-menu-bytes", type=int, required=True)
     parser.add_argument("--r7-menu-scope", required=True)
     args = parser.parse_args(argv[1:])
@@ -534,12 +545,20 @@ def run_cli(argv: list[str], cwd: Path) -> int:
         ):
             raise MenuError("invalid explicit probe budget or scope")
         review = FrozenReview.read(cwd, args.baseline, args.head)
+        if args.r7_local_role_groups is not None and args.r7_local_sem is None:
+            raise MenuError("native role/group probe requires explicit pinned real sem")
         if args.r7_local_sem is not None:
             if args.r7_sem_sha256 is None:
                 raise MenuError("explicit sem executable SHA-256 pin required")
             from .r7_local_sem import acquire
 
-            graph = acquire(args.r7_local_sem, args.r7_sem_sha256, review, args.r7_menu_scope)
+            graph = acquire(
+                args.r7_local_sem,
+                args.r7_sem_sha256,
+                review,
+                args.r7_menu_scope,
+                role_mode=args.r7_local_role_groups,
+            )
         else:
             if args.r7_sem_sha256 is not None:
                 raise MenuError("sem SHA-256 pin requires the explicit sem lane")
@@ -569,16 +588,26 @@ def run_cli(argv: list[str], cwd: Path) -> int:
                 stream=False,
                 max_tokens=64,
             )
-            prepared = _prepare(review, selection, args.r7_menu_bytes, backend)
-            receipt.update(prepared.trace)
-            _invoke_openai_impl(prepared.prompt, backend, "synthetic-not-a-secret", 5)
-            if captured != [prepared.payload]:
-                raise MenuError("independent receiver bytes do not match final verified body")
+            if args.r7_local_role_groups is None:
+                prepared = _prepare(review, selection, args.r7_menu_bytes, backend)
+                receipt.update(prepared.trace)
+                _invoke_openai_impl(prepared.prompt, backend, "synthetic-not-a-secret", 5)
+                if captured != [prepared.payload]:
+                    raise MenuError("independent receiver bytes do not match final verified body")
+                count = len(prepared.trace["manifest"]["entries"])
+            else:
+                from .r7_local_role_groups import observe_roles
+
+                observe_roles(
+                    graph, review, args.r7_menu_scope, args.r7_menu_bytes, backend, captured, receipt
+                )
+                # observe_roles only returns after every staged role/group
+                # body is received and independently verified.
+                count = sum(len(row["manifest"]["entries"]) for row in receipt["role_requests"])
             receipt["status"] = "local_wire_observed"
             receipt["wire_status"] = "verified"
             # Admission alone does not prove any graph source survived the
             # budget/visibility checks or was sent to the owned receiver.
-            count = len(prepared.trace["manifest"]["entries"])
             receipt["visible_graph_block_count"] = count
             if count:
                 if graph.status == "acquired_real_sem_frozen":

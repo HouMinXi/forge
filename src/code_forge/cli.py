@@ -946,6 +946,11 @@ def _build_parser() -> argparse.ArgumentParser:
         type=Path,
         help="experimental pinned sem graph on a bounded frozen Python-only copy",
     )
+    review_parser.add_argument(
+        "--r7-local-role-groups",
+        choices=("single", "grouped"),
+        help="controlled local-only native role/group assembly, never a review verdict",
+    )
     review_parser.add_argument("--r7-sem-sha256")
     review_parser.add_argument("--r7-menu-bytes", type=int)
     review_parser.add_argument("--r7-menu-scope")
@@ -1971,12 +1976,52 @@ def _split_context_for_group(group_name: str, cross_group_edges: list) -> str:
     )
 
 
+def _assemble_group_specs(
+    resolved, cwd, groups, cross_edges, conventions_digest, *, frozen_sources=None
+) -> list[dict]:
+    """Native grouped diff partition and per-group prompt context construction."""
+    from .diff import split_diff_for_groups
+
+    import dataclasses as _dc
+
+    _specs = []
+    _group_diffs = split_diff_for_groups(resolved.git_diff or "", (_g.members for _g in groups))
+    for _g, _gdiff in zip(groups, _group_diffs, strict=True):
+        # Reuse the outer conventions snapshot for this review run
+        # (including ""); mid-run worktree edits do not trigger
+        # per-group conventions rescans.
+        _pi_g, _conv_g = _assemble_post_image(
+            cwd,
+            _gdiff,
+            conventions_digest=conventions_digest,
+            **({} if frozen_sources is None else {"frozen_sources": frozen_sources}),
+        )
+        _specs.append(
+            {
+                "name": _g.name,
+                "resolved": _dc.replace(
+                    resolved,
+                    git_diff=_gdiff,
+                    source_files=[Path(m) for m in _g.members],
+                ),
+                "post_image": _pi_g,
+                "conventions_digest": _conv_g,
+                "split_context": _split_context_for_group(
+                    _g.name,
+                    cross_edges,
+                ),
+            }
+        )
+    return _specs
+
+
 def _assemble_post_image(
     cwd: Path,
     diff_text: str,
     context_lines: int = 40,
     *,
     conventions_digest: str | None = None,
+    frozen_sources: Mapping[str, bytes] | None = None,
 ) -> tuple[str, str]:
     """Build post-image content and conventions digest for reviewer context.
 
@@ -1999,6 +2044,8 @@ def _assemble_post_image(
     Metadata-only changes use the existing destination file. Git-deleted
     entries are excluded even if local contents remain on disk. Missing
     positive paths and binary contents are skipped by the reader below.
+    The explicit frozen experiment may supply previously verified blob bytes;
+    then the reader must not consult mutable files, even for missing paths.
     """
     from .diff import get_changed_files, get_removed_files, parse_diff_hunks
 
@@ -2012,12 +2059,22 @@ def _assemble_post_image(
             continue
         fp = cwd / cf
         try:
-            st = fp.stat()
-            if st.st_size > cap:
-                with open(fp, "rb") as fh:
-                    raw = fh.read(cap)
-                if b"\x00" in raw[:1024]:
+            if frozen_sources is not None:
+                raw = frozen_sources.get(cf)
+                if raw is None:
                     continue
+                truncated = len(raw) > cap
+                raw = raw[:cap]
+            else:
+                truncated = fp.stat().st_size > cap
+                if truncated:
+                    with open(fp, "rb") as fh:
+                        raw = fh.read(cap)
+                else:
+                    raw = fp.read_bytes()
+            if b"\x00" in raw[:1024]:
+                continue
+            if truncated:
                 # Cut at the last newline, not mid-line: a partial final
                 # line would make splitlines() report one giant first
                 # line, every diff hunk would fall past it, and the
@@ -2027,14 +2084,7 @@ def _assemble_post_image(
                 nl = raw.rfind(b"\n")
                 if nl != -1:
                     raw = raw[:nl]
-                text = raw.decode("utf-8", errors="replace")
-                truncated = True
-            else:
-                raw = fp.read_bytes()
-                if b"\x00" in raw[:1024]:
-                    continue
-                text = raw.decode("utf-8", errors="replace")
-                truncated = False
+            text = raw.decode("utf-8", errors="replace")
             text, windowed = _window_file_text(
                 text,
                 hunk_map.get(cf, []),
@@ -3537,6 +3587,7 @@ def main() -> int:
             for key in (
                 "r7_local_menu",
                 "r7_local_sem",
+                "r7_local_role_groups",
                 "r7_sem_sha256",
                 "r7_menu_bytes",
                 "r7_menu_scope",
@@ -5776,7 +5827,6 @@ def _run(args, env, cwd: Path, *, audit_diagnostics=None) -> Verdict:
         )
     else:
         from .graph_triage import _run_sem
-        from .diff import split_diff_for_groups
 
         _sem_outcome = _run_sem(resolved.git_diff or "", cwd)
         _changes = _sem_outcome.entities if _sem_outcome.completed else []
@@ -5838,37 +5888,9 @@ def _run(args, env, cwd: Path, *, audit_diagnostics=None) -> Verdict:
                 change_analysis_text=_change_analysis_text,
             )
         else:
-            import dataclasses as _dc
-
-            _specs = []
-            _group_diffs = split_diff_for_groups(
-                resolved.git_diff or "", (_g.members for _g in _review_groups)
+            _specs = _assemble_group_specs(
+                resolved, cwd, _review_groups, _grouping.cross_group_edges, _conv_digest_a
             )
-            for _g, _gdiff in zip(_review_groups, _group_diffs, strict=True):
-                # Reuse the outer conventions snapshot for this review run
-                # (including ""); mid-run worktree edits do not trigger
-                # per-group conventions rescans.
-                _pi_g, _conv_g = _assemble_post_image(
-                    cwd,
-                    _gdiff,
-                    conventions_digest=_conv_digest_a,
-                )
-                _specs.append(
-                    {
-                        "name": _g.name,
-                        "resolved": _dc.replace(
-                            resolved,
-                            git_diff=_gdiff,
-                            source_files=[Path(m) for m in _g.members],
-                        ),
-                        "post_image": _pi_g,
-                        "conventions_digest": _conv_g,
-                        "split_context": _split_context_for_group(
-                            _g.name,
-                            _grouping.cross_group_edges,
-                        ),
-                    }
-                )
             print(
                 "grouping: %d files -> %d review groups "
                 "(est %d tok > budget %d)"
