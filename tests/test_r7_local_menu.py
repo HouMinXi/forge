@@ -106,15 +106,18 @@ def _sql(graph, sql, args=()):
         db.execute(sql, args)
 
 
-def _invoke(repo, base, head, graph, limit=524288, fault=None, extra=()):
+def _invoke(repo, base, head, graph, limit=524288, fault=None, extra=(), sem_pin=None):
     params = [
         "review",
         "--baseline",
         base,
         "--head",
         head,
-        "--r7-local-menu",
-        str(graph),
+        *(
+            ["--r7-local-menu", str(graph)]
+            if sem_pin is None
+            else ["--r7-local-sem", str(graph), "--r7-sem-sha256", sem_pin]
+        ),
         "--r7-menu-scope",
         SCOPE,
         "--r7-menu-bytes",
@@ -139,6 +142,16 @@ def _invoke(repo, base, head, graph, limit=524288, fault=None, extra=()):
 import json,sys
 from code_forge import r7_local_menu as g, cli, backend, llm_invoke as native
 mode={fault!r}
+if mode == "sem_adapter_fixture":
+    from code_forge import r7_local_sem as sem
+    # Exercise real CLI and acquisition/materialization/typing with a
+    # deterministic graph producer, not an installed sem binary.
+    sem._loopback_only=lambda: True
+    def tool_run(fd, binary, argv, root, env, deadline):
+        if argv == ("--version",):
+            return b"sem 0.30.1"
+        return (root / "graph.py").read_bytes().split(b"\\n", 1)[0][1:]
+    sem._tool_run=tool_run
 def fail(*args, **kwargs):
     raise AssertionError("backend or credential lookup on local fixture lane")
 backend.resolve_backend=cli._check_backend_credentials=fail
@@ -179,7 +192,7 @@ if mode == "native_drift":
         try:return native_send(*a,**kw)
         finally:native._correction_request_payload=old
     g._invoke_openai_impl=drift
-elif mode != "trap":
+elif mode not in ("trap", "sem_adapter_fixture"):
     g._final_local_payload=mutate
 sys.argv=["code-forge",*{params!r}]
 raise SystemExit(cli.main())
@@ -293,6 +306,9 @@ def test_actual_cli_two_frozen_trees_select_distinct_qualified_callees(two_trees
         graph = _graph(repo, head, tmp_path / (head + ".db"))
         receipt = _invoke(repo, base, head, graph, fault="trap")
         assert receipt["graph_status"] == "acquired_fixture_graph"
+        assert receipt["wire_status"] == "verified"
+        assert receipt["graph_qualification"] == "fixture_blocks_verified"
+        assert receipt["visible_graph_block_count"] == 2
         assert _paths(receipt) == {"a.py", expected}
         chosen = next(b for b in _blocks(receipt) if b["span"]["path"] == expected)
         assert chosen["source_text"] == f"def same():\n    return {marker}\n"
@@ -398,6 +414,9 @@ def test_actual_cli_unproven_graph_retains_only_base_diff(two_trees, tmp_path, b
         _sql(graph, "ALTER TABLE nodes DROP COLUMN blob_oid")
     receipt = _invoke(repo, base, h1, graph)
     assert _paths(receipt) == set()
+    assert receipt["wire_status"] == "verified"
+    assert receipt["graph_qualification"] == "not_qualified"
+    assert receipt["visible_graph_block_count"] == 0
     content = json.loads(receipt["captured"][0]["body"])["messages"][0]["content"]
     assert "diff --git a/a.py b/a.py" in content[0]["text"]
     assert receipt["omitted"] or receipt["graph_status"] != "acquired_fixture_graph"
@@ -416,6 +435,10 @@ def test_actual_cli_exact_budget_required_pair_and_independent_neighbor(two_tree
     assert any(item[0] == "n.py" for item in together["budget_deleted"])
     short = _invoke(repo, base, h1, graph, size - 1)
     assert not (_paths(short) & {"a.py", "b.py"})
+    assert short["wire_status"] == "verified"
+    assert _paths(short) == {"n.py"}
+    assert short["graph_qualification"] == "fixture_blocks_verified"
+    assert short["visible_graph_block_count"] == 1
     assert {item[0] for item in short["deleted"]} >= {"a.py", "b.py"}
 
 
@@ -489,6 +512,9 @@ def test_actual_cli_base_diff_budget_fails_closed(two_trees, tmp_path):
     graph = _graph(repo, h1, tmp_path / "budget.db")
     receipt = _invoke(repo, base, h1, graph, 1)
     assert receipt["status"] == "incomplete" and receipt["post_count"] == 0
+    assert receipt["wire_status"] == "not_verified"
+    assert receipt["graph_qualification"] == "not_qualified"
+    assert receipt["visible_graph_block_count"] == 0
 
 
 def test_actual_cli_refuses_normal_provider_options(two_trees, tmp_path):
@@ -497,3 +523,80 @@ def test_actual_cli_refuses_normal_provider_options(two_trees, tmp_path):
     proc = _invoke(repo, base, h1, graph, extra=("--backend", "not-allowed"))
     assert proc.returncode == 2 and not proc.stdout
     assert "unrecognized arguments" in proc.stderr
+
+
+@pytest.mark.parametrize("scenario", ["visible", "rejected", "budget", "pure-delete"])
+def test_actual_cli_sem_wire_qualification(tmp_path, scenario):
+    repo = _repo(tmp_path / "toy-sem")
+    _write(
+        repo, "entry.py", "from callee import target\ndef call():\n    unused = 1\n    return target()\n"
+    )
+    _write(repo, "callee.py", "def target():\n    return 3\n")
+    graph = {
+        "entities": [
+            {
+                "id": "entry.py::function::call",
+                "name": "call",
+                "filePath": "entry.py",
+                "entityType": "function",
+                "startLine": 2,
+                "endLine": 3,
+            },
+            {
+                "id": "callee.py::function::target",
+                "name": "target",
+                "filePath": "callee.py",
+                "entityType": "function",
+                "startLine": 1,
+                "endLine": 2,
+            },
+        ],
+        "edges": [
+            {
+                "fromEntity": "entry.py::function::call",
+                "toEntity": "callee.py::function::target",
+                "refType": "calls",
+            }
+        ],
+        "stats": {"entityCount": 2, "edgeCount": 1},
+    }
+    _write(repo, "graph.py", "#" + json.dumps(graph) + "\n")
+    base = _commit(repo)
+    line = "    return target()\n" if scenario == "pure-delete" else "    return target() + 2\n"
+    _write(repo, "entry.py", "from callee import target\ndef call():\n" + line)
+    head = _commit(repo)
+    # The executable hash is real, only the deterministic sem command seam
+    # and network predicate are substituted in the subprocess.
+    binary = Path(sys.executable).resolve()
+    pin = hashlib.sha256(binary.read_bytes()).hexdigest()
+    if scenario == "rejected":
+        pin = "0" * 64
+    options = {"fault": "sem_adapter_fixture", "sem_pin": pin}
+    result = _invoke(repo, base, head, binary, **options)
+    if scenario == "budget":
+        assert _paths(result) == {"entry.py", "callee.py"}
+        result = _invoke(repo, base, head, binary, result["captured"][0]["body_bytes"] - 1, **options)
+    assert result["wire_status"] == "verified"
+    assert result["status"] == "local_wire_observed"
+    if scenario == "rejected":
+        assert result["graph_status"] == "sem_executable_digest_mismatch"
+    else:
+        assert result["graph_status"] == "acquired_real_sem_frozen"
+        assert result["graph_provenance"]["typed_acquisition"] is True
+        assert result["graph_provenance"]["inventory_reverified"] is True
+    if scenario == "visible":
+        assert result["graph_qualification"] == "real_sem_blocks_verified"
+        assert result["visible_graph_block_count"] == 2
+        assert _paths(result) == {"entry.py", "callee.py"}
+    else:
+        assert result["graph_qualification"] == "not_qualified"
+        assert result["visible_graph_block_count"] == 0
+        assert _paths(result) == set()
+        if scenario == "pure-delete":
+            from code_forge.r7_local_menu import FrozenReview
+
+            review = FrozenReview.read(repo, base, head)
+            assert not any(
+                line.startswith("+") and not line.startswith("+++") for line in review.diff.splitlines()
+            )
+            assert b"def call():" in _git(repo, "show", f"{head}:entry.py")

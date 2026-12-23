@@ -24,7 +24,20 @@ code-forge review --baseline FULL_BASE_COMMIT --head FULL_HEAD_COMMIT \
 The three R7 options are required together. Ordinary review options
 (including backend selection and mode) are rejected on this lane. Exit 3
 (PENDING) means the exact verified bytes were observed at the owned receiver;
-exit 2 means the probe was incomplete/refused. Neither exit is review PASS.
+exit 2 means that successful wire verification was not established. Neither
+exit is review PASS. The consumer must check the receipt, not just exit 3:
+`wire_status` is `verified` or `not_verified`; `graph_qualification` is one of
+`real_sem_blocks_verified` (the pinned real-sem graph was acquired and at
+least one verified source block was actually sent), `fixture_blocks_verified`
+(the fixture graph supplied verified wire blocks, not real sem), or
+`not_qualified` (no verified graph blocks, including rejection, budget or
+visibility loss, and incomplete wire verification). `visible_graph_block_count`
+counts the graph blocks in the verified receiver body, zero when wire is
+not verified. A diff-only successful POST remains exit 3/PENDING even when
+explicit real sem was requested and rejected. Consumers claiming real-sem
+wire qualification must require `real_sem_blocks_verified`, not acquisition
+alone or a successful wire exit. None of these statuses attest semantic
+edge correctness, complete graph coverage, or review credit.
 The JSON record always says `current_run_credit: false`. It includes any
 captured request bytes; use only non-sensitive fixture data.
 
@@ -47,7 +60,12 @@ extended fixture fields are required:
 The producer selects from graph rows touching added post-image hunk lines,
 materializes only ordinary frozen Git entries matching their blob, and
 preserves the base diff when graph context is missing, stale, ambiguous or
-unsupported. Required pairs are frozen before budget trimming. Their
+unsupported. Pure-deletion hunks have no added post-image lines, so this
+G1 nomination rule does not nominate an otherwise retained function solely
+because lines were removed. A verified real graph may therefore yield
+only the base diff and `not_qualified`. No deleted-entity mapping or
+coverage of all modified entities is claimed. Required pairs are frozen
+before budget trimming. Their
 canonical overlap/alias closure is removed as a unit on missing or
 over-budget context. Budget is the actual UTF-8 byte count of the native
 JSON body; independent neighbors are admitted after required components.

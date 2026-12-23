@@ -521,6 +521,9 @@ def run_cli(argv: list[str], cwd: Path) -> int:
         "current_run_credit": False,
         "full_r7_qualified": False,
         "status": "incomplete",
+        "wire_status": "not_verified",
+        "graph_qualification": "not_qualified",
+        "visible_graph_block_count": 0,
         "post_count": 0,
         "body_limit": args.r7_menu_bytes,
     }
@@ -572,6 +575,16 @@ def run_cli(argv: list[str], cwd: Path) -> int:
             if captured != [prepared.payload]:
                 raise MenuError("independent receiver bytes do not match final verified body")
             receipt["status"] = "local_wire_observed"
+            receipt["wire_status"] = "verified"
+            # Admission alone does not prove any graph source survived the
+            # budget/visibility checks or was sent to the owned receiver.
+            count = len(prepared.trace["manifest"]["entries"])
+            receipt["visible_graph_block_count"] = count
+            if count:
+                if graph.status == "acquired_real_sem_frozen":
+                    receipt["graph_qualification"] = "real_sem_blocks_verified"
+                elif graph.status == "acquired_fixture_graph":
+                    receipt["graph_qualification"] = "fixture_blocks_verified"
         finally:
             server.shutdown()
             server.server_close()
