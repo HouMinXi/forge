@@ -936,6 +936,19 @@ def _build_parser() -> argparse.ArgumentParser:
         ),
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )
+    review_parser.add_argument(
+        "--r7-local-menu",
+        type=Path,
+        help="experimental frozen graph menu, own local receiver only; never a review verdict",
+    )
+    review_parser.add_argument(
+        "--r7-local-sem",
+        type=Path,
+        help="experimental pinned sem graph on a bounded frozen Python-only copy",
+    )
+    review_parser.add_argument("--r7-sem-sha256")
+    review_parser.add_argument("--r7-menu-bytes", type=int)
+    review_parser.add_argument("--r7-menu-scope")
     supplement_group = review_parser.add_mutually_exclusive_group()
     supplement_group.add_argument(
         "--prepare-l1-supplement",
@@ -3517,6 +3530,22 @@ def main() -> int:
 
     # Route to subcommand handler
     if args.subcommand == "review":
+        # This explicit experimental lane is deliberately dispatched before
+        # normal backend/config/credential resolution. It cannot earn credit.
+        if any(
+            getattr(args, key, None) is not None
+            for key in (
+                "r7_local_menu",
+                "r7_local_sem",
+                "r7_sem_sha256",
+                "r7_menu_bytes",
+                "r7_menu_scope",
+            )
+        ):
+            from .r7_local_menu import run_cli
+
+            return run_cli(argv, Path.cwd())
+
         from .llm_invoke import AuditPersistenceError, LLMInvokeError
         from .invocation_review import ReviewAuditDiagnostics
 

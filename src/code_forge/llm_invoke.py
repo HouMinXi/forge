@@ -5406,6 +5406,36 @@ def _invoke_openai(
                 raise
 
 
+def _openai_body(content: str | list[dict[str, str]], backend: BackendConfig) -> tuple[dict, int]:
+    """Shared native request fields; local menu budgeting uses the same serializer."""
+    body = {
+        "model": backend.model,
+        "messages": [
+            {
+                "role": "user",
+                "content": content,
+            }
+        ],
+    }
+    resolved_cap = _apply_params(
+        body,
+        backend,
+        outcap_key="max_completion_tokens",
+        allow_thinking=True,
+        allow_effort=True,
+        default_temperature=0.0,
+        field_selects_key=True,
+    )
+
+    return body, resolved_cap
+
+
+def _explicit_local_openai_payload(prompt: LocalEvidenceInput, backend: BackendConfig) -> bytes:
+    """Measure the native fixture body without opening transport."""
+    body, _ = _openai_body(prompt.content(), backend)
+    return _correction_request_payload(body)
+
+
 def _invoke_openai_impl(
     prompt: str | LocalEvidenceInput,
     backend: BackendConfig,
@@ -5451,24 +5481,7 @@ def _invoke_openai_impl(
         },
         backend,
     )
-    body = {
-        "model": backend.model,
-        "messages": [
-            {
-                "role": "user",
-                "content": content,
-            }
-        ],
-    }
-    resolved_cap = _apply_params(
-        body,
-        backend,
-        outcap_key="max_completion_tokens",
-        allow_thinking=True,
-        allow_effort=True,
-        default_temperature=0.0,
-        field_selects_key=True,
-    )
+    body, resolved_cap = _openai_body(content, backend)
 
     try:
         payload = _correction_request_payload(body)

@@ -70,6 +70,7 @@ class FrozenSource:
         blob_limit: int,
         cache_limit: int,
         git_timeout: float,
+        isolated_git: bool = False,
     ) -> None:
         if not repo_scope or not _OID.fullmatch(tree_oid):
             raise FrozenSourceError("explicit repository scope and tree object ID required")
@@ -83,6 +84,7 @@ class FrozenSource:
         self.blob_limit = blob_limit
         self.cache_limit = cache_limit
         self.git_timeout = git_timeout
+        self.isolated_git = isolated_git
         self._cache: OrderedDict[str, _Blob] = OrderedDict()
         self.cache_bytes = 0
         self.git_calls = 0
@@ -93,7 +95,17 @@ class FrozenSource:
 
     def _git(self, *args: str) -> bytes:
         # An explicit repository must not be redirected by ambient Git variables.
-        env = {key: value for key, value in os.environ.items() if not key.startswith("GIT_")}
+        if self.isolated_git:
+            # The controlled local fixture does not forward backend secrets
+            # or interpret inherited Git configuration/credentials.
+            env = {
+                k: os.environ[k]
+                for k in ("PATH", "SYSTEMROOT", "LANG", "LC_ALL", "TMPDIR", "TMP", "TEMP")
+                if k in os.environ
+            }
+            env.update(GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull, GIT_TERMINAL_PROMPT="0")
+        else:
+            env = {key: value for key, value in os.environ.items() if not key.startswith("GIT_")}
         env.update(GIT_NO_REPLACE_OBJECTS="1", GIT_NO_LAZY_FETCH="1", GIT_OPTIONAL_LOCKS="0")
         self.git_calls += 1
         try:
