@@ -1,6 +1,6 @@
 """Synthetic continuation accounting, not live billing or full wire retention."""
 
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 import pytest
 
@@ -191,6 +191,27 @@ def test_wider_success_keeps_unknown_and_zero_contract(run, prior, wide, expecte
     assert result.is_truncated
     assert calls.call_args_list[-1].args[0] == "original prompt"
     assert [call.args[1].max_tokens for call in calls.call_args_list] == [100, 100, 100, 200]
+
+
+def test_cancelled_continuation_is_not_rewritten_as_exhaustion():
+    backend = BackendConfig(
+        "local-mock",
+        "api",
+        "mock",
+        format="openai",
+        base_url="http://127.0.0.1:1",
+        max_tokens=10,
+        stream=False,
+    )
+    truncated = invoke._TruncatedResponse(
+        "cut",
+        "partial {",
+        {"prompt_tokens": 1, "completion_tokens": 1},
+        False,
+    )
+    with patch.object(invoke, "_invoke_openai", side_effect=invoke.InvocationCancelledError()):
+        with pytest.raises(invoke.InvocationCancelledError):
+            invoke._continue_truncated("prompt", backend, "key", 2, truncated, None)
 
 
 def test_json_correction_truncation_does_not_enter_wider_or_double_count(run):

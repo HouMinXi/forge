@@ -6964,6 +6964,7 @@
     "tests/test_continuation_failure_contract.py::test_invoke_error_is_folded_and_logged",
     "tests/test_continuation_failure_contract.py::test_non_envelope_json_names_itself",
     "tests/test_continuation_failure_contract.py::test_truncated_continuation_names_the_partial",
+    "tests/test_continuation_usage.py::test_cancelled_continuation_is_not_rewritten_as_exhaustion",
     "tests/test_continuation_usage.py::test_failed_continuation_counts_survive_success_or_exhaustion[False]",
     "tests/test_continuation_usage.py::test_failed_continuation_counts_survive_success_or_exhaustion[True]",
     "tests/test_continuation_usage.py::test_failed_continuation_metadata_keeps_unknown_fields[partial]",
