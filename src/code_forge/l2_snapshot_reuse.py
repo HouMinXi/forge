@@ -239,11 +239,27 @@ def hash_worktree_closure(
     return _worktree_manifest_digest(source_root, paths) if paths is not None else None
 
 
+def _materialized_parent_dirs(admitted: set[str]) -> set[str]:
+    """Collect ancestor names once per distinct prefix of validated POSIX paths."""
+    if os.name != "posix":
+        return {p.as_posix() for rel in admitted for p in Path(rel).parents}
+    parents = {"."} if admitted else set()
+    for rel in admitted:
+        # Validate before deriving lexical parents; the byte digest independently
+        # repeats admission when it opens the files.
+        _validate_rel_parts(rel)
+        parent = rel.rpartition("/")[0]
+        while parent and parent not in parents:
+            parents.add(parent)
+            parent = parent.rpartition("/")[0]
+    return parents
+
+
 def materialized_worktree_digest(dest: Path, admitted_paths: list[str]) -> str | None:
     """Re-read the tree that will be mounted and refuse unexpected entries."""
     admitted = set(admitted_paths)
-    parents = {p.as_posix() for rel in admitted for p in Path(rel).parents}
     try:
+        parents = _materialized_parent_dirs(admitted)
         pending = [(os.fspath(dest), "")]
         while pending:
             directory, prefix = pending.pop()
@@ -260,7 +276,7 @@ def materialized_worktree_digest(dest: Path, admitted_paths: list[str]) -> str |
                         return None
         result = _worktree_manifest_digest(dest, admitted_paths)
         return result[0] if result is not None else None
-    except OSError:
+    except (OSError, ValueError):
         return None
 
 

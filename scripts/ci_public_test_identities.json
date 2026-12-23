@@ -20057,6 +20057,8 @@
     "tests/test_l2_snapshot_reuse.py::test_local_parity_mismatch_yields_incomplete_zero_credit_no_cache_no_pass",
     "tests/test_l2_snapshot_reuse.py::test_materialized_inventory_refuses_unexpected_empty_directory_and_special_entries",
     "tests/test_l2_snapshot_reuse.py::test_materialized_inventory_requires_fresh_lstat_before_hashing",
+    "tests/test_l2_snapshot_reuse.py::test_materialized_parent_prefixes_match_pathlib_for_canonical_paths",
+    "tests/test_l2_snapshot_reuse.py::test_materialized_parent_prefixes_refuse_invalid_paths_and_preserve_missing_ancestors",
     "tests/test_l2_snapshot_reuse.py::test_real_bwrap_subprocess_exit0_mismatch_and_timeout_process_group_cleanup",
     "tests/test_l2_snapshot_reuse.py::test_real_native_invalidation_external_trusted_gate_config_change",
     "tests/test_l2_snapshot_reuse.py::test_real_native_invalidation_tracked_and_untracked_test_file_1byte_change",
