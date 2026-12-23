@@ -4148,7 +4148,10 @@ class StateMachine:
                             )
 
                             inv_values = set((carrier.get("inventory") or {}).values())
-                            snap_after = capture_l2_snapshot_binding(self)
+                            snap_after = None
+                            # Only a cacheable measurement needs the expensive
+                            # post-run input binding. Ineligible results still
+                            # retain their native carrier and diagnostics.
                             if (
                                 "timeout" not in inv_values
                                 and len(self._mutation_timeout_objects) == 0
@@ -4160,7 +4163,10 @@ class StateMachine:
                                 and carrier.get("skipped") == []
                                 and self._l2_infra_error is None
                                 and not self._mutation_bound_failure
-                                and snap_after is not None
+                            ):
+                                snap_after = capture_l2_snapshot_binding(self)
+                            if (
+                                snap_after is not None
                                 and snap_before["snapshot_digest"] == snap_after["snapshot_digest"]
                             ):
                                 self._l2_snapshot_cache = InRunL2SnapshotCache(
