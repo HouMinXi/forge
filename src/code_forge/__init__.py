@@ -4,7 +4,7 @@
 
 import os
 
-__version__ = "2.9.0"
+__version__ = "2.10.0"
 
 # Exit code constants re-exported from exit_codes module (H5 + R3-L3).
 from .exit_codes import (

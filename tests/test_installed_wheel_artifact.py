@@ -547,7 +547,7 @@ def test_workflow_uploads_only_exact_original_wheel_after_success():
     assert upload["if"] == "${{ success() && steps.wheel_release.outcome == 'success' }}"
     assert (
         upload["with"]["path"]
-        == "forge-installed-wheel-artifact/code_review_forge-2.9.0-py3-none-any.whl"
+        == "forge-installed-wheel-artifact/code_review_forge-2.10.0-py3-none-any.whl"
     )
     assert upload["with"]["if-no-files-found"] == "error"
     qualify = next(step for step in steps if step.get("id") == "qualify")["run"]
@@ -718,7 +718,7 @@ def test_actual_release_timeout_after_partial_output_still_has_no_success(tmp_pa
     (workspace / "scripts" / SCRIPT.name).write_text(
         "import pathlib,time\n"
         'p=pathlib.Path("forge-installed-wheel-artifact");p.mkdir()\n'
-        f'(p/"code_review_forge-2.9.0-py3-none-any.whl").write_text({CANARY!r})\n'
+        f'(p/"code_review_forge-2.10.0-py3-none-any.whl").write_text({CANARY!r})\n'
         f"print({CANARY!r},flush=True)\n"
         "time.sleep(60)\n"
     )
@@ -740,7 +740,7 @@ def test_actual_release_timeout_after_partial_output_still_has_no_success(tmp_pa
     )
     try:
         marker = (
-            workspace / "forge-installed-wheel-artifact" / "code_review_forge-2.9.0-py3-none-any.whl"
+            workspace / "forge-installed-wheel-artifact" / "code_review_forge-2.10.0-py3-none-any.whl"
         )
         deadline = time.monotonic() + 10
         while not marker.exists() and proc.poll() is None and time.monotonic() < deadline:

@@ -27,6 +27,9 @@ def test_real_cli_frozen_bytes_factory_and_old_readers(tmp_path, monkeypatch, ca
     out, err = io.StringIO(), io.StringIO()
     monkeypatch.setattr(cli.sys, "stdout", out)
     monkeypatch.setattr(cli.sys, "stderr", err)
+    # The frozen bytes were emitted by the historical CLI at this version.
+    # Keep the captured version identical for both real rendering paths.
+    monkeypatch.setattr(cli, "__version__", CORPUS["forge_version"])
 
     def unavailable(_):
         raise OSError("fixture locator unavailable")

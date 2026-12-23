@@ -20,8 +20,8 @@ import time
 import tomllib
 import zipfile
 
-WHEEL_NAME = "code_review_forge-2.9.0-py3-none-any.whl"
-DIST_INFO = "code_review_forge-2.9.0.dist-info"
+WHEEL_NAME = "code_review_forge-2.10.0-py3-none-any.whl"
+DIST_INFO = "code_review_forge-2.10.0.dist-info"
 MAX_WHEEL = 16 * 1024 * 1024
 MAX_SOURCE = 16 * 1024 * 1024
 MAX_PROOF = 65536
@@ -153,7 +153,7 @@ def metadata_bytes(files):
         "scripts",
     } or (project["name"], project["version"], project["readme"], project["license"]) != (
         "code-review-forge",
-        "2.9.0",
+        "2.10.0",
         "README.md",
         "Apache-2.0",
     ):
@@ -169,7 +169,7 @@ def metadata_bytes(files):
     headers = [
         "Metadata-Version: 2.4",
         "Name: code-review-forge",
-        "Version: 2.9.0",
+        "Version: 2.10.0",
         "Summary: " + single_line(project["description"]),
         "Author-email: " + single_line(author["name"]) + " <" + single_line(author["email"]) + ">",
         "License-Expression: Apache-2.0",

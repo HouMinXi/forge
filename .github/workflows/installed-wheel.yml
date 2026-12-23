@@ -303,7 +303,7 @@ jobs:
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: installed-wheel-evidence-${{ matrix.runtime }}-${{ github.run_attempt }}
-          path: forge-installed-wheel-artifact/code_review_forge-2.9.0-py3-none-any.whl
+          path: forge-installed-wheel-artifact/code_review_forge-2.10.0-py3-none-any.whl
           if-no-files-found: error
           retention-days: 14
 
