@@ -88,6 +88,7 @@ def run_ordered_window(
             inflight_count += 1
             next_to_submit += 1
 
+    primary: BaseException | None = None
     try:
         for thread in workers:
             thread.start()
@@ -113,7 +114,8 @@ def run_ordered_window(
                 if stop_admission():
                     stop_latch = True
             replenish()
-    except BaseException:
+    except BaseException as exc:
+        primary = exc
         # A fold/preflight error or SIGINT is also a fatal observation. Fence
         # speculative admissions before the caller's send gate/lease cleanup.
         try:
@@ -122,8 +124,26 @@ def run_ordered_window(
             pass
         raise
     finally:
-        cancel_admissions()
-        cancel_flag.set()
-        seal()
-        for _ in workers:
-            work_q.put(None)
+        # Do not replace a worker or fold failure with a teardown error.
+        def cleanup(name: str, action: Callable[[], object]) -> None:
+            nonlocal primary
+            try:
+                action()
+            except BaseException as error:  # noqa: BLE001 - retain the first exception
+                if primary is None:
+                    primary = error
+                    raise
+                try:
+                    BaseException.add_note(primary, f"{name} also failed: {type(error).__name__}")
+                except BaseException:  # noqa: BLE001, S110 - diagnostics must not mask the failure
+                    pass
+
+        try:
+            cleanup("cancel_admissions", cancel_admissions)
+        finally:
+            cancel_flag.set()
+            try:
+                cleanup("seal", seal)
+            finally:
+                for _ in workers:
+                    work_q.put(None)

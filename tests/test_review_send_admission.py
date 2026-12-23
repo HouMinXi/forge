@@ -369,6 +369,31 @@ def test_ambiguous_encoded_output_cap_rejected_before_admission():
         assert ctl.snapshot()["reserved"] == 0
 
 
+@pytest.mark.parametrize("n", [2, True, 1.0])
+def test_controlled_openai_rejects_non_single_n_before_send_or_charge(server, n):
+    with (
+        server(lambda *_: (200, GOOD)) as (be, wire),
+        review_send_admission(limits()) as ctl,
+    ):
+        with pytest.raises(invoke.LLMInvokeError) as exc:
+            invoke_once(dataclasses.replace(be, params={"n": n}))
+        assert exc.value.kind == "send_budget" and not exc.value.retryable
+        assert not wire
+        snap = ctl.snapshot()
+        assert snap["reserved"] == snap["entered"] == snap["settled"] == 0
+        assert snap["request_bytes_reserved"] == snap["output_tokens_reserved"] == 0
+
+
+@pytest.mark.parametrize("params", [None, {"n": 1}])
+def test_controlled_openai_accepts_omitted_n_or_integer_one(server, params):
+    with server(lambda *_: (200, GOOD)) as (be, wire), review_send_admission(limits()) as ctl:
+        backend = be if params is None else dataclasses.replace(be, params=params)
+        assert invoke_once(backend).content == GOOD
+        assert len(wire) == 1
+        snap = ctl.snapshot()
+        assert snap["reserved"] == snap["entered"] == snap["settled"] == 1
+
+
 @pytest.mark.parametrize("finish", ["stop", "length"])
 def test_correction_or_continuation_denied_keeps_complete_known_spend(server, finish):
     broken = '{"verdict": invalid}' if finish == "stop" else '{"findings": ['

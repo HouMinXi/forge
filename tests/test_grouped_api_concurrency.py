@@ -1902,3 +1902,106 @@ def test_ordered_window_fold_fatal_fences_before_local_gate_cleanup():
         )
     assert exc.value is fatal
     assert events == ["observed", "cancel", "seal"]
+
+
+def test_ordered_window_cancel_failure_still_seals():
+    from code_forge.review_scheduler import run_ordered_window
+
+    sealed = []
+
+    def cancel():
+        raise RuntimeError("cancel failed")
+
+    with pytest.raises(RuntimeError, match="cancel failed"):
+        run_ordered_window(
+            1,
+            1,
+            lambda index: index,
+            lambda *_: None,
+            stop_admission=lambda: False,
+            gate_cancelled=lambda: False,
+            cancel_admissions=cancel,
+            seal=lambda: sealed.append(True),
+            thread_name_prefix="cancel-fatal-fixture",
+        )
+    assert sealed == [True]
+
+
+@pytest.mark.parametrize("failure", ["seal", "cancel", "both", "fold"])
+def test_ordered_window_cleanup_preserves_first_failure_and_wakes_worker(monkeypatch, failure):
+    from code_forge import review_scheduler
+    from code_forge.review_scheduler import run_ordered_window
+
+    worker_waiting = threading.Event()
+    worker_thread: list[threading.Thread] = []
+    work_queues = []
+    original = review_scheduler.queue.SimpleQueue
+
+    class TrackingQueue:
+        def __init__(self):
+            self.inner = original()
+            self.blocking_gets = 0
+
+        def get(self, *args, **kwargs):
+            if not args and not kwargs:
+                self.blocking_gets += 1
+                if self.blocking_gets == 2:
+                    worker_thread.append(threading.current_thread())
+                    work_queues.append(self)
+                    worker_waiting.set()
+            return self.inner.get(*args, **kwargs)
+
+        def put(self, item):
+            self.inner.put(item)
+
+    queues = SimpleNamespace(SimpleQueue=TrackingQueue, Empty=review_scheduler.queue.Empty)
+    monkeypatch.setattr(review_scheduler, "queue", queues)
+    calls = []
+    primary = RuntimeError("fold failed")
+    cancellation = RuntimeError("cancel failed")
+    sealing = RuntimeError("seal failed")
+
+    def fold(index, result):
+        assert index == result
+        assert worker_waiting.wait(5)
+        if failure == "fold":
+            raise primary
+
+    def cancel():
+        calls.append("cancel")
+        if failure != "seal":
+            raise cancellation
+
+    def seal():
+        calls.append("seal")
+        if failure != "cancel":
+            raise sealing
+
+    try:
+        with pytest.raises(RuntimeError) as exc:
+            run_ordered_window(
+                1,
+                1,
+                lambda index: index,
+                fold,
+                stop_admission=lambda: False,
+                gate_cancelled=lambda: False,
+                cancel_admissions=cancel,
+                seal=seal,
+                thread_name_prefix="seal-fatal-fixture",
+            )
+        assert calls == ["cancel", "seal"]
+        assert worker_thread
+        worker_thread[0].join(timeout=5)
+        assert not worker_thread[0].is_alive(), "blocked worker was not woken after cleanup failure"
+        expected = {"fold": primary, "seal": sealing, "cancel": cancellation, "both": cancellation}
+        assert exc.value is expected[failure]
+        if failure in ("fold", "both"):
+            assert "seal" in exc.value.__notes__[-1]
+        if failure == "fold":
+            assert "cancel" in exc.value.__notes__[0]
+    finally:
+        for work_queue in work_queues:
+            work_queue.put(None)
+        for thread in worker_thread:
+            thread.join(timeout=5)

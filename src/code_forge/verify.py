@@ -1782,7 +1782,7 @@ def finding_excerpt_binding(diff_text, file, line, excerpt, *, cwd=None):
 
     quoted = [norm(q) for q in excerpt.replace("\r\n", "\n").rstrip("\n").split("\n")]
     n = len(quoted)
-    if n == 1 and line > 0 and Path(path).suffix in {".ts", ".mts", ".cts"}:
+    if n == 1 and line > 0 and Path(path).suffix in {".ts", ".tsx", ".mts", ".cts"}:
         physical_line = source.get(line)
         if physical_line is not None and norm(physical_line).lstrip(" \t") == quoted[0]:
             return True

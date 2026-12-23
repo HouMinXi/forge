@@ -108,6 +108,113 @@ def test_single_line_typescript_finding_can_omit_only_leading_indent():
     assert finding_excerpt_binding(DIFF, "calc.py", 2, "return max(a, b)") is False
 
 
+def test_tsx_single_line_finding_exception_stays_out_of_receipts():
+    from code_forge.verify import ExcerptStatus, _diff_validation_context, assess_excerpt_evidence
+
+    diff = DIFF.replace("calc.py", "calc.tsx")
+    assert finding_excerpt_binding(diff, "calc.tsx", 2, "return max(a, b)") is True
+    assert finding_excerpt_binding(diff, "calc.tsx", 2, "  return max(a, b)") is False
+    assert finding_excerpt_binding(diff, "calc.tsx", 1, "return max(a, b)") is False
+    post, hunks, exempt = _diff_validation_context(diff)
+    exc = {"file": "calc.tsx", "start_line": 2, "end_line": 2, "content": "return max(a, b)"}
+    assessment = assess_excerpt_evidence(exc, hunks, post, exempt)
+    assert assessment.status is ExcerptStatus.UNTRUSTED
+
+
+TSX_SINGLE = (
+    "diff --git a/calc.tsx b/calc.tsx\n"
+    "--- /dev/null\n"
+    "+++ b/calc.tsx\n"
+    "@@ -0,0 +1,1 @@\n"
+    "+    return max(a, b)\n"
+)
+TSX_TWO = (
+    "diff --git a/calc.tsx b/calc.tsx\n"
+    "--- /dev/null\n"
+    "+++ b/calc.tsx\n"
+    "@@ -0,0 +1,2 @@\n"
+    "+    const first = 1\n"
+    "+    return max(a, b)\n"
+)
+
+
+def _tsx_receipt_verify(tmp_path, diff, excerpts, findings):
+    import hashlib
+    import json
+
+    from code_forge.verify import parse_diff_files, run_verify
+
+    digest = hashlib.sha256(diff.encode()).hexdigest()
+    receipts = tmp_path / ".code-forge" / "receipts"
+    receipts.mkdir(parents=True)
+    (receipts.parent / "gate.yaml").write_text("verify:\n  required_cycles: 1\n")
+    for pass_n in (1, 2, 3):
+        receipt = {
+            "cycle": 1,
+            "pass": pass_n,
+            "diff_sha256": digest,
+            "timestamp": f"2026-12-23T00:00:0{pass_n}Z",
+            "findings": findings,
+            "findings_count": len(findings),
+            "anchors": [],
+            "code_excerpts": excerpts,
+            "covered_line_ranges": [],
+        }
+        (receipts / f"receipt-c1p{pass_n}.json").write_text(json.dumps(receipt))
+    return run_verify(
+        tmp_path,
+        digest,
+        parse_diff_files(diff),
+        diff_text=diff,
+        required_cycles=1,
+        respect_floor=False,
+    )
+
+
+def test_tsx_unindented_receipt_excerpt_passes_with_proven_line(tmp_path):
+    from code_forge.verify import ExcerptStatus, _diff_validation_context, assess_excerpt_evidence
+
+    exc = {"file": "calc.tsx", "start_line": 1, "end_line": 1, "content": "return max(a, b)"}
+    assert finding_excerpt_binding(TSX_SINGLE, "calc.tsx", 1, "return max(a, b)") is True
+    post, hunks, exempt = _diff_validation_context(TSX_SINGLE)
+    assessment = assess_excerpt_evidence(exc, hunks, post, exempt)
+    assert assessment.status is ExcerptStatus.UNTRUSTED
+    assert assessment.proven_lines == frozenset({1})
+    findings = [{"file": "calc.tsx", "line": 1, "description": "bad bound", "disposition": "CONFIRMED"}]
+    result = _tsx_receipt_verify(tmp_path, TSX_SINGLE, [exc], findings)
+    assert result.passed, result.reason
+
+
+def test_tsx_unindented_receipt_excerpt_credits_only_proven_line(tmp_path):
+    from code_forge.verify import ExcerptStatus, _diff_validation_context, assess_excerpt_evidence
+
+    exc = {"file": "calc.tsx", "start_line": 2, "end_line": 2, "content": "return max(a, b)"}
+    post, hunks, exempt = _diff_validation_context(TSX_TWO)
+    assessment = assess_excerpt_evidence(exc, hunks, post, exempt)
+    assert assessment.status is ExcerptStatus.UNTRUSTED
+    assert assessment.proven_lines == frozenset({2})
+    findings = [{"file": "calc.tsx", "line": 2, "description": "bad bound", "disposition": "CONFIRMED"}]
+    result = _tsx_receipt_verify(tmp_path, TSX_TWO, [exc], findings)
+    assert not result.passed
+    assert result.receipt_subtype == "RECEIPT_COVERAGE"
+    assert "coverage 50% < 60% cycle 1" in result.reason
+
+
+def test_tsx_unindented_receipt_excerpt_rejects_fabricated_content(tmp_path):
+    from code_forge.verify import ExcerptStatus, _diff_validation_context, assess_excerpt_evidence
+
+    exc = {"file": "calc.tsx", "start_line": 1, "end_line": 1, "content": "return min(a, b)"}
+    assert finding_excerpt_binding(TSX_SINGLE, "calc.tsx", 1, "return min(a, b)") is False
+    post, hunks, exempt = _diff_validation_context(TSX_SINGLE)
+    assessment = assess_excerpt_evidence(exc, hunks, post, exempt)
+    assert assessment.status is ExcerptStatus.INVALID
+    assert not assessment.proven_lines
+    findings = [{"file": "calc.tsx", "line": 1, "description": "bad bound", "disposition": "CONFIRMED"}]
+    result = _tsx_receipt_verify(tmp_path, TSX_SINGLE, [exc], findings)
+    assert not result.passed
+    assert result.receipt_subtype == "RECEIPT_EVIDENCE"
+
+
 def test_typescript_candidate_without_indent_can_reach_confirmed(tmp_path, monkeypatch):
     monkeypatch.setenv("FORGE_FALSIFY_WORKERS", "1")
     diff = (
