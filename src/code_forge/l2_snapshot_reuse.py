@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import copy
 import hashlib
+import io
 import json
 import os
 import shutil
@@ -554,14 +555,29 @@ def materialize_working_subset(
 ) -> int:
     """Copy admitted files, preserving permissions and refusing symbolic links."""
     count = 0
+    parent_paths: dict[str, Path] = {}
     for rel in sorted(set(admitted_rel_paths)):
         entry = _read_worktree_file(source_root, rel)
         if entry is None:
             continue
         mode, data = entry
-        dst = dest.joinpath(*_validate_rel_parts(rel))
-        dst.parent.mkdir(parents=True, exist_ok=True)
-        with dst.open("xb") as handle:
+        parts = _validate_rel_parts(rel)
+        if os.name == "posix":
+            # Reuse only the lexical Path object, not any filesystem observation.
+            prefix = rel.rpartition("/")[0]
+            parent = parent_paths.get(prefix)
+            if parent is None:
+                parent = dest.joinpath(*parts[:-1])
+                parent_paths[prefix] = parent
+            # Keep the fresh per-file mkdir/is_dir checks and exclusive open.
+            parent.mkdir(parents=True, exist_ok=True)
+            target = os.path.join(os.fspath(parent), parts[-1])
+            stream = io.open(target, "xb")
+        else:
+            dst = dest.joinpath(*parts)
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            stream = dst.open("xb")
+        with stream as handle:
             handle.write(data)
             os.fchmod(handle.fileno(), mode)
         count += 1
