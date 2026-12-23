@@ -1058,3 +1058,46 @@ def test_finding_binding_reconstructs_from_target_base_when_postimage_absent(tmp
     diff = _finding_section("target.py", missing_oid, base_oid)
     assert finding_excerpt_binding(diff, "target.py", 3, "base context\nnew", cwd=tmp_path) is True
     assert finding_excerpt_binding(diff, "target.py", 3, "base context\nold", cwd=tmp_path) is False
+
+
+def test_finding_binding_absolute_path_preserves_full_reads_before_root_resolution(
+    tmp_path, monkeypatch
+):
+    from code_forge import git as git_module
+    from code_forge.verify import finding_excerpt_binding
+
+    left = tmp_path / "left"
+    right = tmp_path / "right"
+    left.mkdir()
+    right.mkdir()
+    for repo in (left, right):
+        git(repo, "init", "-q")
+    root = tmp_path / "root"
+    root.symlink_to(left, target_is_directory=True)
+    target_oid = _finding_blob(left, "first\nsource context\nnew\n")
+    other_oid = _finding_blob(left, "first\nother context\nnew\n")
+    diff = _finding_section("target.py", target_oid) + _finding_section("other.py", other_oid)
+    absolute_path = str(left / "target.py")
+    original = git_module.read_diff_blob
+    reads = []
+    switch_root = False
+
+    def observe(oid, cwd):
+        reads.append(oid)
+        value = original(oid, cwd)
+        if switch_root and oid == target_oid:
+            root.unlink()
+            root.symlink_to(right, target_is_directory=True)
+        return value
+
+    monkeypatch.setattr(git_module, "read_diff_blob", observe)
+    assert finding_excerpt_binding(diff, absolute_path, 3, "source context\nnew", cwd=root) is True
+    stable_reads = reads.copy()
+    reads.clear()
+    switch_root = True
+    # The original path resolution observes the new root *after* enrichment;
+    # it must not bind a quote whose absolute path is outside that root.
+    assert finding_excerpt_binding(diff, absolute_path, 3, "source context\nnew", cwd=root) is False
+    assert stable_reads == [target_oid, other_oid]
+    assert reads == [target_oid, other_oid, "0" * len(other_oid)]
+    assert root.resolve() == right

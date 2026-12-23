@@ -1752,7 +1752,14 @@ def finding_excerpt_binding(diff_text, file, line, excerpt, *, cwd=None):
         line = 0
     if line < 0:
         return False
-    post_image, hunk_map, _exempt = _diff_validation_context(diff_text)
+    # Absolute model paths are resolved against cwd. Keep the original
+    # full-enrichment-before-resolution order there: a cwd symlink may
+    # change during the Git reads. The relative-path fast path needs no
+    # filesystem-dependent path selection.
+    absolute_path = isinstance(file, str) and file.strip().replace("\\", "/").startswith("/")
+    post_image, hunk_map, _exempt = _diff_validation_context(
+        diff_text, cwd=cwd if absolute_path else None
+    )
     if not post_image:
         # A diff with no content hunks has no frozen source to bind to.
         return None
@@ -1763,7 +1770,7 @@ def finding_excerpt_binding(diff_text, file, line, excerpt, *, cwd=None):
     if path is None:
         return False
     raw_path = raw_paths[path]
-    if cwd is not None:
+    if cwd is not None and not absolute_path:
         _enrich_diff_validation_context(diff_text, cwd, post_image, hunk_map, only_file=raw_path)
     source = post_image[raw_path]
     if not source:

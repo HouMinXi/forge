@@ -10184,6 +10184,7 @@
     "tests/test_excerpt_boundary_context.py::test_final_bare_cr_is_preserved[\\n-True]",
     "tests/test_excerpt_boundary_context.py::test_final_bare_cr_is_preserved[\\r\\n-False]",
     "tests/test_excerpt_boundary_context.py::test_final_bare_cr_is_preserved[\\r\\n-True]",
+    "tests/test_excerpt_boundary_context.py::test_finding_binding_absolute_path_preserves_full_reads_before_root_resolution",
     "tests/test_excerpt_boundary_context.py::test_finding_binding_preserves_duplicate_section_order_and_nfc_selection",
     "tests/test_excerpt_boundary_context.py::test_finding_binding_reads_only_own_blob_and_receipts_still_read_all",
     "tests/test_excerpt_boundary_context.py::test_finding_binding_rechecks_availability_after_prior_success",
