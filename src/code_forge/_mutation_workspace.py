@@ -475,7 +475,8 @@ class MutationWorkspace:
         finally:
             os.close(fd)
 
-    def _read_config(self, directory_fd: int, name: str, expected: dict | None = None):
+    @staticmethod
+    def _read_config(directory_fd: int, name: str, expected: dict | None = None):
         """Read a bound regular single-link node, with no content in diagnostics."""
         info = os.stat(name, dir_fd=directory_fd, follow_symlinks=False)
         if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:

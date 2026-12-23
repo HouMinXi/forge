@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Resource guards for the mutmut subprocess tree.
+"""Resource guards and pytest collection boundaries for the mutmut mirror.
 
 Regression coverage for the OOM-killed review service (2026-09-15): mutmut
 >=3.4 defaults --max-children to os.cpu_count(), so on a 16-core host the
@@ -14,11 +14,13 @@ import json
 import os
 import pathlib
 import subprocess
+import sys
 from unittest.mock import patch
 
 import pytest
 
 from code_forge.disposition import Disposition
+from code_forge._mutation_workspace import MutationWorkspaceError
 from tests.mutation_result_fixture import write_inventory
 from code_forge.mutation import (
     _DEFAULT_MAX_CHILDREN_CAP,
@@ -26,6 +28,8 @@ from code_forge.mutation import (
     _effective_max_children,
     _exclude_unmirrorable_tests,
     _memory_limit_bytes,
+    _mirror_collection_options,
+    _nested_pytest_config,
     launch_detached_mutation,
     run_mutation,
 )
@@ -42,9 +46,22 @@ def _run_calls(mock_run):
     return runs[0]
 
 
-def _run_mutation_guarded(tmp_path, mock_run, **kwargs):
+def _run_mutation_guarded(
+    tmp_path,
+    mock_run,
+    *,
+    check_mirror=None,
+    baseline_cmd=None,
+    on_baseline=None,
+    expect_errors=False,
+    **kwargs,
+):
     def execute(argv, **kwargs):
+        if on_baseline is not None and argv and argv[0] == "pytest":
+            on_baseline()
         if "run" in argv:
+            if check_mirror is not None:
+                check_mirror(tmp_path / "mutants")
             write_inventory(tmp_path, "src/pkg/mod.py")
         output = "pkg.mod.x_example__mutmut_1: killed" if "results" in argv else ""
         return subprocess.CompletedProcess(argv, 0, output, "")
@@ -54,10 +71,615 @@ def _run_mutation_guarded(tmp_path, mock_run, **kwargs):
         patch("code_forge.mutation.shutil.which", return_value="/usr/bin/mutmut"),
         patch("code_forge.mutation._resolve_mutmut_invocation", return_value=["mutmut"]),
     ):
-        findings, errors = run_mutation(["src/pkg/mod.py"], ["pytest", "-q"], cwd=tmp_path, **kwargs)
+        findings, errors = run_mutation(
+            ["src/pkg/mod.py"], baseline_cmd or ["pytest", "-q"], cwd=tmp_path, **kwargs
+        )
+    if expect_errors:
+        return findings, errors
     assert errors == []
     assert findings == []
     return _run_calls(mock_run)
+
+
+def test_mirror_accepts_native_pytest_options(tmp_path):
+    config = b'[tool.pytest]\ntestpaths = ["tests"]\nparametrize_long_str_id_strategy = "disallow"\n'
+    expected = "testpaths = tests\nparametrize_long_str_id_strategy = disallow\n"
+    assert _mirror_collection_options(tmp_path, config, ["pytest"]) == expected
+    assert (
+        _mirror_collection_options(tmp_path, config + b"[tool.pytest.ini_options]\n", ["pytest"])
+        == expected
+    )
+
+
+def test_mirror_does_not_copy_shadowed_patterns(tmp_path):
+    config = b'[tool.pytest.ini_options]\nnorecursedirs = "tests/archive"\n'
+    assert _mirror_collection_options(tmp_path, config, ["python", "-m", "unittest"]) == ""
+    (tmp_path / "custom.ini").write_text("[pytest]\nnorecursedirs = custom\n", encoding="utf-8")
+    assert (
+        _mirror_collection_options(tmp_path, config, ["pytest", "-c", "custom.ini"])
+        == "norecursedirs = custom\n"
+    )
+    assert (
+        _mirror_collection_options(tmp_path, config, ["pytest", "--config-file=custom.ini"])
+        == "norecursedirs = custom\n"
+    )
+    with pytest.raises(MutationWorkspaceError):
+        _mirror_collection_options(tmp_path, config, ["pytest", "-c", "missing.ini"])
+    (tmp_path / "tox.ini").write_text("[pytest]\ntestpaths = other\n", encoding="utf-8")
+    assert _mirror_collection_options(tmp_path, config, ["pytest"]) == "norecursedirs = tests/archive\n"
+    (tmp_path / "pytest.ini").write_text("[pytest]\n", encoding="utf-8")
+    assert _mirror_collection_options(tmp_path, config, ["pytest"]) == ""
+
+
+def test_mirror_preserves_source_setup_cfg_when_overwritten(tmp_path):
+    original = (
+        "[tool:pytest]\n"
+        "python_files = check_*.py\n"
+        "pythonpath = src\n"
+        "norecursedirs = tests/archive\n"
+        "testpaths = tests\n"
+        "markers =\n"
+        "    slow: slow tests\n"
+        "addopts = --strict-markers\n"
+    )
+    (tmp_path / "setup.cfg").write_text(original, encoding="utf-8")
+    seen = {}
+
+    def check_mirror(mirror):
+        seen["live_setup"] = (tmp_path / "setup.cfg").read_text(encoding="utf-8")
+        seen["ini"] = (mirror / "pytest.ini").read_text(encoding="utf-8")
+
+    with patch("code_forge.mutation.run_owned_command") as mock_run:
+        _run_mutation_guarded(tmp_path, mock_run, check_mirror=check_mirror)
+    assert "# managed-by-code-forge-mutation" in seen["live_setup"]
+    ini = seen["ini"]
+    assert "pythonpath = . src\n" in ini
+    assert "python_files = 'check_*.py'\n" in ini
+    assert "norecursedirs = tests/archive\n" in ini
+    assert "testpaths = tests\n" in ini
+    assert "markers = slow: slow tests\n" in ini
+    assert "addopts = -p mutation_child_env\n" in ini
+    assert "--strict-markers" not in ini
+    assert (tmp_path / "setup.cfg").read_text(encoding="utf-8") == original
+
+
+def test_mirror_rejects_symlink_and_out_of_root_configs(tmp_path):
+    root = tmp_path / "project"
+    root.mkdir()
+    outside = tmp_path / "outside.ini"
+    outside.write_text("[pytest]\nnorecursedirs = outside\n", encoding="utf-8")
+    (root / "pytest.ini").symlink_to(outside)
+    with pytest.raises(MutationWorkspaceError):
+        _mirror_collection_options(root, b"", ["pytest"])
+    (root / "pytest.ini").unlink()
+    with pytest.raises(MutationWorkspaceError):
+        _mirror_collection_options(root, b"", ["pytest", "-c", "../outside.ini"])
+    with pytest.raises(MutationWorkspaceError):
+        _mirror_collection_options(root, b"", ["pytest", "-c", str(outside)])
+    (root / "link.ini").symlink_to(outside)
+    with pytest.raises(MutationWorkspaceError):
+        _mirror_collection_options(root, b"", ["pytest", "-c", "link.ini"])
+    with pytest.raises(MutationWorkspaceError):
+        _mirror_collection_options(root, b"", ["pytest", "-c", "missing.ini"])
+    (root / "custom.txt").write_text("[pytest]\n", encoding="utf-8")
+    with pytest.raises(MutationWorkspaceError):
+        _mirror_collection_options(root, b"", ["pytest", "-c", "custom.txt"])
+    (root / "sub").mkdir()
+    (root / "sub" / "nested.ini").write_text("[pytest]\n", encoding="utf-8")
+    with pytest.raises(MutationWorkspaceError):
+        _mirror_collection_options(root, b"", ["pytest", "-c", "sub/nested.ini"])
+    (root / "custom.ini").write_text("[pytest]\n", encoding="utf-8")
+    with pytest.raises(MutationWorkspaceError):
+        _mirror_collection_options(root, b"", ["pytest", "-c", "sub/../custom.ini"])
+
+
+def test_mirror_rejects_unsafe_addopts_and_escaping_paths(tmp_path):
+    with pytest.raises(MutationWorkspaceError) as error:
+        _mirror_collection_options(tmp_path, b'[tool.pytest]\naddopts = ["private-input"]', ["pytest"])
+    assert "private-input" not in str(error.value)
+    for settings in (
+        b'addopts = "--ignore=tests/slow.py"',
+        b'addopts = "-p evil"',
+        b'addopts = "tests/only.py"',
+        b'pythonpath = ["../outside"]',
+        b'norecursedirs = ["../outside"]',
+        b'asyncio_mode = "bogus"',
+        b'asyncio_default_fixture_loop_scope = "bogus"',
+        b'markers = ["# comment"]',
+    ):
+        with pytest.raises(MutationWorkspaceError):
+            _mirror_collection_options(tmp_path, b"[tool.pytest.ini_options]\n" + settings, ["pytest"])
+
+
+def test_mirror_preserves_plugin_path_and_rejects_split_records(tmp_path):
+    config = b'[tool.pytest.ini_options]\nmarkers = ["example: pythonpath = src"]\n'
+    (tmp_path / "pyproject.toml").write_bytes(config)
+
+    def check(mirror):
+        assert "\npythonpath = .\n" in (mirror / "pytest.ini").read_text(encoding="utf-8")
+
+    with patch("code_forge.mutation.run_owned_command") as mock_run:
+        _run_mutation_guarded(tmp_path, mock_run, check_mirror=check)
+    for name in ("markers", "python_files", "testpaths"):
+        raw = f'[tool.pytest]\n{name} = ["foo\\u2028bar"]\n'.encode()
+        with pytest.raises(MutationWorkspaceError):
+            _mirror_collection_options(tmp_path, raw, ["pytest"])
+
+
+def test_mirror_uses_snapshot_for_explicit_config(tmp_path):
+    for name in ("setup.cfg", "pyproject.toml"):
+        with (
+            patch("code_forge.mutation.shutil.which", return_value="/usr/bin/mutmut"),
+            patch("code_forge.mutation._resolve_mutmut_invocation", return_value=["mutmut"]),
+            patch("code_forge.mutation.run_owned_command") as run,
+        ):
+            run.return_value = subprocess.CompletedProcess([], 0, "", "")
+            _, errors = run_mutation(["src/pkg/mod.py"], ["pytest", "-c", name], cwd=tmp_path)
+        assert any("missing explicit pytest configuration" in err for err in errors)
+        assert all("run" not in call.args[0] for call in run.call_args_list)
+        with patch("code_forge.mutation.run_owned_command") as run:
+            path = tmp_path / name
+            path.touch()
+            _run_mutation_guarded(tmp_path, run, baseline_cmd=["pytest", "-c", name])
+            assert path.read_bytes() == b""
+            path.unlink()
+    (tmp_path / "setup.cfg").write_text("[tool:pytest]\ntestpaths = replacement\n")
+    options = _mirror_collection_options(
+        tmp_path, b"", ["pytest", "-c", "setup.cfg"], setup_cfg=b"[tool:pytest]\ntestpaths = tests\n"
+    )
+    assert options == "testpaths = tests\n"
+    with patch.dict(sys.modules, {"iniconfig": None}), pytest.raises(MutationWorkspaceError):
+        _mirror_collection_options(tmp_path, b"", ["pytest"])
+
+
+def test_mirror_respects_config_precedence(tmp_path):
+    (tmp_path / "setup.cfg").write_text("[tool:pytest]\nnorecursedirs = setup\n", encoding="utf-8")
+    assert _mirror_collection_options(tmp_path, b"", ["pytest"]) == "norecursedirs = setup\n"
+    (tmp_path / "tox.ini").write_text("[pytest]\nnorecursedirs = tox\n", encoding="utf-8")
+    assert _mirror_collection_options(tmp_path, b"", ["pytest"]) == "norecursedirs = tox\n"
+    (tmp_path / "pyproject.toml").write_text(
+        '[tool.pytest.ini_options]\nnorecursedirs = ["pyproject"]\n', encoding="utf-8"
+    )
+    assert _mirror_collection_options(tmp_path, None, ["pytest"]) == "norecursedirs = pyproject\n"
+    (tmp_path / "pytest.ini").write_text("[pytest]\nnorecursedirs = ini\n", encoding="utf-8")
+    assert _mirror_collection_options(tmp_path, None, ["pytest"]) == "norecursedirs = ini\n"
+    (tmp_path / "pytest.toml").write_text('[pytest]\nnorecursedirs = ["toml"]\n', encoding="utf-8")
+    assert _mirror_collection_options(tmp_path, None, ["pytest"]) == "norecursedirs = toml\n"
+    (tmp_path / "pytest.toml").unlink()
+    (tmp_path / "pytest.ini").unlink()
+    (tmp_path / ".pytest.ini").write_text("[pytest]\nnorecursedirs = dotini\n", encoding="utf-8")
+    assert _mirror_collection_options(tmp_path, None, ["pytest"]) == "norecursedirs = dotini\n"
+    (tmp_path / ".pytest.toml").write_text('[pytest]\nnorecursedirs = ["dottoml"]\n', encoding="utf-8")
+    assert _mirror_collection_options(tmp_path, None, ["pytest"]) == "norecursedirs = dottoml\n"
+    (tmp_path / "custom.toml").write_text('[pytest]\nnorecursedirs = ["customtoml"]\n', encoding="utf-8")
+    assert (
+        _mirror_collection_options(tmp_path, None, ["pytest", "-c", "custom.toml"])
+        == "norecursedirs = customtoml\n"
+    )
+    for name in (
+        "pytest.ini",
+        ".pytest.ini",
+        "pytest.toml",
+        ".pytest.toml",
+        "tox.ini",
+        "pyproject.toml",
+    ):
+        (tmp_path / name).unlink(missing_ok=True)
+    (tmp_path / "setup.cfg").write_text("[pytest]\nnorecursedirs = bad\n", encoding="utf-8")
+    with pytest.raises(MutationWorkspaceError):
+        _mirror_collection_options(tmp_path, b"", ["pytest"])
+
+
+def test_mirror_strips_explicit_config_from_mutmut_selection(tmp_path):
+    (tmp_path / "custom.ini").write_text("[pytest]\nnorecursedirs = custom\n", encoding="utf-8")
+    (tmp_path / "pyproject.toml").write_text(
+        '[tool.pytest.ini_options]\nnorecursedirs = ["pyproject"]\n', encoding="utf-8"
+    )
+    seen = {}
+
+    def check_mirror(mirror):
+        seen["ini"] = (mirror / "pytest.ini").read_text(encoding="utf-8")
+        seen["mutmut_cfg"] = (tmp_path / "setup.cfg").read_text(encoding="utf-8")
+
+    with patch("code_forge.mutation.run_owned_command") as mock_run:
+        _run_mutation_guarded(
+            tmp_path,
+            mock_run,
+            check_mirror=check_mirror,
+            baseline_cmd=["pytest", "-q", "-c", "custom.ini"],
+        )
+    assert "norecursedirs = custom\n" in seen["ini"]
+    assert "pyproject" not in seen["ini"]
+    assert "custom.ini" not in seen["mutmut_cfg"]
+    assert "\n    -c\n" not in seen["mutmut_cfg"]
+
+
+def test_mirror_supports_safe_collection_options(tmp_path):
+    config = (
+        b"[tool.pytest.ini_options]\n"
+        b'python_files = ["check_*.py"]\n'
+        b'python_classes = ["Check*"]\n'
+        b'python_functions = ["check_*"]\n'
+        b'pythonpath = ["src"]\n'
+        b'markers = ["slow: slow tests", "api(level): api tests"]\n'
+        b'asyncio_mode = "auto"\n'
+        b'asyncio_default_fixture_loop_scope = "function"\n'
+        b'addopts = "-q --strict-markers"\n'
+    )
+    options = _mirror_collection_options(tmp_path, config, ["pytest"])
+    assert "python_files = 'check_*.py'\n" in options
+    assert "python_classes = 'Check*'\n" in options
+    assert "python_functions = 'check_*'\n" in options
+    assert "pythonpath = . src\n" in options
+    assert "markers = slow: slow tests\n    api(level): api tests\n" in options
+    assert "asyncio_mode = auto\n" in options
+    assert "asyncio_default_fixture_loop_scope = function\n" in options
+    assert "addopts" not in options
+    assert "--strict-markers" not in options
+    fixture_scope = _mirror_collection_options(
+        tmp_path,
+        b'[tool.pytest]\nasyncio_default_fixture_loop_scope = "fixture-scope"\n',
+        ["pytest"],
+    )
+    assert "asyncio_default_fixture_loop_scope = fixture-scope\n" in fixture_scope
+
+
+def test_mirror_collects_custom_python_patterns(tmp_path):
+    project = tmp_path / "pyproject.toml"
+    project.write_text(
+        "[tool.pytest.ini_options]\n"
+        'python_files = ["check_*.py"]\n'
+        'python_classes = ["Check*"]\n'
+        'python_functions = ["check_*"]\n'
+        'markers = ["slow: slow tests", "api(level): api tests"]\n'
+        'testpaths = ["tests"]\n',
+        encoding="utf-8",
+    )
+
+    def collect(mirror):
+        tests = mirror / "tests"
+        tests.mkdir()
+        (tests / "check_demo.py").write_text(
+            "import pytest\n"
+            "@pytest.mark.slow\n"
+            "class CheckThing:\n"
+            "    def check_works(self): pass\n"
+            "def check_other(): pass\n"
+            "def test_ignored(): pass\n",
+            encoding="utf-8",
+        )
+        import iniconfig
+
+        parsed = iniconfig.IniConfig(str(mirror / "pytest.ini")).sections["pytest"]
+        assert parsed["markers"].splitlines() == ["slow: slow tests", "api(level): api tests"]
+        result = subprocess.run(
+            [sys.executable, "-B", "-m", "pytest", "--collect-only", "-q"],
+            cwd=mirror,
+            capture_output=True,
+            text=True,
+            timeout=30,
+            check=True,
+            env={**os.environ, "PYTEST_DISABLE_PLUGIN_AUTOLOAD": "1", "PYTEST_ADDOPTS": ""},
+        )
+        assert [line for line in result.stdout.splitlines() if "::" in line] == [
+            "tests/check_demo.py::CheckThing::check_works",
+            "tests/check_demo.py::check_other",
+        ]
+
+    with patch("code_forge.mutation.run_owned_command") as mock_run:
+        _run_mutation_guarded(tmp_path, mock_run, check_mirror=collect)
+
+
+def test_mirror_rejects_invalid_collection_settings(tmp_path):
+    for settings in (
+        b'testpaths = ["../other"]',
+        b'testpaths = ["/srv/external"]',
+        b'parametrize_long_str_id_strategy = "typo"',
+        b"testpaths = [",
+        b'testpaths = "tests"',
+        b'testpaths = ["tests"]\n[tool.pytest.ini_options]\nnorecursedirs = ["archive"]',
+    ):
+        with pytest.raises(MutationWorkspaceError):
+            _mirror_collection_options(tmp_path, b"[tool.pytest]\n" + settings, ["pytest"])
+
+
+def test_mirror_rejects_multiline_pattern_before_launch(tmp_path):
+    project = tmp_path / "pyproject.toml"
+    original = b'[tool.pytest.ini_options]\nnorecursedirs = ["archive\\naddopts = -x"]\n'
+    project.write_bytes(original)
+    with (
+        patch("code_forge.mutation.shutil.which", return_value="/usr/bin/mutmut"),
+        patch("code_forge.mutation._resolve_mutmut_invocation", return_value=["mutmut"]),
+        patch("code_forge.mutation.run_owned_command") as run,
+    ):
+        run.return_value = subprocess.CompletedProcess([], 0, "", "")
+        _, errors = run_mutation(["src/pkg/mod.py"], ["pytest"], cwd=tmp_path)
+    assert any("norecursedirs" in error for error in errors)
+    assert all("run" not in call.args[0] for call in run.call_args_list)
+    assert project.read_bytes() == original
+
+
+def test_mirror_parses_quoted_patterns_and_empty_override(tmp_path):
+    config = b"[tool.pytest.ini_options]\nnorecursedirs = \"'a b' *.tmp\"\n"
+    assert _mirror_collection_options(tmp_path, config, ["pytest"]) == "norecursedirs = 'a b' '*.tmp'\n"
+    config = b"[tool.pytest.ini_options]\nnorecursedirs = []\n"
+    options = _mirror_collection_options(tmp_path, config, ["pytest"])
+    assert options == "norecursedirs = \n"
+    assert _mirror_collection_options(tmp_path, b"[project]\n", ["pytest"]) == ""
+    # Without the explicit override pytest skips build/ by default.
+    (tmp_path / "pytest.ini").write_text("[pytest]\n" + options, encoding="utf-8")
+    (tmp_path / "build").mkdir()
+    (tmp_path / "build/test_live.py").write_text("def test_live(): pass\n", encoding="utf-8")
+    result = subprocess.run(
+        [sys.executable, "-B", "-m", "pytest", "--collect-only", "-q"],
+        cwd=tmp_path,
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=True,
+        env={**os.environ, "PYTEST_DISABLE_PLUGIN_AUTOLOAD": "1", "PYTEST_ADDOPTS": ""},
+    )
+    assert "build/test_live.py::test_live" in result.stdout.splitlines()
+
+
+def test_mirror_keeps_pyproject_collection_boundary(tmp_path):
+    project = tmp_path / "pyproject.toml"
+    project.write_text(
+        '[tool.pytest.ini_options]\nnorecursedirs = ["tests/archive", "tests/old cases"]\n'
+        'testpaths = ["tests"]\nparametrize_long_str_id_strategy = "legacy"\n'
+        'addopts = "--strict-markers"\n',
+        encoding="utf-8",
+    )
+
+    def collect(mirror):
+        (mirror / "test_outside.py").write_text("def test_outside(): pass\n", encoding="utf-8")
+        tests = mirror / "tests"
+        tests.mkdir()
+        for folder in ("archive", "old cases", "live"):
+            (tests / folder).mkdir()
+            (tests / folder / f"test_{folder.split()[0]}.py").write_text(
+                "import pytest\n@pytest.mark.parametrize('value', ['x' * 120])\n"
+                "def test_example(value): pass\n",
+                encoding="utf-8",
+            )
+        result = subprocess.run(
+            [sys.executable, "-B", "-m", "pytest", "--collect-only", "-q"],
+            cwd=mirror,
+            capture_output=True,
+            text=True,
+            timeout=30,
+            check=True,
+            env={**os.environ, "PYTEST_DISABLE_PLUGIN_AUTOLOAD": "1", "PYTEST_ADDOPTS": ""},
+        )
+        assert [line for line in result.stdout.splitlines() if "::" in line] == [
+            "tests/live/test_live.py::test_example[" + "x" * 120 + "]"
+        ]
+        ini = (mirror / "pytest.ini").read_text(encoding="utf-8")
+        assert "--strict-markers" not in ini
+        assert "-p mutation_child_env" in ini
+        assert "parametrize_long_str_id_strategy = legacy" in ini
+
+    with patch("code_forge.mutation.run_owned_command") as mock_run:
+        _run_mutation_guarded(tmp_path, mock_run, check_mirror=collect)
+
+
+@pytest.mark.parametrize(
+    ("initial", "command", "drift"),
+    [
+        ("pytest.ini", ["pytest", "-q"], "pytest.ini"),
+        (None, ["pytest", "-q"], "pytest.ini"),
+        ("setup.cfg", ["pytest", "-q"], "pytest.ini"),
+        ("custom.ini", ["pytest", "-q", "-c", "custom.ini"], "custom.ini"),
+        ("custom.ini", ["pytest", "-q", "-c=custom.ini"], "custom.ini"),
+        ("pyproject.toml", ["pytest", "-q"], "pyproject.toml"),
+    ],
+    ids=["content", "created", "precedence", "explicit", "explicit-equals", "pyproject"],
+)
+def test_mirror_stops_on_pytest_config_drift_after_baseline(tmp_path, initial, command, drift):
+    archive = "[pytest]\nnorecursedirs = tests/archive\n"
+    live = "[pytest]\nnorecursedirs = tests/live\n"
+    if initial == "setup.cfg":
+        (tmp_path / initial).write_text(
+            "[tool:pytest]\nnorecursedirs = tests/archive\n", encoding="utf-8"
+        )
+    elif initial == "pyproject.toml":
+        (tmp_path / initial).write_text(
+            '[tool.pytest.ini_options]\nnorecursedirs = ["tests/archive"]\n', encoding="utf-8"
+        )
+    elif initial is not None:
+        (tmp_path / initial).write_text(archive, encoding="utf-8")
+
+    def change():
+        changed = (
+            '[tool.pytest.ini_options]\nnorecursedirs = ["tests/live"]\n'
+            if drift == "pyproject.toml"
+            else live
+        )
+        (tmp_path / drift).write_text(changed, encoding="utf-8")
+
+    with patch("code_forge.mutation.run_owned_command") as mock_run:
+        findings, errors = _run_mutation_guarded(
+            tmp_path,
+            mock_run,
+            baseline_cmd=command,
+            on_baseline=change,
+            expect_errors=True,
+        )
+    assert findings
+    assert any("pytest configuration changed during baseline" in error for error in errors)
+    assert all("run" not in call.args[0] for call in mock_run.call_args_list)
+    assert not (tmp_path / "mutants").exists()
+
+
+def test_mirror_ignores_nested_pytest_configuration(tmp_path):
+    (tmp_path / "pytest.ini").write_text(
+        "[pytest]\ntestpaths = tests\nnorecursedirs = tests/archive\n", encoding="utf-8"
+    )
+    nested = tmp_path / "tests" / "nested"
+    nested.mkdir(parents=True)
+    nested_config = "[pytest]\nnorecursedirs = tests/nested\npython_files = check_*.py\n"
+    (nested / "pytest.ini").write_text(nested_config, encoding="utf-8")
+    (nested / "test_nested.py").write_text("def test_nested(): pass\n", encoding="utf-8")
+    seen = {}
+
+    def check_mirror(mirror):
+        seen["ini"] = (mirror / "pytest.ini").read_text(encoding="utf-8")
+        target = mirror / "tests" / "nested"
+        target.mkdir(parents=True)
+        (target / "pytest.ini").write_text(nested_config, encoding="utf-8")
+        (target / "test_nested.py").write_text("def test_nested(): pass\n", encoding="utf-8")
+        result = subprocess.run(
+            [sys.executable, "-B", "-m", "pytest", "--collect-only", "-q"],
+            cwd=mirror,
+            capture_output=True,
+            text=True,
+            timeout=30,
+            check=True,
+            env={**os.environ, "PYTEST_DISABLE_PLUGIN_AUTOLOAD": "1", "PYTEST_ADDOPTS": ""},
+        )
+        seen["collected"] = [line for line in result.stdout.splitlines() if "::" in line]
+
+    def rewrite_nested():
+        (nested / "pytest.ini").write_text(
+            "[pytest]\nnorecursedirs = tests/other\npython_files = other_*.py\n",
+            encoding="utf-8",
+        )
+
+    with patch("code_forge.mutation.run_owned_command") as mock_run:
+        _run_mutation_guarded(
+            tmp_path, mock_run, check_mirror=check_mirror, on_baseline=rewrite_nested
+        )
+    assert "tests/archive" in seen["ini"]
+    assert "tests/nested" not in seen["ini"]
+    assert "check_*.py" not in seen["ini"]
+    assert "tests/other" not in seen["ini"]
+    assert "other_*.py" not in seen["ini"]
+    assert seen["collected"] == ["tests/nested/test_nested.py::test_nested"]
+
+
+@pytest.fixture
+def nested_pytest_project(tmp_path):
+    (tmp_path / "pytest.ini").write_text(
+        "[pytest]\npython_files = test_*.py\n", encoding="utf-8"
+    )
+    nested = tmp_path / "tests" / "nested"
+    nested.mkdir(parents=True)
+    (nested / "pytest.ini").write_text("[pytest]\npython_files = check_*.py\n", encoding="utf-8")
+    (nested / "test_nested.py").write_text("def test_nested(): pass\n", encoding="utf-8")
+    (nested / "check_extra.py").write_text("def test_extra(): pass\n", encoding="utf-8")
+    return tmp_path
+
+
+def test_positional_nested_pytest_config_is_rejected_with_real_collection(
+    nested_pytest_project,
+):
+    tmp_path = nested_pytest_project
+    env = {**os.environ, "PYTEST_DISABLE_PLUGIN_AUTOLOAD": "1", "PYTEST_ADDOPTS": ""}
+
+    def collect(*args):
+        result = subprocess.run(
+            [sys.executable, "-B", "-m", "pytest", "--collect-only", "-q", *args],
+            cwd=tmp_path,
+            capture_output=True,
+            text=True,
+            timeout=30,
+            check=True,
+            env=env,
+        )
+        return [line for line in result.stdout.splitlines() if "::" in line]
+
+    cases = [
+        (
+            ["pytest", "-q", "tests/nested"],
+            ("tests/nested",),
+            ["check_extra.py::test_extra"],
+        ),
+        (
+            ["pytest", "-q", "-c", "pytest.ini", "tests/nested"],
+            ("-c", "pytest.ini", "tests/nested"),
+            ["tests/nested/test_nested.py::test_nested"],
+        ),
+        (
+            ["pytest", "-q", "-c=pytest.ini", "tests/nested"],
+            ("-c=pytest.ini", "tests/nested"),
+            ["tests/nested/test_nested.py::test_nested"],
+        ),
+    ]
+    for command, collect_args, expected in cases:
+        assert collect(*collect_args) == expected
+        with patch("code_forge.mutation.run_owned_command") as mock_run:
+            findings, errors = _run_mutation_guarded(
+                tmp_path, mock_run, baseline_cmd=command, expect_errors=True
+            )
+        assert findings
+        assert any(
+            "nested pytest configuration would be selected: tests/nested/pytest.ini" in error
+            for error in errors
+        )
+        assert all("run" not in call.args[0] for call in mock_run.call_args_list)
+        assert not (tmp_path / "mutants").exists()
+
+
+def test_nested_pytest_config_accepts_same_file_different_nodes(tmp_path):
+    (tmp_path / "test_x.py").write_text(
+        "def test_one(): pass\ndef test_two(): pass\n", encoding="utf-8"
+    )
+    assert (
+        _nested_pytest_config(
+            tmp_path, ["pytest", "test_x.py::test_one", "test_x.py::test_two"]
+        )
+        is None
+    )
+
+
+def test_nested_pytest_config_checks_every_ancestor_and_rejects_symlinks(tmp_path):
+    nested = tmp_path / "tests" / "nested"
+    deep = nested / "deep"
+    deep.mkdir(parents=True)
+    (nested / "pytest.ini").write_text("[pytest]\npython_files = check_*.py\n", encoding="utf-8")
+    (deep / "test_x.py").write_text("def test_one(): pass\n", encoding="utf-8")
+    assert (
+        _nested_pytest_config(tmp_path, ["pytest", "tests/nested/deep/test_x.py::test_one"])
+        == "tests/nested/pytest.ini"
+    )
+    real = tmp_path / "real"
+    real.mkdir()
+    (real / "pytest.ini").write_text("[pytest]\n", encoding="utf-8")
+    (real / "test_x.py").write_text("def test_one(): pass\n", encoding="utf-8")
+    (tmp_path / "tests" / "linked").symlink_to(real, target_is_directory=True)
+    linked = _nested_pytest_config(tmp_path, ["pytest", "tests/linked/test_x.py::test_one"])
+    assert linked is not None
+    assert "linked" not in linked
+
+
+def test_positional_nested_pytest_config_created_during_baseline_is_rejected(tmp_path):
+    (tmp_path / "pytest.ini").write_text(
+        "[pytest]\npython_files = test_*.py\n", encoding="utf-8"
+    )
+    nested = tmp_path / "tests" / "nested"
+    nested.mkdir(parents=True)
+    (nested / "test_nested.py").write_text("def test_nested(): pass\n", encoding="utf-8")
+
+    def create_nested():
+        (nested / "pytest.ini").write_text(
+            "[pytest]\npython_files = check_*.py\n", encoding="utf-8"
+        )
+
+    with patch("code_forge.mutation.run_owned_command") as mock_run:
+        findings, errors = _run_mutation_guarded(
+            tmp_path,
+            mock_run,
+            baseline_cmd=["pytest", "-q", "tests/nested"],
+            on_baseline=create_nested,
+            expect_errors=True,
+        )
+    assert findings
+    assert any(
+        "nested pytest configuration would be selected: tests/nested/pytest.ini" in error
+        for error in errors
+    )
+    assert all("run" not in call.args[0] for call in mock_run.call_args_list)
+    assert not (tmp_path / "mutants").exists()
 
 
 def test_run_mutation_caps_max_children_by_default(tmp_path):
@@ -205,9 +827,9 @@ class TestRepoGateConfigIsTracked:
     """This repo's own gate.yaml must ship its mutation-mirror needs.
 
     The mirror only carries source_paths, so a test that opens a file by
-    path needs its directory in also_copy. Those three entries each came
+    path needs its directory in also_copy. These entries each came
     from a real mutation-gate failure; keeping them in a gitignored local
-    file meant a fresh clone hit the same three failures again.
+    file meant a fresh clone hit the same failures again.
     """
 
     def _gate_path(self):
@@ -220,7 +842,17 @@ class TestRepoGateConfigIsTracked:
         from code_forge.gate_check import load_gate_config
 
         also_copy = load_gate_config(self._gate_path())["test"]["also_copy"]
-        for needed in ("scripts/", "cli/", "fixtures/"):
+        for needed in (
+            "scripts/",
+            "cli/",
+            "fixtures/",
+            "docs/",
+            "qualification/",
+            ".github/workflows/",
+            "README.md",
+            "README.zh-CN.md",
+            "CONTRIBUTING.md",
+        ):
             assert needed in also_copy, (
                 "%s holds files tests open by path; without it the "
                 "mutation gate dies with FileNotFoundError" % needed
