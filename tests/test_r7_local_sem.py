@@ -2,7 +2,10 @@
 """Deterministic checks of frozen materialization and typed sem graph admission."""
 
 import json
+import os
+import sys
 import time
+from pathlib import Path
 
 import pytest
 
@@ -10,6 +13,7 @@ from code_forge.r7_local_menu import FrozenReview
 from code_forge.r7_local_sem import (
     _read_git_files,
     _typed_graph,
+    _tool_run,
     _verify_copy,
     _write_copy,
     acquire,
@@ -145,3 +149,34 @@ def test_explicit_local_sem_refuses_unisolated_network(tmp_path, monkeypatch):
     assert outcome.status == "network_namespace_not_loopback_only"
     assert outcome.nodes == ()
     assert outcome.provenance["typed_acquisition"] is False
+
+
+def test_tool_timeout_kills_group_after_leader_exits(tmp_path):
+    """A fork retaining stdout must not outlive a timed-out graph acquisition."""
+    if not sys.platform.startswith("linux"):
+        # The real-sem lane explicitly refuses these platforms.
+        from code_forge.r7_local_sem import _loopback_only
+
+        assert not _loopback_only()
+        return
+    marker = tmp_path / "late-write"
+    pid_file = tmp_path / "pid"
+    executable = Path(sys.executable).resolve()
+    program = f"""
+import os,time,pathlib
+child=os.fork()
+if child:
+    os._exit(0)
+pathlib.Path({str(pid_file)!r}).write_text(str(os.getpid()))
+time.sleep(1.4)
+pathlib.Path({str(marker)!r}).touch()
+"""
+    fd = os.open(executable, os.O_RDONLY)
+    try:
+        with pytest.raises(SemRefusal, match="graph_deadline"):
+            _tool_run(fd, executable, ("-c", program), tmp_path, {}, time.monotonic() + 0.9)
+        assert pid_file.exists()
+        time.sleep(0.7)
+        assert not marker.exists()
+    finally:
+        os.close(fd)

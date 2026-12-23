@@ -29813,6 +29813,7 @@
     "tests/test_r7_local_sem.py::test_explicit_local_sem_refuses_unisolated_network",
     "tests/test_r7_local_sem.py::test_frozen_git_copy_uses_bytes_not_worktree",
     "tests/test_r7_local_sem.py::test_real_graph_contract_only_explicit_calls",
+    "tests/test_r7_local_sem.py::test_tool_timeout_kills_group_after_leader_exits",
     "tests/test_r7_local_sem.py::test_tree_refuses_non_python_and_symlink",
     "tests/test_r7_local_sem.py::test_unproven_graph_fails_closed[count]",
     "tests/test_r7_local_sem.py::test_unproven_graph_fails_closed[duplicate]",

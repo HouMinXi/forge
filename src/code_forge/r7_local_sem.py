@@ -10,6 +10,7 @@ Only explicit sem calls edges become fixture nominations.
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import os
 import re
@@ -207,6 +208,7 @@ def _tool_run(
         stderr=subprocess.DEVNULL,
         start_new_session=True,
     ) as proc:
+        completed = False
         try:
             assert proc.stdout is not None
             with selectors.DefaultSelector() as selector:
@@ -223,9 +225,14 @@ def _tool_run(
                         raise SemRefusal("graph_output_limit")
             if proc.wait(timeout=max(0.0, deadline - time.monotonic())):
                 raise SemRefusal("sem_execution_failed")
+            completed = True
         finally:
-            if proc.poll() is None:
-                os.killpg(proc.pid, signal.SIGKILL)
+            if not completed:
+                # The session leader can exit while its descendant keeps
+                # stdout open. Reap the owned process group on failure, not
+                # only while the immediate child is still running.
+                with contextlib.suppress(ProcessLookupError):
+                    os.killpg(proc.pid, signal.SIGKILL)
                 proc.wait()
     return bytes(output)
 
