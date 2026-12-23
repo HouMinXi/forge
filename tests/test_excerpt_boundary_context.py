@@ -939,3 +939,165 @@ def test_deleted_file_does_not_load_post_image(candidate):
     post, _hunks, exempt = _diff_validation_context(diff, cwd=root)
     assert post == {"CHANGELOG.md": {}}
     assert exempt == ["CHANGELOG.md"]
+
+
+def _finding_blob(root, text):
+    return (
+        subprocess.check_output(
+            ["git", "hash-object", "-w", "--stdin"],
+            cwd=root,
+            input=text.encode("utf-8"),
+        )
+        .decode("ascii")
+        .strip()
+    )
+
+
+def _finding_section(path, new_oid, old_oid=None):
+    before = old_oid or ("0" * len(new_oid))
+    return (
+        f"diff --git a/{path} b/{path}\n"
+        f"index {before}..{new_oid} 100644\n"
+        f"--- a/{path}\n+++ b/{path}\n"
+        "@@ -3 +3 @@\n-old\n+new\n"
+    )
+
+
+def test_finding_binding_reads_only_own_blob_and_receipts_still_read_all(tmp_path, monkeypatch):
+    from code_forge import git as git_module
+    from code_forge.verify import finding_excerpt_binding
+
+    git(tmp_path, "init", "-q")
+    target_oid = _finding_blob(tmp_path, "first\nsource context\nnew\n")
+    invalid_oid = _finding_blob(tmp_path, "first\nwrong context\nnot the hunk\n")
+    missing_oid = "1" * len(target_oid)
+    diff = (
+        _finding_section("missing.py", missing_oid)
+        + _finding_section("target.py", target_oid)
+        + _finding_section("invalid.py", invalid_oid)
+    )
+    reads = []
+    original = git_module.read_diff_blob
+
+    def observe(oid, cwd):
+        reads.append(oid)
+        return original(oid, cwd)
+
+    monkeypatch.setattr(git_module, "read_diff_blob", observe)
+    assert finding_excerpt_binding(diff, "target.py", 3, "source context\nnew", cwd=tmp_path) is True
+    assert reads == [target_oid]
+    reads.clear()
+    full, _, _ = _diff_validation_context(diff, cwd=tmp_path)
+    assert reads == [missing_oid, "0" * len(target_oid), target_oid, invalid_oid]
+    assert full["target.py"][2] == "source context"
+    assert full["missing.py"] == full["invalid.py"] == {3: "new"}
+    assert finding_excerpt_binding(diff, "missing.py", 3, "source context\nnew", cwd=tmp_path) is False
+    assert finding_excerpt_binding(diff, "invalid.py", 3, "wrong context\nnew", cwd=tmp_path) is False
+
+
+def test_finding_binding_rechecks_availability_after_prior_success(tmp_path):
+    from code_forge.verify import finding_excerpt_binding
+
+    git(tmp_path, "init", "-q")
+    oid = _finding_blob(tmp_path, "first\nsource context\nnew\n")
+    diff = _finding_section("target.py", oid)
+    assert finding_excerpt_binding(diff, "target.py", 3, "source context\nnew", cwd=tmp_path) is True
+    # The hunk alone still proves its own line; context cannot survive loss of its source blob.
+    (tmp_path / ".git" / "objects" / oid[:2] / oid[2:]).unlink()
+    (tmp_path / "target.py").write_text("first\nsource context\nnew\n")
+    assert finding_excerpt_binding(diff, "target.py", 3, "source context\nnew", cwd=tmp_path) is False
+    assert finding_excerpt_binding(diff, "target.py", 3, "new", cwd=tmp_path) is True
+
+
+def test_finding_binding_preserves_duplicate_section_order_and_nfc_selection(tmp_path, monkeypatch):
+    from code_forge import git as git_module
+    from code_forge.verify import finding_excerpt_binding
+
+    git(tmp_path, "init", "-q")
+    nfc = "caf\u00e9.py"
+    nfd = "cafe\u0301.py"
+    first_oid = _finding_blob(tmp_path, "first\nfirst spelling\nnew\n")
+    selected_oid = _finding_blob(tmp_path, "first\nselected spelling\nnew\n")
+    later_oid = _finding_blob(tmp_path, "first\nconflicting context\nnew\n")
+    # Each spelling has its own raw context. The last raw key in the NFC
+    # map wins, but the later section of that key cannot overwrite context
+    # inconsistent with the earlier successful section.
+    diff = (
+        _finding_section(nfc, first_oid)
+        + _finding_section(nfd, selected_oid)
+        + _finding_section(nfd, later_oid)
+    )
+    reads = []
+    original = git_module.read_diff_blob
+
+    def observe(oid, cwd):
+        reads.append(oid)
+        return original(oid, cwd)
+
+    monkeypatch.setattr(git_module, "read_diff_blob", observe)
+    full, _, _ = _diff_validation_context(diff, cwd=tmp_path)
+    assert full[nfc][2] == "first spelling"
+    assert full[nfd][2] == "selected spelling"
+    reads.clear()
+    for path in (nfc, nfd):
+        assert finding_excerpt_binding(diff, path, 3, "selected spelling\nnew", cwd=tmp_path) is True
+        assert reads == [selected_oid, later_oid]
+        reads.clear()
+        assert finding_excerpt_binding(diff, path, 3, "first spelling\nnew", cwd=tmp_path) is False
+        assert reads == [selected_oid, later_oid]
+        reads.clear()
+    assert finding_excerpt_binding(diff, nfc, 3, "conflicting context\nnew", cwd=tmp_path) is False
+
+
+def test_finding_binding_reconstructs_from_target_base_when_postimage_absent(tmp_path):
+    from code_forge.verify import finding_excerpt_binding
+
+    git(tmp_path, "init", "-q")
+    base_oid = _finding_blob(tmp_path, "first\nbase context\nold\n")
+    missing_oid = "1" * len(base_oid)
+    diff = _finding_section("target.py", missing_oid, base_oid)
+    assert finding_excerpt_binding(diff, "target.py", 3, "base context\nnew", cwd=tmp_path) is True
+    assert finding_excerpt_binding(diff, "target.py", 3, "base context\nold", cwd=tmp_path) is False
+
+
+def test_finding_binding_absolute_path_preserves_full_reads_before_root_resolution(
+    tmp_path, monkeypatch
+):
+    from code_forge import git as git_module
+    from code_forge.verify import finding_excerpt_binding
+
+    left = tmp_path / "left"
+    right = tmp_path / "right"
+    left.mkdir()
+    right.mkdir()
+    for repo in (left, right):
+        git(repo, "init", "-q")
+    root = tmp_path / "root"
+    root.symlink_to(left, target_is_directory=True)
+    target_oid = _finding_blob(left, "first\nsource context\nnew\n")
+    other_oid = _finding_blob(left, "first\nother context\nnew\n")
+    diff = _finding_section("target.py", target_oid) + _finding_section("other.py", other_oid)
+    absolute_path = str(left / "target.py")
+    original = git_module.read_diff_blob
+    reads = []
+    switch_root = False
+
+    def observe(oid, cwd):
+        reads.append(oid)
+        value = original(oid, cwd)
+        if switch_root and oid == target_oid:
+            root.unlink()
+            root.symlink_to(right, target_is_directory=True)
+        return value
+
+    monkeypatch.setattr(git_module, "read_diff_blob", observe)
+    assert finding_excerpt_binding(diff, absolute_path, 3, "source context\nnew", cwd=root) is True
+    stable_reads = reads.copy()
+    reads.clear()
+    switch_root = True
+    # The original path resolution observes the new root *after* enrichment;
+    # it must not bind a quote whose absolute path is outside that root.
+    assert finding_excerpt_binding(diff, absolute_path, 3, "source context\nnew", cwd=root) is False
+    assert stable_reads == [target_oid, other_oid]
+    assert reads == [target_oid, other_oid, "0" * len(other_oid)]
+    assert root.resolve() == right

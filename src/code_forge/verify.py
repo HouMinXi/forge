@@ -1610,47 +1610,65 @@ def _diff_validation_context(
     # to match against.
     exempt_files = [f for f, lines in post_image.items() if not lines]
     if cwd is not None:
-        from .git import read_diff_blob
-
-        for section in re.split(r"(?m)^diff --git ", diff_text)[1:]:
-            header, _, _body = section.partition("\n@@")
-            plus = None
-            for raw in header.splitlines():
-                plus = path_from_plus_header(raw)
-                if plus is not None:
-                    break
-            index = re.search(r"(?m)^index ([0-9a-f]+)\.\.([0-9a-f]+)(?:[ \t\r]|$)", header)
-            if plus is None or index is None:
-                continue
-            file = plus
-            frozen = post_image.get(file)
-            if not frozen:
-                continue
-            text = read_diff_blob(index.group(2), cwd)
-            if text is not None:
-                blob_lines = text.replace("\r\n", "\n").split("\n")
-                if blob_lines[-1] == "":
-                    blob_lines.pop()
-                lines = dict(enumerate(blob_lines, 1))
-                # A patch may have been edited independently of its index header.
-                # Only a blob agreeing with every frozen hunk can supply context.
-                if not all(lines.get(n) == value for n, value in frozen.items()):
-                    continue
-            else:
-                base = read_diff_blob(index.group(1), cwd)
-                if base is None:
-                    continue
-                rebuilt = _reconstruct_post_image(base, section)
-                if rebuilt is None:
-                    continue
-                lines = dict(enumerate(rebuilt, 1))
-                if not all(lines.get(n) == value for n, value in frozen.items()):
-                    continue
-            # Match the offset search radius without retaining whole files.
-            for hunk in hunk_map[file]:
-                for n in range(max(1, hunk["start"] - 65), min(len(lines), hunk["end"] + 65) + 1):
-                    post_image[file][n] = lines[n]
+        _enrich_diff_validation_context(diff_text, cwd, post_image, hunk_map)
     return post_image, hunk_map, exempt_files
+
+
+def _enrich_diff_validation_context(
+    diff_text: str,
+    cwd: Path,
+    post_image: dict[str, dict[int, str]],
+    hunk_map: dict[str, list[dict]],
+    *,
+    only_file: str | None = None,
+) -> None:
+    """Extend the parsed hunks with fresh, matching Git blob context.
+
+    A finding binds to one selected raw diff path. Its context does not
+    depend on the blob contents or availability of other paths. Preserve
+    section order (including repeated sections for that path); callers
+    validating a complete receipt still enrich every path.
+    """
+    from .git import read_diff_blob
+
+    for section in re.split(r"(?m)^diff --git ", diff_text)[1:]:
+        header, _, _body = section.partition("\n@@")
+        plus = None
+        for raw in header.splitlines():
+            plus = path_from_plus_header(raw)
+            if plus is not None:
+                break
+        index = re.search(r"(?m)^index ([0-9a-f]+)\.\.([0-9a-f]+)(?:[ \t\r]|$)", header)
+        if plus is None or index is None or (only_file is not None and plus != only_file):
+            continue
+        file = plus
+        frozen = post_image.get(file)
+        if not frozen:
+            continue
+        text = read_diff_blob(index.group(2), cwd)
+        if text is not None:
+            blob_lines = text.replace("\r\n", "\n").split("\n")
+            if blob_lines[-1] == "":
+                blob_lines.pop()
+            lines = dict(enumerate(blob_lines, 1))
+            # A patch may have been edited independently of its index header.
+            # Only a blob agreeing with every frozen hunk can supply context.
+            if not all(lines.get(n) == value for n, value in frozen.items()):
+                continue
+        else:
+            base = read_diff_blob(index.group(1), cwd)
+            if base is None:
+                continue
+            rebuilt = _reconstruct_post_image(base, section)
+            if rebuilt is None:
+                continue
+            lines = dict(enumerate(rebuilt, 1))
+            if not all(lines.get(n) == value for n, value in frozen.items()):
+                continue
+        # Match the offset search radius without retaining whole files.
+        for hunk in hunk_map[file]:
+            for n in range(max(1, hunk["start"] - 65), min(len(lines), hunk["end"] + 65) + 1):
+                post_image[file][n] = lines[n]
 
 
 def is_one_line_misnumber(err: str) -> bool:
@@ -1734,18 +1752,30 @@ def finding_excerpt_binding(diff_text, file, line, excerpt, *, cwd=None):
         line = 0
     if line < 0:
         return False
-    post_image, hunk_map, _exempt = _diff_validation_context(diff_text, cwd=cwd)
+    # Absolute model paths are resolved against cwd. Keep the original
+    # full-enrichment-before-resolution order there: a cwd symlink may
+    # change during the Git reads. The relative-path fast path needs no
+    # filesystem-dependent path selection.
+    absolute_path = isinstance(file, str) and file.strip().replace("\\", "/").startswith("/")
+    post_image, hunk_map, _exempt = _diff_validation_context(
+        diff_text, cwd=cwd if absolute_path else None
+    )
     if not post_image:
         # A diff with no content hunks has no frozen source to bind to.
         return None
-    # Diff-side paths are NFC-normalized too (macOS writes NFD names).
-    post_image = {unicodedata.normalize("NFC", k): v for k, v in post_image.items()}
-    hunk_map = {unicodedata.normalize("NFC", k): v for k, v in hunk_map.items()}
-    path = normalize_finding_path(file, post_image, cwd=cwd)
-    source = post_image.get(path) if path is not None else None
+    # Preserve the last raw path for each NFC key, just as normalization
+    # of the full enriched maps did. Never select a different spelling's blob.
+    raw_paths = {unicodedata.normalize("NFC", k): k for k in post_image}
+    path = normalize_finding_path(file, raw_paths, cwd=cwd)
+    if path is None:
+        return False
+    raw_path = raw_paths[path]
+    if cwd is not None and not absolute_path:
+        _enrich_diff_validation_context(diff_text, cwd, post_image, hunk_map, only_file=raw_path)
+    source = post_image[raw_path]
     if not source:
         return False
-    hunks = hunk_map.get(path) or []
+    hunks = hunk_map.get(raw_path) or []
 
     def norm(text):
         return unicodedata.normalize("NFC", text).rstrip()
