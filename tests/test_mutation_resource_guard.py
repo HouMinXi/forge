@@ -546,9 +546,7 @@ def test_mirror_ignores_nested_pytest_configuration(tmp_path):
         )
 
     with patch("code_forge.mutation.run_owned_command") as mock_run:
-        _run_mutation_guarded(
-            tmp_path, mock_run, check_mirror=check_mirror, on_baseline=rewrite_nested
-        )
+        _run_mutation_guarded(tmp_path, mock_run, check_mirror=check_mirror, on_baseline=rewrite_nested)
     assert "tests/archive" in seen["ini"]
     assert "tests/nested" not in seen["ini"]
     assert "check_*.py" not in seen["ini"]
@@ -559,9 +557,7 @@ def test_mirror_ignores_nested_pytest_configuration(tmp_path):
 
 @pytest.fixture
 def nested_pytest_project(tmp_path):
-    (tmp_path / "pytest.ini").write_text(
-        "[pytest]\npython_files = test_*.py\n", encoding="utf-8"
-    )
+    (tmp_path / "pytest.ini").write_text("[pytest]\npython_files = test_*.py\n", encoding="utf-8")
     nested = tmp_path / "tests" / "nested"
     nested.mkdir(parents=True)
     (nested / "pytest.ini").write_text("[pytest]\npython_files = check_*.py\n", encoding="utf-8")
@@ -621,14 +617,9 @@ def test_positional_nested_pytest_config_is_rejected_with_real_collection(
 
 
 def test_nested_pytest_config_accepts_same_file_different_nodes(tmp_path):
-    (tmp_path / "test_x.py").write_text(
-        "def test_one(): pass\ndef test_two(): pass\n", encoding="utf-8"
-    )
+    (tmp_path / "test_x.py").write_text("def test_one(): pass\ndef test_two(): pass\n", encoding="utf-8")
     assert (
-        _nested_pytest_config(
-            tmp_path, ["pytest", "test_x.py::test_one", "test_x.py::test_two"]
-        )
-        is None
+        _nested_pytest_config(tmp_path, ["pytest", "test_x.py::test_one", "test_x.py::test_two"]) is None
     )
 
 
@@ -653,17 +644,13 @@ def test_nested_pytest_config_checks_every_ancestor_and_rejects_symlinks(tmp_pat
 
 
 def test_positional_nested_pytest_config_created_during_baseline_is_rejected(tmp_path):
-    (tmp_path / "pytest.ini").write_text(
-        "[pytest]\npython_files = test_*.py\n", encoding="utf-8"
-    )
+    (tmp_path / "pytest.ini").write_text("[pytest]\npython_files = test_*.py\n", encoding="utf-8")
     nested = tmp_path / "tests" / "nested"
     nested.mkdir(parents=True)
     (nested / "test_nested.py").write_text("def test_nested(): pass\n", encoding="utf-8")
 
     def create_nested():
-        (nested / "pytest.ini").write_text(
-            "[pytest]\npython_files = check_*.py\n", encoding="utf-8"
-        )
+        (nested / "pytest.ini").write_text("[pytest]\npython_files = check_*.py\n", encoding="utf-8")
 
     with patch("code_forge.mutation.run_owned_command") as mock_run:
         findings, errors = _run_mutation_guarded(

@@ -811,9 +811,7 @@ def _verify_pytest_config_snapshot(root, command, snapshot) -> None:
     if nested is not None:
         raise MutationWorkspaceError(f"nested pytest configuration would be selected: {nested}")
     current = _discover_pytest_config(root, None, None, command, frozen=False)
-    if (current is None) != (snapshot is None) or (
-        current is not None and current[:2] != snapshot[:2]
-    ):
+    if (current is None) != (snapshot is None) or (current is not None and current[:2] != snapshot[:2]):
         raise MutationWorkspaceError("pytest configuration changed during baseline")
 
 
