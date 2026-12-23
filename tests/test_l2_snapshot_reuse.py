@@ -2069,3 +2069,79 @@ def test_system_runtime_fingerprint_rejects_mutation_during_actual_read(tmp_path
     monkeypatch.setattr(hashlib, "file_digest", hash_then_change)
     assert reuse._fingerprint_system_runtime(((str(root), "/usr"),)) is None
     assert path.read_bytes() == b"WXYZ"
+
+
+def test_materialize_reuses_lexical_parent_with_identical_bytes_and_exclusive_open(tmp_path):
+    from code_forge import l2_snapshot_reuse as reuse
+
+    source = tmp_path / "source"
+    dest = tmp_path / "dest"
+    source.mkdir()
+    dest.mkdir()
+    (source / "nested").mkdir()
+    (source / "flat").write_bytes(b"flat")
+    odd = "raw-" + os.fsdecode(b"\xff") + "\nquote'"
+    (source / "nested" / odd).write_bytes(b"odd bytes")
+    (source / "nested" / "other").write_bytes(b"other")
+    (source / "nested" / "other").chmod(0o751)
+    paths = ["flat", f"nested/{odd}", "nested/other", "nested/missing"]
+    expected = reuse._worktree_manifest_digest(source, paths)
+    assert expected is not None
+    assert reuse.materialize_working_subset(source, paths, dest) == 3
+    assert reuse.materialized_worktree_digest(dest, paths) == expected[0]
+    assert (dest / "nested" / "other").stat().st_mode & 0o777 == 0o751
+    assert (dest / "nested" / odd).read_bytes() == b"odd bytes"
+    (dest / "flat").write_bytes(b"do not overwrite")
+    with pytest.raises(FileExistsError):
+        reuse.materialize_working_subset(source, ["flat"], dest)
+    assert (dest / "flat").read_bytes() == b"do not overwrite"
+
+
+def test_materialize_rechecks_destination_parent_after_earlier_copy(tmp_path, monkeypatch):
+    from code_forge import l2_snapshot_reuse as reuse
+
+    source = tmp_path / "source"
+    dest = tmp_path / "dest"
+    source.mkdir()
+    dest.mkdir()
+    (source / "nested").mkdir()
+    (source / "nested" / "first").write_bytes(b"first")
+    (source / "nested" / "second").write_bytes(b"second")
+    paths = ["nested/first", "nested/second"]
+    expected = reuse._worktree_manifest_digest(source, paths)
+    assert expected is not None
+    original = reuse._read_worktree_file
+
+    def remove_destination_parent(root, rel):
+        if rel == "nested/second":
+            assert (dest / "nested" / "first").read_bytes() == b"first"
+            (dest / "nested" / "first").unlink()
+            (dest / "nested").rmdir()
+        return original(root, rel)
+
+    monkeypatch.setattr(reuse, "_read_worktree_file", remove_destination_parent)
+    assert reuse.materialize_working_subset(source, paths, dest) == 2
+    # The second per-file mkdir must see the removed parent and create it
+    # again. The final actual-byte digest still detects the lost first copy.
+    assert (dest / "nested" / "second").read_bytes() == b"second"
+    assert not (dest / "nested" / "first").exists()
+    assert reuse.materialized_worktree_digest(dest, paths) != expected[0]
+
+
+def test_materialize_refuses_source_leaf_and_parent_symlinks(tmp_path):
+    from code_forge import l2_snapshot_reuse as reuse
+
+    source = tmp_path / "source"
+    dest = tmp_path / "dest"
+    outside = tmp_path / "outside"
+    source.mkdir()
+    dest.mkdir()
+    outside.mkdir()
+    (outside / "file").write_bytes(b"not admitted")
+    (source / "leaf").symlink_to(outside / "file")
+    (source / "linked_parent").symlink_to(outside, target_is_directory=True)
+    for rel in ("leaf", "linked_parent/file"):
+        with pytest.raises(OSError):
+            reuse.materialize_working_subset(source, [rel], dest)
+        assert not list(dest.iterdir())
+    assert (outside / "file").read_bytes() == b"not admitted"
