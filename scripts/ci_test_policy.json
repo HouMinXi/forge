@@ -387,6 +387,7 @@
     "tests/test_python_mutmut_cleanup.py": 0.072,
     "tests/test_quote_repair_corpus.py": 1.855,
     "tests/test_r1_e2e.py": 0.144,
+    "tests/test_r7_local_menu.py": 30.0,
     "tests/test_raw_l1_rejections.py": 2.554,
     "tests/test_realpath_ledger.py": 0.072,
     "tests/test_receipt.py": 0.197,

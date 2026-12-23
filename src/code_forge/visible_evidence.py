@@ -67,6 +67,7 @@ class LocalEvidenceInput:
     registrations: tuple[RegisteredEvidence, ...]
     body_limit: int
     required_groups: tuple[tuple[str, frozenset[SourceSpan]], ...] = ()
+    expected_body_digest: str | None = None
 
     def content(self) -> list[dict[str, str]]:
         if (
@@ -87,6 +88,8 @@ class LocalEvidenceInput:
             body_limit=self.body_limit,
             required_groups=self.required_groups,
         )
+        if self.expected_body_digest is not None and manifest.body_digest != self.expected_body_digest:
+            raise VisibilityError("final local body differs from prepared body")
         decoded = _decode(payload)
         if decoded.get("messages") != [{"role": "user", "content": self.content()}]:
             raise VisibilityError("explicit local content differs")
