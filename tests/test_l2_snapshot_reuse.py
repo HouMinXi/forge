@@ -1702,6 +1702,102 @@ def test_worktree_manifest_preserves_parent_admission_and_byte_reads(tmp_path, m
     assert reuse._worktree_manifest_digest(tmp_path, [rel]) is None
 
 
+def test_materialized_inventory_refuses_unexpected_empty_directory_and_special_entries(tmp_path):
+    from code_forge import l2_snapshot_reuse as reuse
+
+    root = tmp_path / "copy"
+    root.mkdir()
+    (root / "input").write_bytes(b"actual input")
+    paths = ["input", "nested/missing"]
+    expected = reuse.materialized_worktree_digest(root, paths)
+    assert expected is not None
+    # An empty directory is admitted only when it is an ancestor of an admitted
+    # path. The walk still inspects every entry, even if the files hash equally.
+    (root / "nested").mkdir()
+    assert reuse.materialized_worktree_digest(root, paths) == expected
+    unexpected = root / "nested" / "extra"
+    unexpected.mkdir()
+    assert reuse.materialized_worktree_digest(root, paths) is None
+    unexpected.rmdir()
+
+    link = root / "nested" / "missing"
+    link.symlink_to(root / "input")
+    assert reuse.materialized_worktree_digest(root, paths) is None
+    link.unlink()
+    os.mkfifo(link)
+    assert reuse.materialized_worktree_digest(root, paths) is None
+    link.unlink()
+    assert reuse.materialized_worktree_digest(root, paths) == expected
+
+
+def test_materialized_inventory_requires_fresh_lstat_before_hashing(tmp_path, monkeypatch):
+    from code_forge import l2_snapshot_reuse as reuse
+
+    root = tmp_path / "copy"
+    root.mkdir()
+    (root / "input").write_bytes(b"actual input")
+    paths = ["input"]
+    assert reuse.materialized_worktree_digest(root, paths) is not None
+    original_lstat = os.lstat
+    checked = []
+
+    def deny_entry_lstat(path, *args, **kwargs):
+        if os.fspath(path) == os.fspath(root / "input"):
+            checked.append(path)
+            raise PermissionError("inventory entry cannot be inspected")
+        return original_lstat(path, *args, **kwargs)
+
+    monkeypatch.setattr(os, "lstat", deny_entry_lstat)
+    with patch.object(reuse, "_worktree_manifest_digest") as measure:
+        assert reuse.materialized_worktree_digest(root, paths) is None
+    assert len(checked) == 1
+    measure.assert_not_called()
+
+
+def test_materialized_parent_prefixes_match_pathlib_for_canonical_paths():
+    from code_forge import l2_snapshot_reuse as reuse
+
+    for paths in (
+        set(),
+        {"flat"},
+        {"a/b", "a/c", "a/d/e", "a/with space/line\nfeed", "other/quote'"},
+        {"a/" + os.fsdecode(b"raw-\xff"), "a/nested/file", "a/nested/absent"},
+    ):
+        expected = {parent.as_posix() for rel in paths for parent in Path(rel).parents}
+        assert reuse._materialized_parent_dirs(paths) == expected
+
+
+def test_materialized_parent_prefixes_refuse_invalid_paths_and_preserve_missing_ancestors(tmp_path):
+    from code_forge import l2_snapshot_reuse as reuse
+
+    root = tmp_path / "copy"
+    root.mkdir()
+    (root / "input").write_bytes(b"evidence")
+    paths = ["input", "nested/deep/missing"]
+    expected = reuse.materialized_worktree_digest(root, paths)
+    assert expected is not None
+    (root / "nested" / "deep").mkdir(parents=True)
+    assert reuse.materialized_worktree_digest(root, paths) == expected
+    extra = root / "nested" / "unadmitted"
+    extra.mkdir()
+    assert reuse.materialized_worktree_digest(root, paths) is None
+    extra.rmdir()
+    invalid = [
+        "/abs",
+        "nested/../input",
+        "nested/./file",
+        "nested//file",
+        "nested/.GIT/file",
+        "nested/with\\backslash",
+        "nested/",
+        ".forge_l2_iso_in.json",
+        ".forge_l2_iso_out.json",
+    ]
+    for path in invalid:
+        assert reuse.materialized_worktree_digest(root, [*paths, path]) is None
+    assert reuse.materialized_worktree_digest(root, paths) == expected
+
+
 @pytest.mark.parametrize(
     ("kind", "capture_count", "writes_cache"),
     [
