@@ -1308,8 +1308,14 @@ def test_real_native_mutant_timeout_carrier_never_cached_and_reruns_next_round(
     snap_before_r0 = capture_l2_snapshot_binding(sm)
     assert snap_before_r0 is not None
 
-    with patch.object(l2_mod, "run_mutation_isolated_bwrap", side_effect=_spy_real_iso):
+    with (
+        patch.object(l2_mod, "run_mutation_isolated_bwrap", side_effect=_spy_real_iso),
+        patch.object(
+            l2_mod, "capture_l2_snapshot_binding", wraps=capture_l2_snapshot_binding
+        ) as capture,
+    ):
         r0_findings = sm._run_l2_phase()
+        assert capture.call_count == 1
         assert len(iso_runs) == 1
         assert iso_runs[0]["bwrap_rc"] == 0
         assert iso_runs[0]["timed_out"] is False
@@ -1334,6 +1340,8 @@ def test_real_native_mutant_timeout_carrier_never_cached_and_reruns_next_round(
         sm._state.round_history = [{"round": 0, "fixpoint": "CLEAN", "clean_credit_action": "earned"}]
 
         r1_findings = sm._run_l2_phase()
+        # The explicit fixture-level captures above are outside this spy.
+        assert capture.call_count == 2
         assert len(iso_runs) == 2
         assert iso_runs[1]["bwrap_rc"] == 0
         assert iso_runs[1]["timed_out"] is False
@@ -1692,3 +1700,156 @@ def test_worktree_manifest_preserves_parent_admission_and_byte_reads(tmp_path, m
 
     monkeypatch.setattr(os, "open", deny_read_of_first_parent)
     assert reuse._worktree_manifest_digest(tmp_path, [rel]) is None
+
+
+@pytest.mark.parametrize(
+    ("kind", "capture_count", "writes_cache"),
+    [
+        ("timeout", 1, False),
+        ("skipped", 1, False),
+        ("eligible", 2, True),
+        ("changed", 2, False),
+        ("post-binding-missing", 2, False),
+        ("timeout-changed", 1, False),
+        ("timeout-post-binding-missing", 1, False),
+    ],
+    ids=[
+        "timeout",
+        "skipped",
+        "eligible",
+        "changed",
+        "post-binding-missing",
+        "timeout-changed",
+        "timeout-post-binding-missing",
+    ],
+)
+def test_post_capture_only_when_cache_can_be_written(
+    tmp_path: Path, enable_bound_system_runtime, monkeypatch, kind, capture_count, writes_cache
+):
+    """Real binding and settlement with a deterministic isolated producer receipt."""
+    from code_forge import l2_snapshot_reuse as reuse
+    from code_forge.state import Disposition, StateFinding
+
+    repo, ext_cfg = _init_real_mutmut_repo(tmp_path)
+    sm = _make_real_isolated_sm(repo, ext_cfg)
+    native_id = "pkg.calc.x_add__mutmut_1"
+    calls = []
+    is_timeout = kind.startswith("timeout")
+    combined_negative = kind in {"timeout-changed", "timeout-post-binding-missing"}
+    # Fixture-level captures use the imported original function and do not
+    # contribute to the phase-owned capture spy below.
+    initial = capture_l2_snapshot_binding(sm) if combined_negative else None
+    if combined_negative:
+        assert initial is not None
+
+    def isolated(**kwargs):
+        inventory = {native_id: "timeout" if is_timeout else "killed"}
+        evidence = {
+            "completed_measurement": True,
+            "baseline_passed": True,
+            "inventory": inventory,
+            "results_sha256": "a" * 64,
+        }
+        audit = {
+            "inner_cwd": "/workspace",
+            "results_cwd": "/workspace",
+            "mutants_dir_existed_at_results": True,
+            "results_rc": 0,
+            "results_sha256": evidence["results_sha256"],
+            "results_records": dict(inventory),
+            "results_parse_warnings": [],
+        }
+        assert reuse.verify_isolated_results_parity(evidence, audit) == (True, None)
+        kwargs["evidence_out"].update(evidence)
+        paths = (kwargs["workspace_host"], kwargs["empty_root"])
+        assert all(path.is_dir() for path in paths)
+        calls.append(paths)
+        findings = []
+        if kind == "skipped":
+            findings.append(
+                StateFinding(
+                    id="MUTATION_SKIPPED",
+                    fingerprint="fixture-skip",
+                    source="MUTANT",
+                    disposition=Disposition.DISMISSED,
+                    file="",
+                    line_range=[],
+                    description="one optional mutation was skipped",
+                )
+            )
+        if len(calls) == 1:
+            if kind in {"changed", "timeout-changed"}:
+                fixture = repo / "tests/test_calc.py"
+                fixture.write_bytes(fixture.read_bytes() + b"\n# changed during measurement\n")
+            if kind in {"post-binding-missing", "timeout-post-binding-missing"}:
+                monkeypatch.delenv("FORGE_L2_SYSTEM_RUNTIME_ROOT")
+        return (
+            findings,
+            [],
+            {
+                "isolated": True,
+                "isolated_proc_ok": True,
+                "isolated_ok": True,
+                "bwrap_rc": 0,
+                "child_cleanup_confirmed": True,
+                "results_parity_ok": True,
+                "output_schema_valid": True,
+                "audit": audit,
+            },
+        )
+
+    with (
+        patch.object(reuse, "run_mutation_isolated_bwrap", side_effect=isolated),
+        patch.object(reuse, "capture_l2_snapshot_binding", wraps=capture_l2_snapshot_binding) as capture,
+    ):
+        findings = sm._run_l2_phase()
+        assert len(calls) == 1
+        event = sm._l2_snapshot_events[-1]
+        assert event["isolated_attempted"] and event["native_receipt_valid"]
+        assert event["results_parity_ok"] and event["child_cleanup_confirmed"]
+        assert not event["fallback_to_host"] and not event["cache_hit"]
+        assert event["dirs_removed_after_validation"]
+        assert all(not path.exists() for path in calls[0])
+        assert sm._mutation_measurement_eligible
+        assert event["cache_written"] is writes_cache
+        assert (sm._l2_snapshot_cache is not None) is writes_cache
+        assert capture.call_count == capture_count
+        if is_timeout:
+            assert [f.id for f in findings] == ["mutation-timeout-" + native_id]
+            assert findings[0].disposition is Disposition.DISMISSED
+        elif kind == "skipped":
+            assert [f.id for f in findings] == ["MUTATION_SKIPPED"]
+        if kind == "timeout-changed":
+            after = capture_l2_snapshot_binding(sm)
+            assert after is not None
+            assert after["snapshot_digest"] != initial["snapshot_digest"]
+        elif kind == "timeout-post-binding-missing":
+            assert capture_l2_snapshot_binding(sm) is None
+            # Restore the same runtime before the next round. Its inability
+            # to hit is then due to the missing cache, not missing binding.
+            monkeypatch.setenv("FORGE_L2_SYSTEM_RUNTIME_ROOT", str(enable_bound_system_runtime))
+            restored = capture_l2_snapshot_binding(sm)
+            assert restored is not None
+            assert restored["snapshot_digest"] == initial["snapshot_digest"]
+        assert capture.call_count == capture_count
+        if kind == "eligible" or is_timeout:
+            sm._state.consecutive_clean_rounds = 1
+            sm._state.round_history = [
+                {"round": 0, "fixpoint": "CLEAN", "clean_credit_action": "earned"}
+            ]
+            second = sm._run_l2_phase()
+            event = sm._l2_snapshot_events[-1]
+            assert event["cache_hit"] is writes_cache
+            assert event["native_receipt_valid"]
+            assert event["isolated_attempted"] is not writes_cache
+            assert not event["fallback_to_host"]
+            assert len(calls) == (1 if writes_cache else 2)
+            assert capture.call_count == capture_count + 1
+            assert [f.id for f in second] == [f.id for f in findings]
+            if is_timeout:
+                assert not event["cache_written"]
+                assert sm._l2_snapshot_cache is None
+                assert event["dirs_removed_after_validation"]
+                assert all(not path.exists() for path in calls[-1])
+                assert [f.fingerprint for f in second] == [f.fingerprint for f in findings]
+                assert second[0].disposition is Disposition.DISMISSED
