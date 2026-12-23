@@ -565,3 +565,13 @@ test:
     - scripts/
     - cli/
     - fixtures/
+    # test_setup_ci_docs.py reads the manual and CI examples at run time.
+    - docs/
+    # test_cli_trace_parser.py imports helpers; test_dev_runtime_pins.py reads
+    # the wheel instructions, workflow definitions and both project guides.
+    - qualification/
+    - .github/workflows/
+    - README.md
+    - README.zh-CN.md
+    # test_lint_changed.py checks the documented workflow name at runtime.
+    - CONTRIBUTING.md

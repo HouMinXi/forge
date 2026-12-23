@@ -30,6 +30,7 @@ import hashlib
 import json
 import os
 import re
+import shlex
 import shutil
 import stat
 import subprocess
@@ -449,26 +450,475 @@ def _build_mutmut_config(
 
 _CHILD_ENV_PLUGIN = "mutation_child_env.py"
 
+_UNSET = object()
+_PYTEST_CONFIG_NAMES = (
+    "pytest.toml",
+    ".pytest.toml",
+    "pytest.ini",
+    ".pytest.ini",
+    "pyproject.toml",
+    "tox.ini",
+    "setup.cfg",
+)
+_PYTEST_ARGS_OPTIONS = frozenset(
+    {"norecursedirs", "testpaths", "python_files", "python_classes", "python_functions", "pythonpath"}
+)
+_PYTEST_MIRROR_ORDER = (
+    "norecursedirs",
+    "testpaths",
+    "python_files",
+    "python_classes",
+    "python_functions",
+    "pythonpath",
+    "markers",
+    "parametrize_long_str_id_strategy",
+    "asyncio_mode",
+    "asyncio_default_fixture_loop_scope",
+    "asyncio_default_test_loop_scope",
+)
+_ADDOPTS_SAFE = frozenset(
+    {
+        "-q",
+        "-v",
+        "-x",
+        "--strict-markers",
+        "--strict-config",
+        "--disable-warnings",
+        "--no-header",
+        "--no-summary",
+        "-ra",
+        "-rf",
+        "-rfE",
+    }
+)
+_ADDOPTS_SAFE_PREFIXES = ("--tb=", "--color=")
+_ALLOWED_VALUES = {
+    "parametrize_long_str_id_strategy": ("short", "sha256", "legacy", "disallow"),
+    "asyncio_mode": ("strict", "auto"),
+    "asyncio_default_fixture_loop_scope": (
+        "function",
+        "class",
+        "module",
+        "package",
+        "session",
+        "fixture-scope",
+    ),
+    "asyncio_default_test_loop_scope": ("function", "class", "module", "package", "session"),
+}
 
-def _plant_child_env_plugin(repo_root: Path | str) -> None:
-    """Put the child-env plugin where mutmut's pytest can import it.
 
-    pytest runs with its rootdir inside mutants/, so a pytest.ini there adds
-    that directory to sys.path and ``-p mutation_child_env`` loads the copy.
-    Both files are removed with the rest of mutants/ when the run ends.
-    """
+def _parse_ini(data: bytes, label: str) -> dict[str, dict[str, str]]:
+    try:
+        import iniconfig
+    except ImportError as exc:
+        raise MutationWorkspaceError(
+            "pytest INI discovery requires iniconfig in the Forge runtime"
+        ) from exc
+
+    try:
+        sections = iniconfig.IniConfig(label, data=data.decode("utf-8")).sections
+        return {name: dict(section.items()) for name, section in sections.items()}
+    except (UnicodeDecodeError, iniconfig.ParseError) as exc:
+        raise MutationWorkspaceError(f"cannot parse pytest config {label}") from exc
+
+
+def _parse_toml(data: bytes, label: str) -> dict:
+    import tomllib
+
+    try:
+        return tomllib.loads(data.decode("utf-8"))
+    except (UnicodeDecodeError, tomllib.TOMLDecodeError, ValueError, RecursionError) as exc:
+        raise MutationWorkspaceError(f"cannot parse pytest config {label}") from exc
+
+
+def _toml_table(document: dict, label: str, *, tool: bool = False) -> tuple[str, dict] | None:
+    if tool:
+        tool_table = document.get("tool", {})
+        table = tool_table.get("pytest", {}) if isinstance(tool_table, dict) else None
+        if not isinstance(table, dict):
+            raise MutationWorkspaceError(f"[tool.pytest] in {label} must be a table")
+        native = {key: value for key, value in table.items() if key != "ini_options"}
+        ini = table.get("ini_options")
+        if native and ini:
+            raise MutationWorkspaceError(f"mixed [tool.pytest] tables in {label}")
+        if native:
+            return ("toml", native)
+        if ini is None:
+            return None
+        if not isinstance(ini, dict):
+            raise MutationWorkspaceError(f"[tool.pytest.ini_options] in {label} must be a table")
+        return (
+            "ini",
+            {key: value if isinstance(value, list) else str(value) for key, value in ini.items()},
+        )
+    if "pytest" in document:
+        table = document["pytest"]
+        if not isinstance(table, dict):
+            raise MutationWorkspaceError(f"[pytest] in {label} must be a table")
+        return ("toml", table)
+    if any(not isinstance(value, dict) for value in document.values()):
+        raise MutationWorkspaceError(f"pytest configuration in {label} must be under [pytest]")
+    return None
+
+
+def _load_pytest_config(name: str, suffix: str, data: bytes, label: str) -> tuple[str, dict] | None:
+    if name in ("pytest.toml", ".pytest.toml"):
+        return _toml_table(_parse_toml(data, label), label) or ("toml", {})
+    if name in ("pytest.ini", ".pytest.ini"):
+        return ("ini", _parse_ini(data, label).get("pytest", {}))
+    if name == "pyproject.toml":
+        return _toml_table(_parse_toml(data, label), label, tool=True)
+    if name == "tox.ini" or suffix == ".ini":
+        sections = _parse_ini(data, label)
+        return ("ini", sections["pytest"]) if "pytest" in sections else None
+    if name == "setup.cfg" or suffix == ".cfg":
+        sections = _parse_ini(data, label)
+        if "pytest" in sections:
+            raise MutationWorkspaceError(
+                f"[pytest] section in {label} is not supported; use [tool:pytest]"
+            )
+        return ("ini", sections["tool:pytest"]) if "tool:pytest" in sections else None
+    if suffix == ".toml":
+        document = _parse_toml(data, label)
+        tool = _toml_table(document, label, tool=True)
+        if tool is not None:
+            if "pytest" in document:
+                raise MutationWorkspaceError(f"cannot use both [pytest] and [tool.pytest] in {label}")
+            return tool
+        return _toml_table(document, label) or ("toml", {})
+    raise MutationWorkspaceError(f"unsupported pytest config format: {label}")
+
+
+def _resolve_explicit_config(root: Path, raw: str) -> Path:
+    if not raw or any(char in raw for char in ("\0", "\n", "\r")) or ".." in Path(raw).parts:
+        raise MutationWorkspaceError("invalid pytest -c path")
+    root_abs = Path(os.path.abspath(root))
+    candidate = Path(raw) if Path(raw).is_absolute() else root_abs / raw
+    candidate = Path(os.path.normpath(str(candidate)))
+    if candidate.parent != root_abs:
+        raise MutationWorkspaceError("pytest -c config must be in the project root")
+    return candidate
+
+
+def _pytest_config_arg(command: list[str]) -> tuple[str | None, list[str]]:
+    start = next((i + 1 for i, token in enumerate(command) if _is_pytest_token(token)), None)
+    if start is None:
+        return None, list(command)
+    value, kept, index = None, list(command[:start]), start
+    while index < len(command):
+        arg = command[index]
+        if arg == "--":
+            kept.extend(command[index:])
+            break
+        if arg in ("-c", "--config-file"):
+            if index + 1 >= len(command):
+                raise MutationWorkspaceError(f"pytest {arg} requires a config path")
+            value, index = command[index + 1], index + 2
+        elif arg.startswith("--config-file="):
+            value, index = arg.split("=", 1)[1], index + 1
+        elif arg.startswith("-c="):
+            value, index = arg[3:], index + 1
+        elif arg.startswith("-c") and len(arg) > 2:
+            value, index = arg[2:], index + 1
+        else:
+            kept.append(arg)
+            index += 1
+    return value, kept
+
+
+_UNSAFE_NESTED_CONFIG = "<unsafe path>"
+
+
+def _open_no_follow(parent_fd: int, name: str):
+    try:
+        return os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=parent_fd)
+    except FileNotFoundError:
+        return None
+    except OSError:
+        return _UNSAFE_NESTED_CONFIG
+
+
+def _path_directory(root_fd: int, relative: Path):
+    """Return an existing path's directory via layer-by-layer fd checks."""
+    parts = relative.parts
+    if not parts:
+        return Path(".")
+    fd = os.dup(root_fd)
+    try:
+        for part in parts[:-1]:
+            next_fd = _open_no_follow(fd, part)
+            if next_fd is None:
+                return None
+            if next_fd == _UNSAFE_NESTED_CONFIG:
+                return _UNSAFE_NESTED_CONFIG
+            try:
+                info = os.fstat(next_fd)
+            except OSError:
+                os.close(next_fd)
+                return _UNSAFE_NESTED_CONFIG
+            if not stat.S_ISDIR(info.st_mode):
+                os.close(next_fd)
+                return None
+            os.close(fd)
+            fd = next_fd
+        next_fd = _open_no_follow(fd, parts[-1])
+        if next_fd is None:
+            return None
+        if next_fd == _UNSAFE_NESTED_CONFIG:
+            return _UNSAFE_NESTED_CONFIG
+        try:
+            info = os.fstat(next_fd)
+        except OSError:
+            return _UNSAFE_NESTED_CONFIG
+        finally:
+            os.close(next_fd)
+        if stat.S_ISDIR(info.st_mode):
+            return relative
+        if stat.S_ISREG(info.st_mode):
+            return relative.parent
+        return _UNSAFE_NESTED_CONFIG
+    finally:
+        os.close(fd)
+
+
+def _open_relative_directory(root_fd: int, relative: Path):
+    """Open a relative directory without following any component symlink."""
+    fd = os.dup(root_fd)
+    try:
+        for part in relative.parts:
+            next_fd = _open_no_follow(fd, part)
+            if next_fd is None:
+                os.close(fd)
+                return None
+            if next_fd == _UNSAFE_NESTED_CONFIG:
+                os.close(fd)
+                return _UNSAFE_NESTED_CONFIG
+            try:
+                info = os.fstat(next_fd)
+            except OSError:
+                os.close(next_fd)
+                os.close(fd)
+                return _UNSAFE_NESTED_CONFIG
+            if not stat.S_ISDIR(info.st_mode):
+                os.close(next_fd)
+                os.close(fd)
+                return None
+            os.close(fd)
+            fd = next_fd
+        return fd
+    except BaseException:
+        os.close(fd)
+        raise
+
+
+def _nested_pytest_config(root, command) -> str | None:
+    """Return a nested config the mirror would select for positional paths."""
+    _, kept = _pytest_config_arg(command)
+    root_abs = Path(os.path.abspath(root))
+    root_fd = os.open(root_abs, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        directories = []
+        seen = set()
+        for raw in _baseline_test_selection(kept):
+            if not raw or raw.startswith("-"):
+                continue
+            token = raw.split("::", 1)[0]
+            if not token:
+                continue
+            candidate = Path(token) if Path(token).is_absolute() else root_abs / token
+            candidate = Path(os.path.normpath(str(candidate)))
+            try:
+                relative = candidate.relative_to(root_abs)
+            except ValueError:
+                continue
+            directory = _path_directory(root_fd, relative)
+            if directory == _UNSAFE_NESTED_CONFIG:
+                return _UNSAFE_NESTED_CONFIG
+            if directory is None or directory == Path(".") or directory in seen:
+                continue
+            seen.add(directory)
+            directories.append(directory)
+        checked = set()
+        for directory in directories:
+            for ancestor in (directory, *directory.parents):
+                if ancestor == Path(".") or ancestor in checked:
+                    continue
+                checked.add(ancestor)
+                fd = _open_relative_directory(root_fd, ancestor)
+                if fd == _UNSAFE_NESTED_CONFIG:
+                    return _UNSAFE_NESTED_CONFIG
+                if fd is None:
+                    continue
+                try:
+                    for name in _PYTEST_CONFIG_NAMES:
+                        try:
+                            os.stat(name, dir_fd=fd, follow_symlinks=False)
+                        except FileNotFoundError:
+                            continue
+                        try:
+                            _, data = MutationWorkspace._read_config(fd, name)
+                            result = _load_pytest_config(
+                                name, Path(name).suffix, data, str(ancestor / name)
+                            )
+                        except MutationWorkspaceError:
+                            return str(ancestor / name)
+                        if result is not None:
+                            return str(ancestor / name)
+                finally:
+                    os.close(fd)
+        return None
+    finally:
+        os.close(root_fd)
+
+
+def _discover_pytest_config(root, pyproject, setup_cfg, command, *, frozen):
+    explicit, _ = _pytest_config_arg(command)
+    names = (
+        (_resolve_explicit_config(root, explicit).name,)
+        if explicit is not None
+        else _PYTEST_CONFIG_NAMES
+    )
+    saved = {"pyproject.toml": pyproject, "setup.cfg": setup_cfg}
+    fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        for name in names:
+            data = saved.get(name)
+            if frozen and name in saved and data is None:
+                # A missing snapshot is not an empty file or a later replacement.
+                if explicit is not None:
+                    raise MutationWorkspaceError("missing explicit pytest configuration")
+                continue
+            if data is None:
+                try:
+                    os.stat(name, dir_fd=fd, follow_symlinks=False)
+                except FileNotFoundError:
+                    if explicit is not None:
+                        raise MutationWorkspaceError("missing explicit pytest configuration") from None
+                    continue
+                _, data = MutationWorkspace._read_config(fd, name)
+            result = _load_pytest_config(name, Path(name).suffix, data, name)
+            if result is not None:
+                return name, data, result
+        return None
+    finally:
+        os.close(fd)
+
+
+def _verify_pytest_config_snapshot(root, command, snapshot) -> None:
+    if snapshot is _UNSET:
+        return
+    nested = _nested_pytest_config(root, command)
+    if nested is not None:
+        raise MutationWorkspaceError(f"nested pytest configuration would be selected: {nested}")
+    current = _discover_pytest_config(root, None, None, command, frozen=False)
+    if (current is None) != (snapshot is None) or (current is not None and current[:2] != snapshot[:2]):
+        raise MutationWorkspaceError("pytest configuration changed during baseline")
+
+
+def _string_list(name: str, value: object, mode: str, label: str) -> list[str]:
+    if mode == "toml":
+        if not isinstance(value, list) or not all(isinstance(item, str) for item in value):
+            raise MutationWorkspaceError(f"invalid pytest {name} in {label}")
+        return list(value)
+    if isinstance(value, str):
+        try:
+            return shlex.split(value)
+        except ValueError as exc:
+            raise MutationWorkspaceError(f"invalid pytest {name} in {label}") from exc
+    if isinstance(value, list) and all(isinstance(item, str) for item in value):
+        return list(value)
+    raise MutationWorkspaceError(f"invalid pytest {name} in {label}")
+
+
+def _markers_value(value: object, mode: str, label: str) -> list[str]:
+    if mode == "toml" or not isinstance(value, str):
+        raw = _string_list("markers", value, mode, label)
+    else:
+        raw = [line.strip() for line in value.splitlines() if line.strip()]
+    lines = []
+    for line in raw:
+        line = line.strip()
+        if not line:
+            continue
+        if "\0" in line or line.splitlines() != [line] or line.startswith(("#", ";")):
+            raise MutationWorkspaceError(f"invalid pytest markers line in {label}")
+        lines.append(line)
+    return lines
+
+
+def _validate_addopts(value: object, mode: str, label: str) -> None:
+    for token in _string_list("addopts", value, mode, label):
+        if token not in _ADDOPTS_SAFE and not token.startswith(_ADDOPTS_SAFE_PREFIXES):
+            raise MutationWorkspaceError(f"unsupported pytest addopts in {label}")
+
+
+def _render_mirror_collection(options: dict, mode: str, label: str) -> str:
+    if "addopts" in options:
+        _validate_addopts(options["addopts"], mode, label)
+    lines = []
+    for name in _PYTEST_MIRROR_ORDER:
+        if name not in options:
+            continue
+        value = options[name]
+        if name in _PYTEST_ARGS_OPTIONS:
+            items = _string_list(name, value, mode, label)
+            if any("\0" in item or item.splitlines() != [item] for item in items):
+                raise MutationWorkspaceError(f"invalid pytest {name} in {label}")
+            if name in ("norecursedirs", "testpaths", "pythonpath") and any(
+                not item or Path(item).anchor or ".." in Path(item).parts for item in items
+            ):
+                raise MutationWorkspaceError(f"pytest {name} must stay inside the mutation mirror")
+            if name == "pythonpath":
+                items = ["."] + [item for item in items if item != "."]
+            lines.append(f"{name} = {shlex.join(items)}\n")
+        elif name == "markers":
+            items = _markers_value(value, mode, label)
+            lines.append(f"markers = {items[0]}\n" if items else "markers = \n")
+            lines.extend(f"    {item}\n" for item in items[1:])
+        else:
+            if not isinstance(value, str) or any(char in value for char in ("\0", "\n", "\r")):
+                raise MutationWorkspaceError(f"invalid pytest {name} in {label}")
+            if value not in _ALLOWED_VALUES[name]:
+                raise MutationWorkspaceError(f"invalid pytest {name} in {label}")
+            lines.append(f"{name} = {value}\n")
+    return "".join(lines)
+
+
+def _mirror_collection_options(
+    root: Path,
+    pyproject: bytes | None,
+    command: list[str],
+    setup_cfg: bytes | None = None,
+    *,
+    frozen: bool = False,
+    snapshot=_UNSET,
+) -> str:
+    """Carry discovery settings and stable node IDs, never arbitrary addopts."""
+    if not any(_is_pytest_token(arg) for arg in command):
+        return ""
+    found = (
+        _discover_pytest_config(root, pyproject, setup_cfg, command, frozen=frozen)
+        if snapshot is _UNSET
+        else snapshot
+    )
+    if found is None:
+        return ""
+    name, _, (mode, options) = found
+    return _render_mirror_collection(options, mode, name)
+
+
+def _plant_child_env_plugin(repo_root: Path | str, collection: str = "") -> None:
+    """Install the child-env plugin and preserve the project's collection settings."""
     mirror = Path(repo_root) / "mutants"
     mirror.mkdir(exist_ok=True)
     source = Path(__file__).with_name(_CHILD_ENV_PLUGIN)
     (mirror / _CHILD_ENV_PLUGIN).write_bytes(source.read_bytes())
-    # mutmut creates mutants/ empty and only writes the files it copies, so
-    # this ini is ours to create. Refusing an existing one avoids splicing a
-    # new section onto whatever a project already put there.
     ini = mirror / "pytest.ini"
     if ini.exists():
         raise FileExistsError("mutants/pytest.ini already exists; refusing to overwrite it")
+    pythonpath = "" if re.search(r"(?m)^pythonpath = ", collection) else "pythonpath = .\n"
     ini.write_text(
-        "[pytest]\npythonpath = .\naddopts = -p mutation_child_env\n",
+        "[pytest]\n" + pythonpath + "addopts = -p mutation_child_env\n" + collection,
         encoding="utf-8",
     )
 
@@ -1203,9 +1653,6 @@ def _mutation_command_error(phase: str, result: subprocess.CompletedProcess) -> 
 OTHER_ADAPTER_INFRA = "diff has no Python files; other adapters are registered but not invoked here"
 
 
-_UNSET = object()
-
-
 def run_mutation(
     diff_files: list[str],
     baseline_cmd: list[str],
@@ -1815,6 +2262,18 @@ def _run_mutation(
         return _with_other([busy], [desc])
 
     _workspace.acquire()
+    pytest_config_snapshot = _UNSET
+    if _native_exec_declaration is None and any(_is_pytest_token(arg) for arg in baseline_cmd):
+        nested = _nested_pytest_config(Path(repo_root), baseline_cmd)
+        if nested is not None:
+            raise MutationWorkspaceError(f"nested pytest configuration would be selected: {nested}")
+        pytest_config_snapshot = _discover_pytest_config(
+            Path(repo_root),
+            _workspace.config_data.get("pyproject.toml"),
+            _workspace.config_data.get("setup.cfg"),
+            baseline_cmd,
+            frozen=True,
+        )
 
     # Flaky guard: run the baseline 3x at the repo root.
     #
@@ -2039,14 +2498,25 @@ def _run_mutation(
             return _with_other([error], [error.description])
     cleanup_complete = True
     try:
+        if _native_exec_declaration is None:
+            _verify_pytest_config_snapshot(Path(repo_root), baseline_cmd, pytest_config_snapshot)
         _workspace.prepare()
         # mutmut renamed the key in 3.4: source_paths replaced paths_to_mutate.
         # 3.3 does not recognise the new name and falls back to guessing the
         # source tree, which silently widens the run past the diff scope, so
         # pyproject pins >=3.4. Paths stay relative to the project root.
         config_selection = baseline_cmd
+        collection = ""
         if controlled_native is not None:
             config_selection = ["pytest", *controlled_native["binding"]["pytest_argv"]]
+        elif _native_exec_declaration is None:
+            _, config_selection = _pytest_config_arg(baseline_cmd)
+            collection = _mirror_collection_options(
+                Path(repo_root),
+                None,
+                baseline_cmd,
+                snapshot=pytest_config_snapshot,
+            )
         config_content = _build_mutmut_config(
             py_files,
             config_selection,
@@ -2067,7 +2537,7 @@ def _run_mutation(
         # mutmut creates mutants/ itself and only writes the files it copies,
         # so a plugin and a pytest.ini planted here survive.
         if _native_exec_declaration is None:
-            _plant_child_env_plugin(repo_root)
+            _plant_child_env_plugin(repo_root, collection)
 
         # mutmut 3.x rewrites sys.path itself (inserts mutants/src, then
         # chdir into mutants/ before pytest.main). Pointing PYTHONPATH at

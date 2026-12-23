@@ -53,6 +53,31 @@ scripts/forge-provider.py trust  # audit every gate.yaml on the host
 
 ---
 
+### Python mutation test discovery
+
+For an ordinary pytest baseline, the mutation mirror uses the project's
+root configuration. An explicit `-c` or `--config-file` must name a regular
+file in that directory. Otherwise discovery checks `pytest.toml`, `.pytest.toml`,
+`pytest.ini`, `.pytest.ini`, `pyproject.toml`, `tox.ini`, then `setup.cfg`.
+The Forge interpreter needs `iniconfig` (included with pytest) to read `.ini`
+and `.cfg` files, even if the test interpreter is separate.
+
+The generated `pytest.ini` carries discovery paths and patterns, registered
+markers, the long parameter name policy, and asyncio mode and loop scopes.
+Use relative paths inside the mirror. Project `addopts` are not forwarded;
+unsupported options, including selection flags, stop measurement. Put the
+selection in the trusted test command. The effective root configuration,
+including its absence, precedence choice, and explicit `-c` target, is frozen
+before the baseline runs. If the baseline changes its source or bytes,
+mutation stops instead of building the mirror from changed settings. Nested
+directory configurations are ignored unless positional test arguments would
+select one, in which case mutation stops. Only existing path arguments are
+inspected; each path's ancestors are checked independently and directory
+symlinks are not followed. Option values are not parsed, so an option value
+naming an existing file is also checked conservatively. This does not change
+the separate controlled execution path or make project settings trusted gate
+commands.
+
 ### Trusted `test.*` configuration (review time)
 
 During `code-forge review`, the following review-time `test.*` keys are read
