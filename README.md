@@ -195,6 +195,8 @@ code-forge verify --head INDEX    # check review receipts for the staged changes
 
 For offline experiments, [compact candidate replay](docs/eval/compact-candidate-replay.md) accepts short replies without granting review or coverage credit.
 
+For isolated scheduled reviews, [daily evidence](docs/daily-evidence.md) collects one group without granting commit credit.
+
 ## Optional change analysis
 
 For a single repository, set `REPOSITORY` to the name your report reader expects.

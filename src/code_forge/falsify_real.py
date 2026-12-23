@@ -236,12 +236,20 @@ class RealFalsifier(Falsifier):
         falsify_timeout_s: int = 0,
         falsify_idle_timeout_s: int = 0,
         local_fixture_context: LocalReviewContext | None = None,
+        strict_single_reply: bool = False,
+        patch_boundaries: dict[str, str] | None = None,
     ):
         # Trusted in-process callers only. No config, model, or CLI input can
         # enable this internal observer; it must be safe to call concurrently.
         self._observer = observer
         self._backend = backend
         self._local_fixture_context = local_fixture_context
+        if local_fixture_context is not None and (strict_single_reply or patch_boundaries):
+            raise ValueError("daily review cannot use local fixture context")
+        self._strict_single_reply = strict_single_reply
+        # Only the isolated daily caller retains private falsification evidence.
+        self.daily_replies: dict[str, str] = {}
+        self._patch_boundaries = dict(patch_boundaries or {})
         self._falsify_timeout_s = validate_falsify_timeout_seconds(
             falsify_timeout_s, "falsify_timeout_s"
         )
@@ -298,6 +306,8 @@ class RealFalsifier(Falsifier):
             + finding.description
             + "\n"
         )
+        if finding.file in self._patch_boundaries:
+            prompt += "\nReview scope: " + self._patch_boundaries[finding.file] + "\n"
         hunks = _diff_for_file(self._diff_text, finding.file, finding.line_range)
         if hunks:
             prompt += _DIFF_SECTION + hunks
@@ -332,6 +342,8 @@ class RealFalsifier(Falsifier):
         if host_audit is not None:
             invoke_extra["host_audit"] = host_audit
         if self._local_fixture_context is None:
+            if self._strict_single_reply:
+                invoke_extra.update(strict_response=True, max_attempts=1, _no_continuation=True)
             result = llm_invoke(
                 prompt,
                 backend=effective_be,
@@ -340,6 +352,15 @@ class RealFalsifier(Falsifier):
                 **invoke_extra,
             )
             response = result.content
+            if self._strict_single_reply:
+                if result.is_truncated or not result.raw_response:
+                    raise FalsifyProtocolError("incomplete daily falsification response")
+                try:
+                    decision = self.replay_daily(finding, result.raw_response)
+                except ValueError as exc:
+                    raise FalsifyProtocolError("invalid daily falsification response") from exc
+                self.daily_replies[finding.id] = result.raw_response
+                return decision
         else:
             # The explicit context path is confined to a local, fixed-reply
             # test. It never resolves credentials or enters model routing.
@@ -385,6 +406,25 @@ class RealFalsifier(Falsifier):
             except (ValueError, RecursionError) as exc:
                 raise FalsifyProtocolError("invalid explicit local fixture verdict", raw=None) from exc
 
+        return self._decision(finding, response)
+
+    @staticmethod
+    def replay_daily(finding: StateFinding, raw: str) -> Disposition:
+        """Reapply the host's verdict rules to one strict, original reply."""
+        from .llm_invoke import _decode_reply
+
+        response = _decode_reply(raw, None, True) if isinstance(raw, str) else None
+        if (
+            not isinstance(response, dict)
+            or response.get("verdict") not in ("CONFIRMED", "DISMISSED", "UNCERTAIN")
+            or not isinstance(response.get("reasoning"), str)
+            or not response["reasoning"].strip()
+        ):
+            raise ValueError("invalid daily falsification response")
+        return RealFalsifier._decision(finding, response)
+
+    @staticmethod
+    def _decision(finding: StateFinding, response) -> Disposition:
         if not isinstance(response, dict):
             raise FalsifyProtocolError(
                 "falsifier returned non-dict content for %s" % finding.fingerprint, raw=response
