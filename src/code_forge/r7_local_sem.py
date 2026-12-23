@@ -193,7 +193,7 @@ def _tool_digest(fd: int, deadline: float) -> str:
 
 
 def _tool_run(
-    fd: int, path: Path, args: tuple[str, ...], root: Path, env: dict, deadline: float
+    fd: int, path: Path, args: tuple[str, ...], root: Path, env: dict, deadline: float, *, stdin=None
 ) -> bytes:
     """Execute the already opened digest-pinned executable, not a replaced name."""
     _check_deadline(deadline)
@@ -204,6 +204,7 @@ def _tool_run(
         pass_fds=(fd,),
         cwd=root,
         env=env,
+        stdin=stdin,
         stdout=subprocess.PIPE,
         stderr=subprocess.DEVNULL,
         start_new_session=True,
@@ -291,7 +292,128 @@ def _typed_graph(
         raise SemRefusal("sem_graph_schema") from exc
 
 
-def acquire(binary: Path, pinned_sha: str, review: FrozenReview, scope: str) -> GraphSnapshot:
+def _role_specs(review, root, role_mode, fd, binary, env, deadline, provenance, inventory):
+    from .baseline import ResolvedReview
+    from .cli import _assemble_group_specs, _assemble_post_image
+    from .diff import get_changed_files
+    from .diff_grouping import (
+        KNOWN_CHANGE_TYPES,
+        GroupingCoverageError,
+        group_diff,
+        required_review_files,
+        review_groups,
+    )
+
+    resolved = ResolvedReview(
+        source_files=[Path(name) for name in sorted(review.changed)],
+        baseline_content=None,
+        git_diff=review.diff,
+        mode_hint="git",
+        base_sha=review.base,
+        head_sha=review.head,
+        subject_tree=review.tree,
+        repo_root=str(root),
+    )
+    # All prompt-bearing source reads use exact Git object bytes previously
+    # verified by _read_git_files, never paths in the mutable sem copy.
+    frozen_sources = {path: row["raw"] for path, row in inventory.items()}
+    if role_mode == "single":
+        post, conv = _assemble_post_image(
+            root, review.diff, conventions_digest="", frozen_sources=frozen_sources
+        )
+        provenance["role_group_acquisition"] = "native_single"
+        return (
+            {
+                "name": "single",
+                "resolved": resolved,
+                "post_image": post,
+                "conventions_digest": conv,
+                "split_context": "",
+            },
+        )
+    # Same real executable, exact patch stdin, same private verified tree.
+    # Sem graph entity rows are not semantic diff change rows.
+    with tempfile.TemporaryFile() as patch:
+        patch.write(review.diff.encode("utf-8"))
+        patch.seek(0)
+        raw = _tool_run(
+            fd, binary, ("diff", "--patch", "--format", "json"), root, env, deadline, stdin=patch
+        )
+    # The diff subprocess may change its workspace before assembly.
+    # Reject a persistent change here, before native source reads. The
+    # immutable reads above/below also make a restored (ABA) change harmless.
+    _verify_copy(root, inventory, deadline)
+    provenance["raw_sem_diff"] = raw.decode("utf-8", errors="strict")
+    provenance["sem_diff_sha256"] = _sha(raw)
+    try:
+        data = _decode(raw)
+        changes = data["changes"]
+        if type(changes) is not list or not 1 <= len(changes) <= _MAX_NODES:
+            raise SemRefusal("sem_diff_incomplete")
+        if any(
+            type(row) is not dict
+            or not isinstance(row.get("filePath"), str)
+            or row["filePath"] not in review.changed
+            or row.get("changeType") not in KNOWN_CHANGE_TYPES
+            or any(not isinstance(row.get(key), str) for key in ("entityName", "entityType"))
+            for row in changes
+        ):
+            raise SemRefusal("sem_diff_schema")
+        summary = data["summary"]
+        if (
+            type(summary) is not dict
+            or type(summary.get("total")) is not int
+            or summary["total"] != len(changes)
+            or type(summary.get("fileCount")) is not int
+            or summary["fileCount"] != len({row["filePath"] for row in changes})
+            or type(summary.get("binary")) is not int
+            or summary["binary"] != 0
+            or type(summary.get("orphan")) is not int
+            or summary["orphan"] != sum(row["entityType"] == "orphan" for row in changes)
+            or any(
+                type(summary.get(kind)) is not int
+                or summary[kind] != sum(row["changeType"] == kind for row in changes)
+                for kind in KNOWN_CHANGE_TYPES
+            )
+        ):
+            raise SemRefusal("sem_diff_incomplete")
+        grouping = group_diff(
+            changes,
+            root,
+            changed_files=get_changed_files(review.diff),
+            required_files=required_review_files(review.diff),
+            frozen_sources=frozen_sources,
+        )
+        groups, fallback = review_groups(grouping, required_review_files(review.diff))
+        if (
+            not 1 <= len(groups) <= 8
+            or len({group.name for group in groups}) != len(groups)
+            or any(group.passes != 3 for group in groups)
+        ):
+            raise SemRefusal("unsupported_role_group_inventory")
+        specs = _assemble_group_specs(
+            resolved,
+            root,
+            groups,
+            grouping.cross_group_edges,
+            "",
+            frozen_sources=frozen_sources,
+        )
+        if not all(spec["resolved"].git_diff for spec in specs):
+            raise SemRefusal("empty_role_group_diff")
+    except (KeyError, TypeError, GroupingCoverageError) as exc:
+        raise SemRefusal("sem_diff_incomplete") from exc
+    provenance["role_group_acquisition"] = "native_grouped"
+    provenance["fallback_files"] = fallback
+    provenance["review_groups"] = [
+        {"name": group.name, "members": group.members, "role": group.role} for group in groups
+    ]
+    return tuple(specs)
+
+
+def acquire(
+    binary: Path, pinned_sha: str, review: FrozenReview, scope: str, *, role_mode: str | None = None
+) -> GraphSnapshot:
     provenance: dict = {
         "scope": scope,
         "head": review.head,
@@ -344,13 +466,21 @@ def acquire(binary: Path, pinned_sha: str, review: FrozenReview, scope: str) -> 
                 )
                 digest = _sha(raw)
                 provenance["raw_sem"] = raw.decode("utf-8", errors="strict")
+                role_specs = ()
+                if role_mode is not None:
+                    _verify_copy(root, inventory, deadline)
+                    role_specs = _role_specs(
+                        review, root, role_mode, fd, binary, env, deadline, provenance, inventory
+                    )
                 _verify_copy(root, inventory, deadline)
                 if _tool_digest(fd, deadline) != pinned_sha:
                     raise SemRefusal("sem_executable_changed")
                 provenance["inventory_reverified"] = True
                 nodes, edges = _typed_graph(raw, inventory)
                 provenance["typed_acquisition"] = True
-                return GraphSnapshot(digest, "acquired_real_sem_frozen", nodes, edges, provenance)
+                return GraphSnapshot(
+                    digest, "acquired_real_sem_frozen", nodes, edges, provenance, role_specs
+                )
             finally:
                 os.close(fd)
     except SemRefusal as exc:
