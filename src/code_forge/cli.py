@@ -912,7 +912,6 @@ def _build_parser() -> argparse.ArgumentParser:
     # --- REVIEW subcommand: existing pipeline ---
     review_parser = subparsers.add_parser(
         "review",
-        "daily-evidence",
         help="run the full review pipeline (default)",
         description="3-state quality gate for code review",
         epilog=(
@@ -3493,6 +3492,7 @@ def main() -> int:
     # If not, prepend 'review' to sys.argv for argparse
     known_subcommands = {
         "review",
+        "daily-evidence",
         "scope-history",
         "diagnostic-history",
         "candidate-replay",
