@@ -402,13 +402,15 @@ def _fingerprint_system_runtime(binds: tuple[tuple[str, str], ...]) -> str | Non
             if not any(root.is_relative_to(parent) for parent in roots):
                 roots.append(root)
 
+        encode_record = json.JSONEncoder(ensure_ascii=True, separators=(",", ":")).encode
+
         def add(*value: Any) -> None:
-            digest.update(json.dumps(value, ensure_ascii=True, separators=(",", ":")).encode())
+            digest.update(encode_record(value).encode())
             digest.update(b"\n")
 
-        def walk(path: Path, relative: str) -> None:
+        def walk(path: str, relative: str) -> None:
             nonlocal entries, size
-            before = path.lstat()
+            before = os.lstat(path)
             generation = _file_generation(before)
             entries += 1
             if entries > _MAX_SYSTEM_RUNTIME_ENTRIES:
@@ -418,7 +420,7 @@ def _fingerprint_system_runtime(binds: tuple[tuple[str, str], ...]) -> str | Non
                 with os.scandir(path) as entries_iter:
                     names = sorted(entry.name for entry in entries_iter)
                 for name in names:
-                    walk(path / name, relative + "/" + name)
+                    walk(os.path.join(path, name), relative + "/" + name)
             elif stat.S_ISREG(before.st_mode):
                 size += before.st_size
                 if size > _MAX_SYSTEM_RUNTIME_BYTES:
@@ -435,11 +437,11 @@ def _fingerprint_system_runtime(binds: tuple[tuple[str, str], ...]) -> str | Non
                 add(relative, before.st_mode, before.st_uid, before.st_gid, os.readlink(path))
             else:
                 raise ValueError("unsupported system runtime entry")
-            if _file_generation(path.lstat()) != generation:
+            if _file_generation(os.lstat(path)) != generation:
                 raise ValueError("system runtime changed while capturing an entry")
 
         for root in roots:
-            walk(root, str(root))
+            walk(str(root), str(root))
         return digest.hexdigest()
     except (OSError, ValueError, RuntimeError):
         return None
@@ -449,14 +451,19 @@ def _runtime_tree_digest(roots: tuple[Path, ...]) -> str | None:
     """Bind file bytes, paths, modes and link identities of mounted Python inputs."""
     digest = hashlib.sha256()
     for root in roots:
-        pending = [root]
+        root_text = str(root)
+        pending = [(root, ".")]
         while pending:
-            path = pending.pop()
+            path, rel = pending.pop()
             before = path.lstat()
-            rel = str(path.relative_to(root))
             mode = before.st_mode
             if stat.S_ISDIR(mode):
-                pending.extend(sorted(path.iterdir(), reverse=True))
+                # Keep the original Path sort order and lstat/open behavior.
+                # Carry the relative name instead of rebuilding it at each node.
+                prefix = "" if rel == "." else rel + os.sep
+                pending.extend(
+                    (child, prefix + child.name) for child in sorted(path.iterdir(), reverse=True)
+                )
                 content = ""
             elif stat.S_ISREG(mode):
                 content = _sha256_file(path)
@@ -474,7 +481,7 @@ def _runtime_tree_digest(roots: tuple[Path, ...]) -> str | None:
                 content = (os.readlink(path), str(target))
             else:
                 return None
-            identity = (str(root), rel, mode, before.st_uid, before.st_gid, content)
+            identity = (root_text, rel, mode, before.st_uid, before.st_gid, content)
             if stat.S_ISREG(mode):
                 identity += (before.st_mtime_ns,)
             digest.update(json.dumps(identity, ensure_ascii=True).encode())
