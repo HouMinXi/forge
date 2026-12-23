@@ -946,6 +946,11 @@ def _build_parser() -> argparse.ArgumentParser:
         type=Path,
         help="experimental pinned sem graph on a bounded frozen Python-only copy",
     )
+    review_parser.add_argument(
+        "--r7-local-role-groups",
+        choices=("single", "grouped"),
+        help="controlled local-only native role/group assembly, never a review verdict",
+    )
     review_parser.add_argument("--r7-sem-sha256")
     review_parser.add_argument("--r7-menu-bytes", type=int)
     review_parser.add_argument("--r7-menu-scope")
@@ -1969,6 +1974,42 @@ def _split_context_for_group(group_name: str, cross_group_edges: list) -> str:
         "This diff was split into review groups. Contracts crossing this "
         "group's boundary -- the other half is reviewed separately:\n" + "\n".join(lines)
     )
+
+
+def _assemble_group_specs(resolved, cwd, groups, cross_edges, conventions_digest) -> list[dict]:
+    """Native grouped diff partition and per-group prompt context construction."""
+    from .diff import split_diff_for_groups
+
+    import dataclasses as _dc
+
+    _specs = []
+    _group_diffs = split_diff_for_groups(resolved.git_diff or "", (_g.members for _g in groups))
+    for _g, _gdiff in zip(groups, _group_diffs, strict=True):
+        # Reuse the outer conventions snapshot for this review run
+        # (including ""); mid-run worktree edits do not trigger
+        # per-group conventions rescans.
+        _pi_g, _conv_g = _assemble_post_image(
+            cwd,
+            _gdiff,
+            conventions_digest=conventions_digest,
+        )
+        _specs.append(
+            {
+                "name": _g.name,
+                "resolved": _dc.replace(
+                    resolved,
+                    git_diff=_gdiff,
+                    source_files=[Path(m) for m in _g.members],
+                ),
+                "post_image": _pi_g,
+                "conventions_digest": _conv_g,
+                "split_context": _split_context_for_group(
+                    _g.name,
+                    cross_edges,
+                ),
+            }
+        )
+    return _specs
 
 
 def _assemble_post_image(
@@ -3537,6 +3578,7 @@ def main() -> int:
             for key in (
                 "r7_local_menu",
                 "r7_local_sem",
+                "r7_local_role_groups",
                 "r7_sem_sha256",
                 "r7_menu_bytes",
                 "r7_menu_scope",
@@ -5776,7 +5818,6 @@ def _run(args, env, cwd: Path, *, audit_diagnostics=None) -> Verdict:
         )
     else:
         from .graph_triage import _run_sem
-        from .diff import split_diff_for_groups
 
         _sem_outcome = _run_sem(resolved.git_diff or "", cwd)
         _changes = _sem_outcome.entities if _sem_outcome.completed else []
@@ -5838,37 +5879,9 @@ def _run(args, env, cwd: Path, *, audit_diagnostics=None) -> Verdict:
                 change_analysis_text=_change_analysis_text,
             )
         else:
-            import dataclasses as _dc
-
-            _specs = []
-            _group_diffs = split_diff_for_groups(
-                resolved.git_diff or "", (_g.members for _g in _review_groups)
+            _specs = _assemble_group_specs(
+                resolved, cwd, _review_groups, _grouping.cross_group_edges, _conv_digest_a
             )
-            for _g, _gdiff in zip(_review_groups, _group_diffs, strict=True):
-                # Reuse the outer conventions snapshot for this review run
-                # (including ""); mid-run worktree edits do not trigger
-                # per-group conventions rescans.
-                _pi_g, _conv_g = _assemble_post_image(
-                    cwd,
-                    _gdiff,
-                    conventions_digest=_conv_digest_a,
-                )
-                _specs.append(
-                    {
-                        "name": _g.name,
-                        "resolved": _dc.replace(
-                            resolved,
-                            git_diff=_gdiff,
-                            source_files=[Path(m) for m in _g.members],
-                        ),
-                        "post_image": _pi_g,
-                        "conventions_digest": _conv_g,
-                        "split_context": _split_context_for_group(
-                            _g.name,
-                            _grouping.cross_group_edges,
-                        ),
-                    }
-                )
             print(
                 "grouping: %d files -> %d review groups "
                 "(est %d tok > budget %d)"

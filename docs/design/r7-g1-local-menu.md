@@ -94,3 +94,40 @@ and maps actual sem structured entity identities and explicit `refType=calls`
 edges to verified frozen file blobs. Unsupported/partial graph evidence does
 not enter the menu; the frozen diff remains. No auto-detection or production
 graph provider integration, no ordinary review result, and no model request.
+
+## Controlled native role and group assembly successor
+
+On the explicit pinned-sem lane, add `--r7-local-role-groups single` or
+`grouped`. This exercise shares ordinary L1 role prompt assembly and
+group diff/post-image/split-context assembly. Grouped mode executes a
+second real pinned sem subprocess (`diff --patch --format json`) using
+the same verified frozen post-image and exact diff; graph entities alone
+are not semantic change rows. Incomplete coverage, duplicate group
+identity, inconsistent group slice or source scope is refused rather than
+fabricating groups. The default review path is unchanged.
+
+Each group retains the native three role labels and own full prompt as
+the first content block. Only evidenced calls touching the group's
+changed lines nominate supplemental context; callee outside the group is
+supplemental, never extra reviewed scope or a finding. Every role/group
+has distinct request namespace, frozen tree, group diff digest, prompt
+digest and final payload digest. Complete co-read closure precedes
+admission, with final serializer and independent receiver verification.
+All requests must be staged before the first POST; per-request budget,
+24-request and 2 MiB cumulative body limits bound the local fixture.
+
+`role_group_acquisition_accepted` and `role_group_wire_complete` are
+separate. The #707 receipt's `wire_status` and `graph_qualification`
+also apply: only a completely verified role/group run with at least
+one visible graph block is `real_sem_blocks_verified`. The aggregate
+`visible_graph_block_count` counts visible blocks across requests,
+including the same source shown to distinct roles, not unique spans.
+A completely clipped run can have verified wire but no qualified
+graph blocks. Graph/group refusal is exit 2 and zero POST, while valid
+locally observed requests exit 3 (PENDING) without review credit.
+Budget clipping may remove legitimate supplemental co-read groups; base
+prompt or cumulative budget refusal sends nothing. No response enters
+normal parsing, audit, DAG, falsification, or settlement. The existing
+added-line-based graph nomination does not establish nominations for
+pure deletion changes; handle that separately. G1 production role/group
+provider integration and G2+ remain unqualified.
