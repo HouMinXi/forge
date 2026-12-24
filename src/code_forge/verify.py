@@ -1672,12 +1672,17 @@ def _enrich_diff_validation_context(
     from .git import read_diff_blob
 
     sections = (
-        re.split(r"(?m)^diff --git ", diff_text)[1:]
-        if _section_offsets is None
-        else (diff_text[start:end] for start, end in _section_offsets)
+        re.split(r"(?m)^diff --git ", diff_text)[1:] if _section_offsets is None else _section_offsets
     )
     for section in sections:
-        header, _, _body = section.partition("\n@@")
+        if isinstance(section, tuple):
+            # A successful post-image read needs only the header. Materialize
+            # the entire original section only if base reconstruction needs it.
+            start, end = section
+            header_end = diff_text.find("\n@@", start, end)
+            header = diff_text[start : header_end if header_end != -1 else end]
+        else:
+            header, _, _body = section.partition("\n@@")
         plus = _enrichment_section_path(header)
         index = re.search(r"(?m)^index ([0-9a-f]+)\.\.([0-9a-f]+)(?:[ \t\r]|$)", header)
         if plus is None or index is None or (only_file is not None and plus != only_file):
@@ -1700,6 +1705,8 @@ def _enrich_diff_validation_context(
             base = read_diff_blob(index.group(1), cwd)
             if base is None:
                 continue
+            if isinstance(section, tuple):
+                section = diff_text[section[0] : section[1]]
             rebuilt = _reconstruct_post_image(base, section)
             if rebuilt is None:
                 continue

@@ -1917,3 +1917,74 @@ def test_finding_enrichment_offsets_empty_delimiter_keeps_order(tmp_path, monkey
         )
         assert reads == [first, second]
     assert context.section_offsets_for(diff, "target.py") == index["target.py"]
+
+
+@pytest.mark.parametrize("post_blob_present", [True, False])
+def test_indexed_enrichment_reads_header_then_materializes_only_for_rebuild(
+    tmp_path, monkeypatch, post_blob_present
+):
+    from code_forge import git as git_module
+    from code_forge import verify
+
+    git(tmp_path, "init", "-q")
+    base = _finding_blob(tmp_path, "first\nimmutable context\nold\n")
+    post = _finding_blob(tmp_path, "first\nimmutable context\nnew\n")
+    if not post_blob_present:
+        (tmp_path / ".git" / "objects" / post[:2] / post[2:]).unlink()
+    other = _finding_blob(tmp_path, "first\nother context\nnew\n")
+    diff = _finding_section("other.py", other) + _finding_section("target.py", post, base)
+    offsets = verify._enrichment_section_offsets(diff)["target.py"]
+    assert len(offsets) == 1
+    start, end = offsets[0]
+    header_end = diff.find("\n@@", start, end)
+    pure, hunks, _ = verify._diff_validation_context(diff)
+    reads = []
+    rebuilt_sections = []
+    slices = []
+    original = git_module.read_diff_blob
+    original_reconstruct = verify._reconstruct_post_image
+
+    def read(oid, cwd):
+        reads.append(oid)
+        return original(oid, cwd)
+
+    def reconstruct(text, section):
+        rebuilt_sections.append(section)
+        return original_reconstruct(text, section)
+
+    class SliceObserved(str):
+        def __getitem__(self, key):
+            if isinstance(key, slice):
+                slices.append(key)
+            return super().__getitem__(key)
+
+    monkeypatch.setattr(git_module, "read_diff_blob", read)
+    monkeypatch.setattr(verify, "_reconstruct_post_image", reconstruct)
+    # The indexed helper receives an observed str only to record slicing;
+    # the end-to-end control below uses the exact builtin str required by
+    # the public finding binding path.
+    target = {"target.py": dict(pure["target.py"])}
+    verify._enrich_diff_validation_context(
+        SliceObserved(diff),
+        tmp_path,
+        target,
+        {"target.py": hunks["target.py"]},
+        only_file="target.py",
+        _section_offsets=offsets,
+    )
+    assert target["target.py"] == {1: "first", 2: "immutable context", 3: "new"}
+    expected_reads = [post] if post_blob_present else [post, base]
+    assert reads == expected_reads
+    expected_slices = [slice(start, header_end)]
+    if not post_blob_present:
+        expected_slices.append(slice(start, end))
+    assert slices == expected_slices
+    assert rebuilt_sections == ([] if post_blob_present else [diff[start:end]])
+
+    context = verify._FindingDiffContext(diff)
+    for cache in (None, context):
+        reads.clear()
+        assert verify.finding_excerpt_binding(
+            diff, "target.py", 3, "immutable context\nnew", cwd=tmp_path, _diff_context=cache
+        )
+        assert reads == expected_reads

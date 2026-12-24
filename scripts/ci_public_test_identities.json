@@ -10305,6 +10305,8 @@
     "tests/test_excerpt_boundary_context.py::test_git_replacement_does_not_substitute_source",
     "tests/test_excerpt_boundary_context.py::test_hunk_body_plus_plus_b_is_not_a_new_file",
     "tests/test_excerpt_boundary_context.py::test_hunk_deleted_line_starting_with_dashes_is_not_a_file_header",
+    "tests/test_excerpt_boundary_context.py::test_indexed_enrichment_reads_header_then_materializes_only_for_rebuild[False]",
+    "tests/test_excerpt_boundary_context.py::test_indexed_enrichment_reads_header_then_materializes_only_for_rebuild[True]",
     "tests/test_excerpt_boundary_context.py::test_latin1_c_quoted_octal_does_not_raise",
     "tests/test_excerpt_boundary_context.py::test_machine_round_and_quality_use_frozen_context",
     "tests/test_excerpt_boundary_context.py::test_missing_git_falls_back",
