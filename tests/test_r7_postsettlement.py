@@ -98,7 +98,9 @@ def test_explicit_post_settlement_counts_conserve_slots():
 
 def test_no_attestation_never_infers_equivalence():
     receipt, _ = fixture()
-    assert len(run(receipt)["groups"]) == 4
+    result = run(receipt)
+    assert len(result["groups"]) == 4
+    assert result["role_inventory_status"] == "unknown"
 
 
 def test_same_root_conflicting_repair_retains_separate_members():
@@ -266,8 +268,8 @@ def candidate_fixture():
                 for s in refs
             ],
             "attempt_id": f"falsify-{i}",
-            "actual_body_sha256": "b" * 64,
-            "response_sha256": "c" * 64,
+            "actual_body_sha256": sha(f"body-{i}".encode()),
+            "response_sha256": sha(f"response-{i}".encode()),
             "artifact_id": f"artifact-{i}",
         }
         receipt["entered_requests"].append(
@@ -286,6 +288,8 @@ def candidate_fixture():
             {
                 "attempt_id": row["attempt_id"],
                 "purpose": "falsify",
+                "finding_id": fid,
+                "work_identity": row["work_identity"],
                 "outcome": "completed",
                 "raw_refs": [
                     {
@@ -298,6 +302,10 @@ def candidate_fixture():
         )
         _seal_candidate(row)
         rows.append(row)
+    receipt["physical_scopes"].extend(
+        {"attempt_id": role["wire_attempt_id"], "purpose": "review", "outcome": "completed"}
+        for role in receipt["numbered"]["role_requests"]
+    )
     receipt["numbered"]["candidate_adjudication"] = rows
     return receipt
 
@@ -327,7 +335,9 @@ def test_candidate_adjudication_optional_consistency_only(tmp_path):
     row = receipt["numbered"]["candidate_adjudication"][0]
     row["wire_evidence_valid"] = False
     _seal_candidate(row)
-    assert not run(receipt)["candidate_receipts"]["candidates"][0]["producer_wire_evidence_valid"]
+    summary = run(receipt)["candidate_receipts"]["candidates"][0]
+    assert not summary["producer_wire_evidence_valid"]
+    assert summary["wire_owner_status"] == "not_claimed"
 
 
 @pytest.mark.parametrize(
@@ -361,3 +371,148 @@ def test_candidate_adjudication_inconsistent_refused(fault):
         _seal_candidate(row)
     with pytest.raises(GroupingError):
         run(receipt)
+
+
+def test_candidate_wire_reciprocal_swap_rejected():
+    receipt = candidate_fixture()
+    a, b = receipt["numbered"]["candidate_adjudication"][:2]
+    for key in ("attempt_id", "actual_body_sha256", "response_sha256", "artifact_id"):
+        a[key], b[key] = b[key], a[key]
+    _seal_candidate(a)
+    _seal_candidate(b)
+    with pytest.raises(GroupingError, match="falsifier owner mismatch"):
+        run(receipt)
+
+
+@pytest.mark.parametrize("missing", ["finding_id", "work_identity", "both"])
+def test_legacy_candidate_wire_owner_unknown(missing):
+    receipt = candidate_fixture()
+    scope = receipt["physical_scopes"][0]
+    for key in ("finding_id", "work_identity"):
+        if missing in (key, "both"):
+            del scope[key]
+    result = run(receipt)
+    summary = result["candidate_receipts"]
+    assert summary["status"] == "unknown"
+    assert summary["candidates"][0]["wire_owner_status"] == "unknown"
+    assert summary["candidates"][1]["wire_owner_status"] == "consistent_claims_only"
+    assert result["original_slot_count"] == 6
+    assert result["current_run_credit"] is False
+
+
+@pytest.mark.parametrize("field", ["finding_id", "work_identity"])
+def test_candidate_wire_owner_mismatch_rejected(field):
+    receipt = candidate_fixture()
+    scope = receipt["physical_scopes"][0]
+    scope[field] = receipt["physical_scopes"][1][field]
+    with pytest.raises(GroupingError, match="falsifier owner mismatch"):
+        run(receipt)
+
+
+def test_empty_role_inventory_refused_by_cli(tmp_path):
+    receipt, _ = fixture()
+    receipt["numbered"]["role_requests"] = []
+    with pytest.raises(GroupingError, match="missing numbered role requests"):
+        run(receipt)
+    raw = encode(receipt)
+    target = tmp_path / "receipt.json"
+    target.write_bytes(raw)
+    result = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "code_forge.r7_postsettlement",
+            str(target),
+            "--receipt-sha256",
+            sha(raw),
+        ],
+        capture_output=True,
+        check=False,
+    )
+    assert result.returncode == 2 and not result.stdout
+
+
+def test_explicit_empty_slots_with_completed_role_allowed():
+    receipt, _ = fixture()
+    role = receipt["numbered"]["role_requests"][0]
+    role["binding"]["slots"] = []
+    receipt["numbered"]["role_requests"] = [role]
+    receipt["native_state"]["findings"] = []
+    receipt["physical_scopes"] = [
+        {"attempt_id": role["wire_attempt_id"], "purpose": "review", "outcome": "completed"}
+    ]
+    result = run(receipt)
+    assert result["original_slot_count"] == 0
+    assert result["role_inventory_status"] == "consistent_claims_only"
+    assert result["groups"] == []
+    assert result["current_run_credit"] is False
+
+
+@pytest.mark.parametrize(
+    "fault", ["omitted_role", "duplicate_empty_role", "wrong_scope", "incomplete_scope"]
+)
+def test_numbered_role_inventory_against_review_scopes(fault):
+    receipt = candidate_fixture()
+    del receipt["numbered"]["candidate_adjudication"]
+    roles = receipt["numbered"]["role_requests"]
+    if fault == "omitted_role":
+        roles.pop()
+    elif fault == "duplicate_empty_role":
+        roles[0]["binding"]["slots"] = []
+        roles.append(copy.deepcopy(roles[0]))
+    else:
+        scope = receipt["physical_scopes"][-1]
+        if fault == "wrong_scope":
+            scope["attempt_id"] = "different-review"
+        else:
+            scope["outcome"] = "failed"
+    with pytest.raises(GroupingError, match="role inventory"):
+        run(receipt)
+
+
+@pytest.mark.parametrize("omitted", [False, True])
+def test_group_plan_detects_joint_omission(omitted):
+    receipt, _ = fixture()
+    roles = receipt["numbered"]["role_requests"][:3]
+    receipt["numbered"]["role_requests"] = roles
+    receipt["native_state"]["findings"] = receipt["native_state"]["findings"][:3]
+    receipt["role_groups"] = [{"name": "g0", "diff_sha256": "d" * 64}]
+    receipt["physical_scopes"] = []
+    for row, role in zip(roles, ("qodo", "expert", "adversarial"), strict=True):
+        row.update(group="g0", group_diff_sha256="d" * 64, role=role)
+        receipt["physical_scopes"].append(
+            {
+                "attempt_id": row["wire_attempt_id"],
+                "purpose": "review",
+                "outcome": "completed",
+                "role": role,
+                "group_diff_sha256": "d" * 64,
+            }
+        )
+    if omitted:
+        roles.pop()
+        receipt["physical_scopes"].pop()
+        with pytest.raises(GroupingError, match="group plan"):
+            run(receipt)
+    else:
+        assert run(receipt)["role_inventory_status"] == "consistent_claims_only"
+
+
+def test_legacy_reciprocal_wire_swap_is_not_certified():
+    receipt = candidate_fixture()
+    a, b = receipt["numbered"]["candidate_adjudication"][:2]
+    for scope in receipt["physical_scopes"][:2]:
+        del scope["finding_id"]
+        del scope["work_identity"]
+    for key in ("attempt_id", "actual_body_sha256", "response_sha256", "artifact_id"):
+        a[key], b[key] = b[key], a[key]
+    _seal_candidate(a)
+    _seal_candidate(b)
+    summary = run(receipt)["candidate_receipts"]
+    assert summary["status"] == "unknown"
+    assert [row["wire_owner_status"] for row in summary["candidates"]] == [
+        "unknown",
+        "unknown",
+        "consistent_claims_only",
+        "consistent_claims_only",
+    ]

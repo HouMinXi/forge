@@ -65,7 +65,15 @@ fingerprint and canonical original-record digest. Native finding count
 still includes diagnostics; display counts do not. The complete receipt
 remains the source of every occurrence, including its original details.
 Missing numbered binding (even if INFRA diagnostics exist) refuses the
-entire projection; it is not interpreted as an empty group.
+entire projection; it is not interpreted as an empty group. The role request
+list must be nonempty and have unique attempt owners, even when all of its
+explicit binding slot lists are empty. When physical_scopes is provided, its
+completed review attempt inventory must match the binding owners exactly
+(no missing, extra, failed, or repeated review scopes). When role_groups is present, the group plan must also
+match the three named role bindings for each group. The resulting
+role_inventory_status is consistent_claims_only; older exports without
+physical_scopes have unknown inventory completeness. This is not a new
+independent attestation of the producer's completeness.
 
 ## Reproduce the consumer contract
 
@@ -85,7 +93,14 @@ actual_body_sha256, attempt_id, response_sha256, artifact_id and corroborating
 entered_requests/adopted_wire_responses/physical_scopes in the same export.
 Each row's digest covers canonical sorted JSON excluding receipt_sha256.
 The consumer checks consistency against the original binding, disposition,
-and completed/nonpartial wire records. Missing older fields are reported
-as unknown. Consistent claims do not establish independent transmission,
+and completed/nonpartial wire records. A falsify physical scope can also
+carry finding_id and work_identity, exported by the trusted operator from
+the attempt's owning context. Both must match the bound candidate to report
+wire_owner_status consistent_claims_only. Any supplied owner mismatch is
+rejected; if either field is absent, wire_owner_status and the aggregate
+candidate receipt status are unknown, even if all other wire hashes match.
+A row with no affirmative wire claim has wire_owner_status not_claimed.
+Do not infer owners from candidate rows or retrofit missing owners merely
+to obtain a consistent status. Consistent claims do not establish independent transmission,
 semantic truth, a base span read, or repair preservation. No credit is
 awarded; a trusted operator still owns independent proof verification.

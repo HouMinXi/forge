@@ -69,6 +69,7 @@ def _candidate_receipt_summary(receipt, by_id, linked, original_bindings):
     if "candidate_adjudication" not in receipt["numbered"]:
         return {"status": "unknown", "candidates": []}
     summaries = []
+    status = "consistent_claims_only"
     seen = set()
     attempts = set()
     for row in _objects(receipt["numbered"]["candidate_adjudication"]):
@@ -99,6 +100,7 @@ def _candidate_receipt_summary(receipt, by_id, linked, original_bindings):
             and type(row.get("wire_evidence_valid")) is bool,
             "unsupported candidate proof claim",
         )
+        owner_status = "not_claimed"
         if row["wire_evidence_valid"]:
             attempt = row.get("attempt_id")
             body = row.get("actual_body_sha256")
@@ -138,15 +140,30 @@ def _candidate_receipt_summary(receipt, by_id, linked, original_bindings):
                 ),
                 "candidate receipt wire records mismatch",
             )
+            # The attempt's own scope must identify the work, not merely
+            # corroborate a digest supplied by the candidate being checked.
+            scope = scopes[0]
+            owner_fields = ("finding_id", "work_identity")
+            for field in owner_fields:
+                if field in scope:
+                    _require(scope[field] == row[field], "falsifier owner mismatch")
+            if all(field in scope for field in owner_fields):
+                owner_status = "consistent_claims_only"
+            else:
+                # Older producers do not export the owner. A unique attempt
+                # and consistent body/response hashes cannot fill that gap.
+                owner_status = "unknown"
+                status = "unknown"
         summaries.append(
             {
                 "finding_id": fid,
                 "receipt_sha256": digest,
                 "producer_wire_evidence_valid": row["wire_evidence_valid"],
+                "wire_owner_status": owner_status,
             }
         )
     _require(seen == set(linked), "incomplete candidate receipt list")
-    return {"status": "consistent_claims_only", "candidates": summaries}
+    return {"status": status, "candidates": summaries}
 
 
 def project(
@@ -216,7 +233,10 @@ def project(
     ref_keys = set()
     linked = {}
     original_bindings = {}
-    for role in _objects(receipt["numbered"]["role_requests"]):
+    roles = _objects(receipt["numbered"]["role_requests"])
+    _require(roles, "missing numbered role requests")
+    role_attempts = {}
+    for role in roles:
         binding = role.get("binding")
         # A rejected/incomplete envelope cannot disappear in a grouping projection.
         _require(type(binding) is dict, "missing numbered binding")
@@ -225,6 +245,9 @@ def project(
             and _text(binding.get("physical_send_id")),
             "binding owner mismatch",
         )
+        attempt_id = binding["physical_send_id"]
+        _require(attempt_id not in role_attempts, "duplicate role inventory owner")
+        role_attempts[attempt_id] = role
         for slot in _objects(binding["slots"]):
             key = (binding["physical_send_id"], slot["slot_index"])
             _require(
@@ -270,6 +293,50 @@ def project(
                     "unbound slot unexpectedly linked",
                 )
                 ref["native_disposition"] = None
+    role_inventory_status = "unknown"
+    if "physical_scopes" in receipt:
+        # The physical audit inventory is independent of the numbered
+        # binding list. Compare all review attempts, including empty replies.
+        review_attempts = set()
+        for scope in _objects(receipt["physical_scopes"]):
+            if scope.get("purpose") != "review":
+                continue
+            attempt_id = scope.get("attempt_id")
+            _require(
+                _text(attempt_id)
+                and attempt_id not in review_attempts
+                and scope.get("outcome") == "completed",
+                "invalid review scope in role inventory",
+            )
+            review_attempts.add(attempt_id)
+            if attempt_id in role_attempts:
+                for field in ("role", "group_diff_sha256"):
+                    if field in scope:
+                        _require(
+                            scope[field] == role_attempts[attempt_id].get(field),
+                            "review scope role inventory mismatch",
+                        )
+        _require(set(role_attempts) == review_attempts, "role inventory does not match review scopes")
+        role_inventory_status = "consistent_claims_only"
+    if "role_groups" in receipt:
+        # Grouped pilot exports also contain the original group plan.
+        expected_roles = set()
+        group_names = set()
+        for group in _objects(receipt["role_groups"]):
+            name, digest = group.get("name"), group.get("diff_sha256")
+            _require(
+                _text(name) and name not in group_names and _digest(digest),
+                "invalid planned role inventory",
+            )
+            group_names.add(name)
+            expected_roles.update((name, digest, role) for role in ("qodo", "expert", "adversarial"))
+        actual_roles = [
+            (role.get("group"), role.get("group_diff_sha256"), role.get("role")) for role in roles
+        ]
+        _require(
+            len(actual_roles) == len(expected_roles) and set(actual_roles) == expected_roles,
+            "role inventory does not match group plan",
+        )
     candidate_receipts = _candidate_receipt_summary(receipt, by_id, linked, original_bindings)
     assignments = {}
     if attestation_raw is not None or attestation_sha256 is not None:
@@ -342,6 +409,7 @@ def project(
         "receipt_sha256": receipt_sha256,
         "attestation_sha256": attestation_sha256,
         "original_slot_count": len(refs),
+        "role_inventory_status": role_inventory_status,
         "native_finding_count": len(findings),
         "groups": list(groups.values()),
         "native_candidate_count": len(by_id),
