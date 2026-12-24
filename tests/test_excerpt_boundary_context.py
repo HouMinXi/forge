@@ -1988,3 +1988,138 @@ def test_indexed_enrichment_reads_header_then_materializes_only_for_rebuild(
             diff, "target.py", 3, "immutable context\nnew", cwd=tmp_path, _diff_context=cache
         )
         assert reads == expected_reads
+
+
+@pytest.mark.parametrize("failure", ["both-missing", "post-contradicts-hunk"])
+def test_indexed_enrichment_unusable_blob_never_materializes_body(tmp_path, monkeypatch, failure):
+    from code_forge import git as git_module
+    from code_forge import verify
+
+    git(tmp_path, "init", "-q")
+    base = _finding_blob(tmp_path, "first\nimmutable context\nold\n")
+    post = _finding_blob(tmp_path, "first\nuntrusted context\nwrong\n")
+    if failure == "both-missing":
+        for oid in (post, base):
+            (tmp_path / ".git" / "objects" / oid[:2] / oid[2:]).unlink()
+    diff = _finding_section("target.py", post, base)
+    offsets = verify._enrichment_section_offsets(diff)["target.py"]
+    assert len(offsets) == 1
+    start, end = offsets[0]
+    header_end = diff.find("\n@@", start, end)
+    pure, hunks, _ = verify._diff_validation_context(diff)
+    assert pure == {"target.py": {3: "new"}}
+    reads = []
+    results = []
+    rebuilt_sections = []
+    slices = []
+    real_read = git_module.read_diff_blob
+    real_reconstruct = verify._reconstruct_post_image
+
+    def read(oid, cwd):
+        reads.append(oid)
+        value = real_read(oid, cwd)
+        results.append(value)
+        return value
+
+    def reconstruct(text, section):
+        rebuilt_sections.append(section)
+        return real_reconstruct(text, section)
+
+    class SliceObserved(str):
+        def __getitem__(self, key):
+            if isinstance(key, slice):
+                slices.append(key)
+            return super().__getitem__(key)
+
+    monkeypatch.setattr(git_module, "read_diff_blob", read)
+    monkeypatch.setattr(verify, "_reconstruct_post_image", reconstruct)
+    target = {"target.py": dict(pure["target.py"])}
+    verify._enrich_diff_validation_context(
+        SliceObserved(diff),
+        tmp_path,
+        target,
+        {"target.py": hunks["target.py"]},
+        only_file="target.py",
+        _section_offsets=offsets,
+    )
+    expected_reads = [post, base] if failure == "both-missing" else [post]
+    expected_results = (
+        [None, None] if failure == "both-missing" else ["first\nuntrusted context\nwrong\n"]
+    )
+    assert target == pure
+    assert reads == expected_reads and results == expected_results
+    assert slices == [slice(start, header_end)]
+    assert rebuilt_sections == []
+    context = verify._FindingDiffContext(diff)
+    for cache in (None, context):
+        for quote, expected in (
+            ("new", True),
+            ("immutable context\nnew", False),
+            ("untrusted context\nnew", False),
+        ):
+            reads.clear()
+            results.clear()
+            assert (
+                verify.finding_excerpt_binding(
+                    diff, "target.py", 3, quote, cwd=tmp_path, _diff_context=cache
+                )
+                is expected
+            )
+            assert reads == expected_reads and results == expected_results
+    assert rebuilt_sections == []
+
+
+def test_indexed_enrichment_header_search_stops_at_next_section(tmp_path, monkeypatch):
+    from code_forge import git as git_module
+    from code_forge import verify
+
+    git(tmp_path, "init", "-q")
+    first = _finding_blob(tmp_path, "first\ncontext\nnew\n")
+    next_file = _finding_blob(tmp_path, "first\nother\nnew\n")
+    later = _finding_blob(tmp_path, "first\ncontext\nnew\nextra\n")
+    metadata = _finding_section("target.py", first).split("\n@@", 1)[0] + "\n"
+    diff = metadata + _finding_section("other.py", next_file) + _finding_section("target.py", later)
+    offsets = verify._enrichment_section_offsets(diff)["target.py"]
+    assert len(offsets) == 2
+    start, end = offsets[0]
+    assert diff.find("\n@@", start, end) == -1
+    assert diff.find("\n@@", start) > end  # unbounded search would enter other.py
+    later_start, later_end = offsets[1]
+    later_header = diff.find("\n@@", later_start, later_end)
+    assert later_header != -1
+    pure, hunks, _ = verify._diff_validation_context(diff)
+    assert pure["target.py"] == {3: "new"}
+    original = git_module.read_diff_blob
+    reads = []
+    slices = []
+
+    def read(oid, cwd):
+        reads.append(oid)
+        return original(oid, cwd)
+
+    class SliceObserved(str):
+        def __getitem__(self, key):
+            if isinstance(key, slice):
+                slices.append(key)
+            return super().__getitem__(key)
+
+    monkeypatch.setattr(git_module, "read_diff_blob", read)
+    expected_reads = [first, later]
+    control = {"target.py": dict(pure["target.py"])}
+    verify._enrich_diff_validation_context(
+        diff, tmp_path, control, {"target.py": hunks["target.py"]}, only_file="target.py"
+    )
+    assert reads == expected_reads
+    reads.clear()
+    indexed = {"target.py": dict(pure["target.py"])}
+    verify._enrich_diff_validation_context(
+        SliceObserved(diff),
+        tmp_path,
+        indexed,
+        {"target.py": hunks["target.py"]},
+        only_file="target.py",
+        _section_offsets=offsets,
+    )
+    assert reads == expected_reads
+    assert slices == [slice(start, end), slice(later_start, later_header)]
+    assert indexed == control == {"target.py": {1: "first", 2: "context", 3: "new", 4: "extra"}}
