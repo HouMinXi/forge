@@ -1792,3 +1792,128 @@ def test_finding_enrichment_offsets_concurrent_once_with_fresh_blob_reads(tmp_pa
     )
     assert reads == [target] * 5 + ["0" * len(target)]
     assert calls == [diff]
+
+
+def test_finding_enrichment_offsets_empty_match_does_not_scan_or_read(tmp_path, monkeypatch):
+    import re
+
+    from code_forge import git as git_module
+    from code_forge import verify
+
+    git(tmp_path, "init", "-q")
+    oid = _finding_blob(tmp_path, "first\ncontext\nnew\n")
+    # Valid +++ / hunk records, but no enrichment section delimiter.
+    diff = _finding_section("target.py", oid).split("\n", 1)[1]
+    pure, hunks, _ = verify._diff_validation_context(diff)
+    assert pure == {"target.py": {3: "new"}}
+    assert hunks == {"target.py": [{"start": 3, "end": 3}]}
+    assert re.split(r"(?m)^diff --git ", diff) == [diff]
+    context = verify._FindingDiffContext(diff)
+    original_split = re.split
+    original_read = git_module.read_diff_blob
+    splits = []
+    reads = []
+
+    def split(pattern, text, *args, **kwargs):
+        if pattern == r"(?m)^diff --git " and text is diff:
+            splits.append(text)
+        return original_split(pattern, text, *args, **kwargs)
+
+    def read(blob, cwd):
+        reads.append(blob)
+        return original_read(blob, cwd)
+
+    monkeypatch.setattr(re, "split", split)
+    monkeypatch.setattr(git_module, "read_diff_blob", read)
+    for quote, expected in (("new", True), ("context\nnew", False)):
+        assert verify.finding_excerpt_binding(diff, "target.py", 3, quote, cwd=tmp_path) is expected
+    assert splits == [diff, diff] and reads == []
+    for quote, expected in (("new", True), ("context\nnew", False)):
+        assert (
+            verify.finding_excerpt_binding(
+                diff, "target.py", 3, quote, cwd=tmp_path, _diff_context=context
+            )
+            is expected
+        )
+    # The empty tuple is a completed lookup, not the no-index sentinel.
+    assert context.section_offsets_for(diff, "target.py") == ()
+    assert splits == [diff, diff] and reads == []
+
+
+def test_finding_enrichment_offsets_malformed_header_before_target_never_reads(tmp_path, monkeypatch):
+    from code_forge import git as git_module
+    from code_forge import verify
+
+    git(tmp_path, "init", "-q")
+    oid = _finding_blob(tmp_path, "first\ncontext\nnew\n")
+    malformed = 'diff --git a/invalid.py b/invalid.py\nmeta\u2028+++ "b/bad\ud800.py"\n'
+    diff = malformed + _finding_section("target.py", oid)
+    pure, _, _ = verify._diff_validation_context(diff)
+    assert pure == {"target.py": {3: "new"}}
+    context = verify._FindingDiffContext(diff)
+    original = git_module.read_diff_blob
+    reads = []
+
+    def read(blob, cwd):
+        reads.append(blob)
+        return original(blob, cwd)
+
+    monkeypatch.setattr(git_module, "read_diff_blob", read)
+    for cache in (None, context, context):
+        with pytest.raises(UnicodeEncodeError):
+            verify.finding_excerpt_binding(
+                diff, "target.py", 3, "context\nnew", cwd=tmp_path, _diff_context=cache
+            )
+        assert reads == []
+    assert context._section_offsets is None
+
+
+@pytest.mark.parametrize("empty_segment", ["tail", "interior"])
+def test_finding_enrichment_offsets_empty_delimiter_keeps_order(tmp_path, monkeypatch, empty_segment):
+    import re
+
+    from code_forge import git as git_module
+    from code_forge import verify
+
+    git(tmp_path, "init", "-q")
+    first = _finding_blob(tmp_path, "first\ncontext\nnew\n")
+    second = _finding_blob(tmp_path, "first\ncontext\nnew\nextra\n")
+    first_section = _finding_section("target.py", first)
+    second_section = _finding_section("target.py", second)
+    if empty_segment == "tail":
+        diff = first_section + second_section + "diff --git "
+        assert re.split(r"(?m)^diff --git ", diff)[-1] == ""
+    else:
+        diff = first_section + "diff --git \n" + second_section
+        assert re.split(r"(?m)^diff --git ", diff)[2] == "\n"
+    context = verify._FindingDiffContext(diff)
+    sections = re.split(r"(?m)^diff --git ", diff)[1:]
+    expected = [
+        first_section.removeprefix("diff --git "),
+        second_section.removeprefix("diff --git "),
+    ]
+    assert [section for section in sections if section.strip()] == expected
+    index = verify._enrichment_section_offsets(diff)
+    assert set(index) == {"target.py"}
+    assert [diff[start:end] for start, end in index["target.py"]] == expected
+
+    original = git_module.read_diff_blob
+    reads = []
+
+    def read(blob, cwd):
+        reads.append(blob)
+        return original(blob, cwd)
+
+    monkeypatch.setattr(git_module, "read_diff_blob", read)
+    for cache in (None, context):
+        reads.clear()
+        assert verify.finding_excerpt_binding(
+            diff, "target.py", 3, "context\nnew\nextra", cwd=tmp_path, _diff_context=cache
+        )
+        assert reads == [first, second]
+        reads.clear()
+        assert not verify.finding_excerpt_binding(
+            diff, "target.py", 3, "invented\nnew", cwd=tmp_path, _diff_context=cache
+        )
+        assert reads == [first, second]
+    assert context.section_offsets_for(diff, "target.py") == index["target.py"]
