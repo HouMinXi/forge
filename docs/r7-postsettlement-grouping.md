@@ -86,6 +86,45 @@ no-credit status, native terminal/verdict/findings, and every response slot
 under numbered.role_requests[].binding, including the originating attempt ID.
 Bound slots identify the exact native finding and work identity; unbound slots
 remain unbound. A compatible receipt must already be independently verified.
+### Original review response claims
+
+The output separately reports review_slot_wire_status and
+review_slot_wire_roles (one entry per binding owner). At the same review
+attempt ID, compare the binding request_body_sha256 with entered_requests
+and adopted_wire_responses request_sha256, and the role's actual_body_sha256
+if supplied. Compare the role's actual_response_sha256 with
+adopted_wire_responses.response_sha256 when supplied; these identify the
+outer HTTP response, not the numbered JSON inside it.
+
+Slot response_sha256 identifies the **inner numbered response**, not the
+outer HTTP envelope. An independently verified export can include
+adopted_wire_responses[].inner_response_sha256, the SHA-256 of the exact
+decoded numbered response UTF-8 bytes, associated with that same adopted
+attempt. Compare it with every slot's response_sha256 (bound or unbound)
+and an optional binding.response_sha256, if supplied. Do not copy an
+outer digest into the inner field or infer an inner digest from the slots.
+The existing older export exposes only the outer digest; for that format
+the original response link is unknown, even when the request matches.
+The consumer does not collect or independently decode the wire body.
+
+A supplied inconsistent or malformed digest, duplicate matching wire
+record, inconsistent artifact ID when both are present, or explicitly
+unsettled adoption refuses projection. A consistent role claim requires
+the binding, entered and adopted request digests, adopted outer and inner
+digests, affirmed settlement, and matching inner digest for every slot.
+An explicit zero-slot list remains valid; without a binding inner digest
+its response comparison is unknown. Missing records or digest links never
+certify consistency. Any unknown role leaves the aggregate
+review_slot_wire_status unknown. This value is independent of role_inventory_status
+and candidate_receipts: neither a complete role inventory nor a matching
+falsifier attempt proves the original review response's identity.
+
+Invalid JSON (including float overflow and non-finite literals) and
+malformed required input fields are rejected as GroupingError; the CLI
+returns exit 2 without projected stdout.
+
+### Candidate falsifier claims
+
 The optional numbered.candidate_adjudication list has rows carrying
 receipt_sha256, finding_id, work_identity, native_disposition, slots, and
 producer wire_evidence_valid. A claimed valid wire receipt also references

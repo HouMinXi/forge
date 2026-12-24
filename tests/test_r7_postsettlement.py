@@ -101,6 +101,7 @@ def test_no_attestation_never_infers_equivalence():
     result = run(receipt)
     assert len(result["groups"]) == 4
     assert result["role_inventory_status"] == "unknown"
+    assert result["review_slot_wire_status"] == "unknown"
 
 
 def test_same_root_conflicting_repair_retains_separate_members():
@@ -516,3 +517,199 @@ def test_legacy_reciprocal_wire_swap_is_not_certified():
         "consistent_claims_only",
         "consistent_claims_only",
     ]
+
+
+def review_wire_fixture():
+    receipt = candidate_fixture()
+    # HTTP envelope bytes and inner numbered JSON are different hash domains.
+    for index, role in enumerate(receipt["numbered"]["role_requests"]):
+        attempt = role["wire_attempt_id"]
+        binding = role["binding"]
+        body = sha(f"review-body-{index}".encode())
+        outer = sha(f"outer-http-{index}".encode())
+        inner = sha(f"inner-numbered-{index}".encode())
+        binding["request_body_sha256"] = body
+        for slot in binding["slots"]:
+            slot["response_sha256"] = inner
+        role.update(actual_body_sha256=body, actual_response_sha256=outer)
+        receipt["entered_requests"].append({"attempt_id": attempt, "request_sha256": body})
+        receipt["adopted_wire_responses"].append(
+            {
+                "attempt_id": attempt,
+                "request_sha256": body,
+                "response_sha256": outer,
+                "inner_response_sha256": inner,
+                "settled_valid_terminal": True,
+            }
+        )
+        candidate = receipt["numbered"]["candidate_adjudication"][index]
+        for slot in candidate["slots"]:
+            slot.update(request_body_sha256=body, response_sha256=inner)
+        _seal_candidate(candidate)
+    return receipt
+
+
+def test_review_slot_wire_binding_matches_distinct_hash_domains():
+    receipt = review_wire_fixture()
+    result = run(receipt)
+    assert result["review_slot_wire_status"] == "consistent_claims_only"
+    assert result["role_inventory_status"] == "consistent_claims_only"
+    assert result["candidate_receipts"]["status"] == "consistent_claims_only"
+    assert result["original_slot_count"] == 6
+    assert result["current_run_credit"] is False
+
+
+@pytest.mark.parametrize("fault", ["inner", "request", "outer", "terminal", "duplicate", "unbound"])
+def test_review_slot_wire_conflict_refused(fault):
+    receipt = review_wire_fixture()
+    role = receipt["numbered"]["role_requests"][0]
+    binding = role["binding"]
+    candidate = receipt["numbered"]["candidate_adjudication"][0]
+    adopted = receipt["adopted_wire_responses"][4]
+    if fault == "inner":
+        # Keep the candidate and original slot list mutually consistent.
+        for slot in binding["slots"]:
+            slot["response_sha256"] = "a" * 64
+        for slot in candidate["slots"]:
+            slot["response_sha256"] = "a" * 64
+        _seal_candidate(candidate)
+    elif fault == "request":
+        binding["request_body_sha256"] = "b" * 64
+        for slot in candidate["slots"]:
+            slot["request_body_sha256"] = "b" * 64
+        _seal_candidate(candidate)
+    elif fault == "outer":
+        role["actual_response_sha256"] = "c" * 64
+    elif fault == "terminal":
+        adopted["settled_valid_terminal"] = False
+    elif fault == "duplicate":
+        receipt["adopted_wire_responses"].append(copy.deepcopy(adopted))
+    else:
+        binding["slots"][-1]["response_sha256"] = "d" * 64
+    with pytest.raises(GroupingError, match="review wire"):
+        run(receipt)
+
+
+@pytest.mark.parametrize("missing", ["inner", "entered", "adopted"])
+def test_review_slot_wire_legacy_unknown(missing):
+    receipt = review_wire_fixture()
+    if missing == "inner":
+        del receipt["adopted_wire_responses"][4]["inner_response_sha256"]
+    elif missing == "entered":
+        receipt["entered_requests"].pop(4)
+    else:
+        receipt["adopted_wire_responses"].pop(4)
+    result = run(receipt)
+    assert result["review_slot_wire_status"] == "unknown"
+    assert result["review_slot_wire_roles"][0]["status"] == "unknown"
+    assert result["review_slot_wire_roles"][1]["status"] == "consistent_claims_only"
+    assert result["role_inventory_status"] == "consistent_claims_only"
+    assert result["original_slot_count"] == 6
+
+
+@pytest.mark.parametrize("field", ["response_sha256", "request_body_sha256"])
+def test_review_slot_digest_format_refused(field):
+    receipt, _ = fixture()
+    binding = receipt["numbered"]["role_requests"][0]["binding"]
+    target = binding if field == "request_body_sha256" else binding["slots"][0]
+    target[field] = "not-a-digest"
+    with pytest.raises(GroupingError, match="review wire"):
+        run(receipt)
+
+
+@pytest.mark.parametrize("field", ["leg", "slot_id", "finding_id", "disposition", "group"])
+def test_project_malformed_inputs_grouping_error(field):
+    receipt, _ = fixture()
+    if field == "leg":
+        receipt["leg"] = []
+    elif field == "slot_id":
+        receipt["numbered"]["role_requests"][0]["binding"]["slots"][0]["native_finding_id"] = []
+    elif field == "finding_id":
+        del receipt["native_state"]["findings"][0]["id"]
+    elif field == "disposition":
+        receipt["native_state"]["findings"][0]["disposition"] = []
+    else:
+        receipt["role_groups"] = [{"name": "g0", "diff_sha256": "d" * 64}]
+        roles = receipt["numbered"]["role_requests"][:3]
+        receipt["numbered"]["role_requests"] = roles
+        for role, name in zip(roles, ("qodo", "expert", "adversarial"), strict=True):
+            role.update(group=[], group_diff_sha256="d" * 64, role=name)
+    with pytest.raises(GroupingError):
+        run(receipt)
+
+
+@pytest.mark.parametrize("literal", [b"1e309", b"-1e309", b"NaN", b"Infinity"])
+def test_cli_rejects_nonfinite_numeric_value(literal, tmp_path):
+    receipt, _ = fixture()
+    receipt["native_state"]["findings"][0]["source"] = "INFRA"
+    receipt["native_state"]["findings"][0]["file"] = "overflow-marker"
+    # No slot should bind the diagnostic.
+    receipt["numbered"]["role_requests"][0]["binding"]["slots"] = []
+    raw = encode(receipt).replace(b'"overflow-marker"', literal)
+    target = tmp_path / "receipt.json"
+    target.write_bytes(raw)
+    result = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "code_forge.r7_postsettlement",
+            str(target),
+            "--receipt-sha256",
+            sha(raw),
+        ],
+        capture_output=True,
+        check=False,
+    )
+    assert result.returncode == 2 and not result.stdout
+    with pytest.raises(GroupingError):
+        project(raw, sha(raw))
+
+
+@pytest.mark.parametrize("missing", ["adopted", "entered", "inner"])
+def test_review_wire_partial_information_cannot_mask_mismatch(missing):
+    receipt = review_wire_fixture()
+    if missing == "adopted":
+        receipt["adopted_wire_responses"].pop(4)
+        receipt["entered_requests"][4]["request_sha256"] = "a" * 64
+    elif missing == "entered":
+        receipt["entered_requests"].pop(4)
+        receipt["adopted_wire_responses"][4]["request_sha256"] = "b" * 64
+    else:
+        del receipt["adopted_wire_responses"][4]["inner_response_sha256"]
+        receipt["adopted_wire_responses"][4]["response_sha256"] = "c" * 64
+    with pytest.raises(GroupingError, match="review wire"):
+        run(receipt)
+
+
+@pytest.mark.parametrize("kind", ["candidate", "attestation"])
+def test_unhashable_member_id_is_grouping_error(kind):
+    if kind == "candidate":
+        receipt = candidate_fixture()
+        row = receipt["numbered"]["candidate_adjudication"][0]
+        row["finding_id"] = []
+        _seal_candidate(row)
+        with pytest.raises(GroupingError):
+            run(receipt)
+    else:
+        receipt, attestation = fixture()
+        attestation["members"][0]["finding_id"] = {}
+        with pytest.raises(GroupingError):
+            run(receipt, attestation)
+
+
+def test_review_wire_empty_slots_without_response_binding_is_unknown():
+    receipt = review_wire_fixture()
+    del receipt["numbered"]["candidate_adjudication"]
+    binding = receipt["numbered"]["role_requests"][0]["binding"]
+    binding["slots"] = []
+    assert run(receipt)["review_slot_wire_roles"][0]["status"] == "unknown"
+    binding["response_sha256"] = receipt["adopted_wire_responses"][4]["inner_response_sha256"]
+    result = run(receipt)
+    assert result["review_slot_wire_roles"][0]["status"] == "consistent_claims_only"
+    assert result["current_run_credit"] is False
+
+
+def test_finite_json_numbers_still_allowed():
+    receipt, _ = fixture()
+    receipt["ignored_extension"] = 1.25e200
+    assert run(receipt)["original_slot_count"] == 6
