@@ -15,7 +15,7 @@ from unidiff.errors import UnidiffParseError
 from .autofix import NoChangeAutoFixer
 from .backend import load_backend_configs
 from .baseline import ResolvedReview
-from .daily_patch import review_input, safe_path
+from .daily_patch import normalize_patch_excerpts, review_input, safe_path
 from .diff import parse_diff_hunks, patched_file_path
 from .errors import CliError
 from .exit_codes import EXIT_CLI_ERROR, EXIT_UNRELIABLE
@@ -263,6 +263,7 @@ def _verify_replies(request, review, raw, responses, findings, falsifications, w
         if not {"findings", "code_excerpts"} <= reply.keys():
             raise ValueError("missing response fields")
         data = validate_reviewer_json(reply, frozen_diff=diff)
+        normalize_patch_excerpts(data, review.patches)
         require_l1_excerpt_evidence(data, diff)
         if {item["file"] for item in data["code_excerpts"]} != set(review.files):
             raise ValueError("missing file evidence")
@@ -400,12 +401,13 @@ def _acquire(prepared, raw, backend, work):
         + json.dumps(ranges, ensure_ascii=False, separators=(",", ":")),
     ]
     if links:
+        expected_links = list(range(1, len(request["links"]) + 1))
         context.extend(
             [
                 links,
-                "Include root JSON field links: the one-based indices checked, in order from 1 to "
-                + str(len(request["links"]))
-                + ", as an array of integers.",
+                'Root JSON MUST include the exact field "links": '
+                + json.dumps(expected_links, separators=(",", ":"))
+                + ". This attests that you checked each listed cross-group link in order.",
             ]
         )
         for path in review.files:

@@ -15,6 +15,7 @@ from .reviewer_json import (
     excerpt_lines,
 )
 
+_MAX_CONTEXT_BYTES = 96 * 1024
 _NUMBERS = {
     "index",
     "start",
@@ -248,15 +249,11 @@ class ReviewInput:
                 if not 0 <= start < end <= len(lines) or values != lines[start:end]:
                     raise ValueError("wrong literal patch quote")
                 quoted.update(range(start, end))
-            headers = [i for i, line in enumerate(lines) if line.startswith("@@ ")]
-            if part["patch_offset"] == 0:
-                # The operation itself is evidence, even when there is no source hunk.
-                if not quoted.issuperset(range(headers[0] if headers else len(lines))):
-                    raise ValueError("missing operation header")
-            elif not headers or headers[0]:
-                headers.insert(0, -1)
-            for i, begin in enumerate(headers):
-                end = headers[i + 1] if i + 1 < len(headers) else len(lines)
+            for kind, begin, end in _segments(part, lines):
+                if kind == "header":
+                    if not quoted.issuperset(range(begin, end)):
+                        raise ValueError("missing operation header")
+                    continue
                 body = range(begin + 1, end)
                 added = [n for n in body if lines[n].startswith("+")]
                 removed = [n for n in body if lines[n].startswith("-")]
@@ -266,6 +263,88 @@ class ReviewInput:
                     or (not added and not removed and not quoted.intersection(body))
                 ):
                     raise ValueError("missing patch fragment witness")
+
+
+def _segments(part, lines):
+    """Return the exact header/hunk segments that check_operations requires."""
+    headers = [i for i, line in enumerate(lines) if line.startswith("@@ ")]
+    if part["patch_offset"] == 0:
+        if not headers:
+            return [("header", 0, len(lines))]
+        segments = [("header", 0, headers[0])]
+        segments.extend(
+            ("hunk", begin, headers[i + 1] if i + 1 < len(headers) else len(lines))
+            for i, begin in enumerate(headers)
+        )
+        return segments
+    if not headers or headers[0]:
+        headers.insert(0, -1)
+    return [
+        ("hunk", begin, headers[i + 1] if i + 1 < len(headers) else len(lines))
+        for i, begin in enumerate(headers)
+    ]
+
+
+def _witness_need(lines, begin, end):
+    body = lines[begin + 1 : end]
+    added = any(line.startswith("+") for line in body)
+    removed = any(line.startswith("-") for line in body)
+    if added and removed:
+        return "one + line and one - line"
+    if added:
+        return "one + line"
+    if removed:
+        return "one - line"
+    if body and all(line.startswith("\\") for line in body):
+        return "the no-newline marker"
+    return "one context line"
+
+
+def normalize_patch_excerpts(reply, patches):
+    """Normalize exact literal patch quotes that used the synthetic outer '+' or piece-relative lines in place."""
+    if not patches or not isinstance(reply, dict):
+        return
+    excerpts = reply.get("code_excerpts")
+    if not isinstance(excerpts, list):
+        return
+    for exc in excerpts:
+        if (
+            not isinstance(exc, dict)
+            or not isinstance(exc.get("file"), str)
+            or exc["file"] not in patches
+        ):
+            continue
+        part, lines = patches[exc["file"]]
+        base = part["patch_line"]
+        content = exc.get("content")
+        values = excerpt_lines(content) if isinstance(content, str) else content
+        if not isinstance(values, list):
+            continue
+        candidates = [values]
+        if values and all(isinstance(v, str) and v.startswith("+") for v in values):
+            candidates.append([v[1:] for v in values])
+        start, end = exc.get("start_line"), exc.get("end_line")
+        ranges = [(start, end)]
+        if type(start) is int and type(end) is int:
+            ranges.append((start + base - 1, end + base - 1))
+        matched = False
+        for candidate_start, candidate_end in ranges:
+            if matched:
+                break
+            if type(candidate_start) is not int or type(candidate_end) is not int:
+                continue
+            begin, finish = candidate_start - base, candidate_end - base + 1
+            if not 0 <= begin < finish <= len(lines):
+                continue
+            for candidate in candidates:
+                if candidate == lines[begin:finish]:
+                    exc["start_line"], exc["end_line"] = candidate_start, candidate_end
+                    if isinstance(content, str):
+                        exc["content"] = "\n".join(candidate) + ("\n" if content.endswith("\n") else "")
+                    else:
+                        exc["content"] = candidate
+                    matched = True
+                    break
 
 
 def review_input(request):
@@ -340,13 +419,67 @@ def review_input(request):
         )
     if cursor != len(raw) or not patches:
         raise ValueError("unassigned patch bytes or no special operation")
-    context = (
+    literal, witnesses = [], []
+    for path, (part, lines) in patches.items():
+        literal.append(f"{path} (absolute PATCH line number<TAB>literal line):")
+        literal.extend(f"{part['patch_line'] + i}\t{line}" for i, line in enumerate(lines))
+        hunk_number = 0
+        for kind, begin, end in _segments(part, lines):
+            if kind == "header":
+                witnesses.append(
+                    f"{path} header: lines {part['patch_line'] + begin}-"
+                    f"{part['patch_line'] + end - 1}, quote all lines"
+                )
+                continue
+            hunk_number += 1
+            first = part["patch_line"] + (begin + 1 if begin >= 0 else 0)
+            witnesses.append(
+                f"{path} hunk {hunk_number}: lines {first}-{part['patch_line'] + end - 1}, "
+                f"quote at least {_witness_need(lines, begin, end)}"
+            )
+    literal_text = "\n".join(literal)
+    witness_text = "\n".join(witnesses)
+    documents_text = json.dumps({p: item for p, (item, _) in patches.items()}, ensure_ascii=False)
+    base = (
         "Daily patch documents are literal Git changes, NOT new source files. Review the underlying change. "
         "For these documents use PATCH line numbers, keep inner +/- and context markers. Quote ALL header "
         "lines before the first @@ on initial pieces. Quote at least one + and one - line wherever present "
         "in each internal hunk or fragment, or context if neither is present. For a deletion check the "
-        "removed code; for renames check both paths. Cite findings on the patch document. Include a root "
-        "JSON field operations listing each document's integer index once in order. Documents: "
-        + json.dumps({p: item for p, (item, _) in patches.items()}, ensure_ascii=False)
+        "removed code; for renames check both paths. Cite findings on the patch document. "
+        'Root JSON MUST include the exact field "operations": '
+        + json.dumps([part["index"] for part, _ in patches.values()], separators=(",", ":"))
+        + " listing each document's integer index once in order. "
+        "Use minimal excerpts: one or two lines per required hunk witness, plus all required header lines. "
     )
+    with_literal = (
+        "The synthetic diff adds one outer '+' to every patch-document line. In code_excerpts set file to "
+        "the daily-patch path, start_line/end_line to the absolute PATCH line numbers in the literal "
+        "listing, and content to the literal lines after the first tab, without that outer '+'. "
+        "Exact literal lines:\n" + literal_text + "\n"
+    )
+    without_literal = (
+        "The literal listing is omitted for size. In the annotated synthetic diff, ignore the bracketed "
+        "line-number column; use its number as the absolute PATCH line number, strip exactly one leading "
+        "'+' from the line to its right, and copy the remaining literal line exactly. The literal patch "
+        "document is the synthetic hunk body; its header lines are the body lines before the literal "
+        "'@@ ' line, including the 'diff --git', 'index', '---' and '+++' lines. "
+    )
+
+    def assemble(include_literal, include_witnesses, include_documents):
+        parts = [base, with_literal if include_literal else without_literal]
+        if include_witnesses:
+            parts.append("Required witnesses:\n" + witness_text + "\n")
+        if include_documents:
+            parts.append("Documents: " + documents_text)
+        return "".join(parts)
+
+    for include_literal, include_witnesses, include_documents in (
+        (True, True, True),
+        (False, True, True),
+        (False, False, True),
+        (False, False, False),
+    ):
+        context = assemble(include_literal, include_witnesses, include_documents)
+        if len(context.encode()) <= _MAX_CONTEXT_BYTES:
+            break
     return ReviewInput("".join(chunks), files, context, patches)
