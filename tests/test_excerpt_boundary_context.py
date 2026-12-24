@@ -1516,3 +1516,279 @@ def test_finding_diff_index_preserves_empty_postimage_and_metadata(tmp_path, mon
     assert frozen.hunks == {
         file: tuple((span["start"], span["end"]) for span in spans) for file, spans in pure_hunks.items()
     }
+
+
+def test_finding_enrichment_offsets_keep_duplicate_raw_sections_and_fallback(tmp_path, monkeypatch):
+    import re
+
+    from code_forge import git as git_module
+    from code_forge import verify
+
+    git(tmp_path, "init", "-q")
+    selected = _finding_blob(tmp_path, "first\nselected spelling\nnew\n")
+    wrong = _finding_blob(tmp_path, "first\nwrong spelling\nnew\n")
+    base = _finding_blob(tmp_path, "first\nselected spelling\nold\n")
+    missing = "1" * len(base)
+    nfc, nfd = "caf\u00e9.py", "cafe\u0301.py"
+    first = _finding_section(nfc, wrong)
+    second = _finding_section(nfd, selected).replace("\n", "\r\n")
+    no_index = re.sub(r"(?m)^index .*\n", "", _finding_section(nfd, selected))
+    # The last duplicate has no final LF. When the post-image blob is
+    # missing, the whole original section must be available for reconstruction.
+    last = _finding_section(nfd, missing, base).rstrip("\n")
+    diff = "preamble ignored by enrichment\n" + first + second + no_index + last
+    context = verify._FindingDiffContext(diff)
+    offsets = context.section_offsets_for(diff, nfd)
+    expected = re.split(r"(?m)^diff --git ", diff)[2:]
+    assert [diff[start:end] for start, end in offsets] == expected
+    assert len(offsets) == 3
+    assert [diff[start:end] for start, end in context.section_offsets_for(diff, nfc)] == [
+        re.split(r"(?m)^diff --git ", diff)[1]
+    ]
+    reads = []
+    original = git_module.read_diff_blob
+    splits = []
+    real_split = re.split
+
+    def observed_read(oid, cwd):
+        reads.append(oid)
+        return original(oid, cwd)
+
+    def observed_split(pattern, text, *args, **kwargs):
+        if pattern == r"(?m)^diff --git " and text is diff:
+            splits.append(text)
+        return real_split(pattern, text, *args, **kwargs)
+
+    monkeypatch.setattr(git_module, "read_diff_blob", observed_read)
+    monkeypatch.setattr(re, "split", observed_split)
+    for cache in (None, context):
+        reads.clear()
+        assert (
+            verify.finding_excerpt_binding(
+                diff, nfc, 3, "selected spelling\nnew", cwd=tmp_path, _diff_context=cache
+            )
+            is True
+        )
+        assert reads == [selected, missing, base]
+        reads.clear()
+        assert (
+            verify.finding_excerpt_binding(
+                diff, nfd, 3, "wrong spelling\nnew", cwd=tmp_path, _diff_context=cache
+            )
+            is False
+        )
+        assert reads == [selected, missing, base]
+    assert splits == [diff, diff]
+
+
+def test_finding_enrichment_offsets_lazy_and_failed_build_retries(tmp_path, monkeypatch):
+    from code_forge import git as git_module
+    from code_forge import verify
+
+    git(tmp_path, "init", "-q")
+    target = _finding_blob(tmp_path, "first\ncontext\nnew\n")
+    diff = _finding_section("target.py", target)
+    equal = (" " + diff)[1:]
+    context = verify._FindingDiffContext(diff)
+    real = verify._enrichment_section_offsets
+    calls = []
+    reads = []
+    real_read = git_module.read_diff_blob
+
+    def build(text):
+        calls.append(text)
+        if len(calls) == 1:
+            raise RuntimeError("offset build interrupted")
+        return real(text)
+
+    def read(oid, root):
+        reads.append(oid)
+        return real_read(oid, root)
+
+    monkeypatch.setattr(verify, "_enrichment_section_offsets", build)
+    monkeypatch.setattr(git_module, "read_diff_blob", read)
+    assert verify.finding_excerpt_binding(diff, "target.py", 3, "new", _diff_context=context)
+    assert calls == [] and reads == []
+    assert (
+        verify.finding_excerpt_binding(diff, "absent.py", 3, "new", cwd=tmp_path, _diff_context=context)
+        is False
+    )
+    assert calls == [] and reads == []
+    with pytest.raises(RuntimeError, match="offset build interrupted"):
+        verify.finding_excerpt_binding(diff, "target.py", 3, "new", cwd=tmp_path, _diff_context=context)
+    assert reads == []
+    for text in (diff, equal, diff):
+        assert verify.finding_excerpt_binding(
+            text, "target.py", 3, "context\nnew", cwd=tmp_path, _diff_context=context
+        )
+    assert calls == [diff, diff]
+    assert reads == [target] * 3
+    assert context.section_offsets_for(equal, "target.py") is None
+
+
+def test_finding_enrichment_offsets_malformed_header_keeps_prior_reads(tmp_path, monkeypatch):
+    """splitlines sees a malformed quoted path the LF-only hunk parser ignores."""
+    from code_forge import git as git_module
+    from code_forge import verify
+
+    git(tmp_path, "init", "-q")
+    oid = _finding_blob(tmp_path, "first\ncontext\nnew\n")
+    # The embedded line separator in a metadata line is recognized by the
+    # enrichment header scanner, not _diff_records. The unpaired surrogate
+    # makes the quoted path invalid in the existing unquote helper.
+    malformed = 'diff --git a/invalid.py b/invalid.py\nmeta\u2028+++ "b/bad\ud800.py"\n'
+    diff = _finding_section("target.py", oid) + malformed
+    pure, _, _ = verify._diff_validation_context(diff)
+    assert pure == {"target.py": {3: "new"}}
+    context = verify._FindingDiffContext(diff)
+    original = git_module.read_diff_blob
+    reads = []
+
+    def read(blob, cwd):
+        reads.append(blob)
+        return original(blob, cwd)
+
+    monkeypatch.setattr(git_module, "read_diff_blob", read)
+    for cache in (None, context, context):
+        reads.clear()
+        with pytest.raises(UnicodeEncodeError):
+            verify.finding_excerpt_binding(
+                diff, "target.py", 3, "context\nnew", cwd=tmp_path, _diff_context=cache
+            )
+        assert reads == [oid]
+    assert context._section_offsets is None
+
+
+def test_finding_enrichment_offsets_warm_absolute_binding_keeps_all_reads(tmp_path, monkeypatch):
+    from code_forge import git as git_module
+    from code_forge import verify
+
+    left, right = tmp_path / "left", tmp_path / "right"
+    for root in (left, right):
+        root.mkdir()
+        git(root, "init", "-q")
+    root = tmp_path / "root"
+    root.symlink_to(left, target_is_directory=True)
+    target = _finding_blob(left, "first\ncontext\nnew\n")
+    other = _finding_blob(left, "first\nother context\nnew\n")
+    diff = _finding_section("target.py", target) + _finding_section("other.py", other)
+    context = verify._FindingDiffContext(diff)
+    assert context.section_offsets_for(diff, "target.py")
+    reads = []
+    original = git_module.read_diff_blob
+
+    def switch(oid, cwd):
+        reads.append(oid)
+        value = original(oid, cwd)
+        if oid == target:
+            root.unlink()
+            root.symlink_to(right, target_is_directory=True)
+        return value
+
+    monkeypatch.setattr(git_module, "read_diff_blob", switch)
+    assert (
+        verify.finding_excerpt_binding(
+            diff, str(left / "target.py"), 3, "context\nnew", cwd=root, _diff_context=context
+        )
+        is False
+    )
+    assert reads == [target, other, "0" * len(other)]
+    assert root.resolve() == right
+
+
+def test_finding_enrichment_offsets_reconstructs_whole_section_without_final_lf(tmp_path, monkeypatch):
+    from code_forge import git as git_module
+    from code_forge import verify
+
+    git(tmp_path, "init", "-q")
+    other = _finding_blob(tmp_path, "first\nother\nnew\n")
+    base = _finding_blob(tmp_path, "first\nrestored immutable context\nold\n")
+    missing = "1" * len(base)
+    diff = _finding_section("other.py", other) + _finding_section("target.py", missing, base).rstrip(
+        "\n"
+    )
+    context = verify._FindingDiffContext(diff)
+    reads = []
+    sections = []
+    original_read = git_module.read_diff_blob
+    original_reconstruct = verify._reconstruct_post_image
+
+    def read(oid, cwd):
+        reads.append(oid)
+        return original_read(oid, cwd)
+
+    def reconstruct(text, section):
+        sections.append(section)
+        return original_reconstruct(text, section)
+
+    monkeypatch.setattr(git_module, "read_diff_blob", read)
+    monkeypatch.setattr(verify, "_reconstruct_post_image", reconstruct)
+    for cache in (None, context):
+        assert (
+            verify.finding_excerpt_binding(
+                diff,
+                "target.py",
+                3,
+                "restored immutable context\nnew",
+                cwd=tmp_path,
+                _diff_context=cache,
+            )
+            is True
+        )
+    assert reads == [missing, base] * 2
+    assert (
+        sections
+        == [_finding_section("target.py", missing, base).removeprefix("diff --git ").rstrip("\n")] * 2
+    )
+
+
+def test_finding_enrichment_offsets_concurrent_once_with_fresh_blob_reads(tmp_path, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Barrier, Lock
+
+    from code_forge import git as git_module
+    from code_forge import verify
+
+    git(tmp_path, "init", "-q")
+    target = _finding_blob(tmp_path, "first\ncontext\nnew\n")
+    other = _finding_blob(tmp_path, "first\nother context\nnew\n")
+    diff = _finding_section("target.py", target) + _finding_section("other.py", other)
+    context = verify._FindingDiffContext(diff)
+    original = verify._enrichment_section_offsets
+    real_read = git_module.read_diff_blob
+    calls = []
+    reads = []
+    lock = Lock()
+    barrier = Barrier(4)
+
+    def build(text):
+        with lock:
+            calls.append(text)
+        return original(text)
+
+    def read(oid, cwd):
+        with lock:
+            reads.append(oid)
+        return real_read(oid, cwd)
+
+    def bind(_):
+        barrier.wait(timeout=5)
+        return verify.finding_excerpt_binding(
+            diff, "target.py", 3, "context\nnew", cwd=tmp_path, _diff_context=context
+        )
+
+    monkeypatch.setattr(verify, "_enrichment_section_offsets", build)
+    monkeypatch.setattr(git_module, "read_diff_blob", read)
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        assert list(pool.map(bind, range(4))) == [True] * 4
+    assert calls == [diff] and reads == [target] * 4
+    # An immutable offset map cannot retain an earlier successful source.
+    (tmp_path / ".git" / "objects" / target[:2] / target[2:]).unlink()
+    assert (
+        verify.finding_excerpt_binding(
+            diff, "target.py", 3, "context\nnew", cwd=tmp_path, _diff_context=context
+        )
+        is False
+    )
+    assert reads == [target] * 5 + ["0" * len(target)]
+    assert calls == [diff]
