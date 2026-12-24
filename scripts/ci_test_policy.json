@@ -390,6 +390,7 @@
     "tests/test_r7_local_menu.py": 30.0,
     "tests/test_r7_local_role_groups.py": 12.0,
     "tests/test_r7_local_sem.py": 3.0,
+    "tests/test_r7_postsettlement.py": 0.2,
     "tests/test_raw_l1_rejections.py": 2.554,
     "tests/test_realpath_ledger.py": 0.072,
     "tests/test_receipt.py": 0.197,
