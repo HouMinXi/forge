@@ -1618,6 +1618,41 @@ def _diff_validation_context(
     return post_image, hunk_map, exempt_files
 
 
+def _enrichment_section_path(header: str) -> str | None:
+    """Select the same raw path the Git enrichment uses, not a parsed hunk key."""
+    for raw in header.splitlines():
+        path = path_from_plus_header(raw)
+        if path is not None:
+            return path
+    return None
+
+
+def _enrichment_section_offsets(diff_text: str) -> Mapping[str, tuple[tuple[int, int], ...]]:
+    """Index exact re.split section boundaries without retaining the section strings."""
+    parts: dict[str, list[tuple[int, int]]] = {}
+
+    def add(start: int, end: int) -> None:
+        header_end = diff_text.find("\n@@", start, end)
+        header = diff_text[start : header_end if header_end != -1 else end]
+        path = _enrichment_section_path(header)
+        if path is not None:
+            parts.setdefault(path, []).append((start, end))
+
+    # Match the original multiline re.split delimiter exactly, including
+    # preamble omission and section order. Header recognition has its own
+    # contract; retain even sections without an index for the enricher to
+    # reject as before. No normalized paths or mutable source state.
+    matches = iter(re.finditer(r"(?m)^diff --git ", diff_text))
+    first = next(matches, None)
+    if first is not None:
+        start = first.end()
+        for match in matches:
+            add(start, match.start())
+            start = match.end()
+        add(start, len(diff_text))
+    return MappingProxyType({path: tuple(offsets) for path, offsets in parts.items()})
+
+
 def _enrich_diff_validation_context(
     diff_text: str,
     cwd: Path,
@@ -1625,6 +1660,7 @@ def _enrich_diff_validation_context(
     hunk_map: dict[str, list[dict]],
     *,
     only_file: str | None = None,
+    _section_offsets: tuple[tuple[int, int], ...] | None = None,
 ) -> None:
     """Extend the parsed hunks with fresh, matching Git blob context.
 
@@ -1635,13 +1671,14 @@ def _enrich_diff_validation_context(
     """
     from .git import read_diff_blob
 
-    for section in re.split(r"(?m)^diff --git ", diff_text)[1:]:
+    sections = (
+        re.split(r"(?m)^diff --git ", diff_text)[1:]
+        if _section_offsets is None
+        else (diff_text[start:end] for start, end in _section_offsets)
+    )
+    for section in sections:
         header, _, _body = section.partition("\n@@")
-        plus = None
-        for raw in header.splitlines():
-            plus = path_from_plus_header(raw)
-            if plus is not None:
-                break
+        plus = _enrichment_section_path(header)
         index = re.search(r"(?m)^index ([0-9a-f]+)\.\.([0-9a-f]+)(?:[ \t\r]|$)", header)
         if plus is None or index is None or (only_file is not None and plus != only_file):
             continue
@@ -1739,6 +1776,7 @@ class _FindingDiffContext:
         self._diff_text = diff_text
         self._lock = threading.Lock()
         self._index: _FindingDiffIndex | None = None
+        self._section_offsets: Mapping[str, tuple[tuple[int, int], ...]] | None = None
 
     def index_for(self, diff_text) -> _FindingDiffIndex | None:
         # Exact builtin string and object identity: do not cache another
@@ -1756,6 +1794,21 @@ class _FindingDiffContext:
                     ),
                 )
             return self._index
+
+    def section_offsets_for(self, diff_text, raw_path: str) -> tuple[tuple[int, int], ...] | None:
+        if type(diff_text) is not str or diff_text is not self._diff_text:
+            return None
+        with self._lock:
+            if self._section_offsets is None:
+                try:
+                    self._section_offsets = _enrichment_section_offsets(diff_text)
+                except UnicodeError:
+                    # The header scanner can encounter a malformed quoted
+                    # path the LF-only hunk parser did not recognize. Fall
+                    # back to the original sequential scan so any earlier
+                    # selected blob reads and the error occur in order.
+                    return None
+            return self._section_offsets.get(raw_path, ())
 
 
 def finding_excerpt_binding(diff_text, file, line, excerpt, *, cwd=None, _diff_context=None):
@@ -1819,7 +1872,10 @@ def finding_excerpt_binding(diff_text, file, line, excerpt, *, cwd=None, _diff_c
         post_image = {raw_path: dict(frozen.post_image[raw_path])}
         hunk_map = {raw_path: [{"start": a, "end": b} for a, b in frozen.hunks[raw_path]]}
     if cwd is not None and not absolute_path:
-        _enrich_diff_validation_context(diff_text, cwd, post_image, hunk_map, only_file=raw_path)
+        offsets = _diff_context.section_offsets_for(diff_text, raw_path) if frozen is not None else None
+        _enrich_diff_validation_context(
+            diff_text, cwd, post_image, hunk_map, only_file=raw_path, _section_offsets=offsets
+        )
     source = post_image[raw_path]
     if not source:
         return False
