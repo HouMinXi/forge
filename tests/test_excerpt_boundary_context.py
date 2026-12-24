@@ -1369,3 +1369,150 @@ def test_adjudication_diff_index_is_batch_local_and_cross_repo_falls_back(tmp_pa
         assert sum(text is different for text in calls) == 1
         assert len(calls) == 3
         calls.clear()
+
+
+@pytest.mark.parametrize(
+    "scenario",
+    ["deleted-file", "deleted-lines", "emptied-file", "mode-only", "rename-only", "mixed"],
+)
+def test_finding_diff_index_preserves_empty_postimage_and_metadata(tmp_path, monkeypatch, scenario):
+    """Use actual Git -U0 frames, including empty target spans and metadata."""
+    from code_forge import git as git_module
+    from code_forge import verify
+
+    git(tmp_path, "init", "-q")
+    git(tmp_path, "config", "user.name", "Test")
+    git(tmp_path, "config", "user.email", "test@example.invalid")
+    git(tmp_path, "config", "commit.gpgsign", "false")
+    git(tmp_path, "config", "core.filemode", "true")
+    originals = {
+        "deleted.py": "deleted entire file\n",
+        "reduced.py": "survives before\nremove lone line\nsurvives after\n",
+        "empty.py": "clear all contents\n",
+        "mode.py": "unchanged executable content\n",
+        "rename_old.py": "rename only unique content\n",
+        "normal.py": (
+            "normal before\nold value\nintervening stable\nremoved lone\n"
+            "unchanged mid\nold tail\nnormal after\n"
+        ),
+    }
+    for path, content in originals.items():
+        (tmp_path / path).write_text(content)
+    git(tmp_path, "add", ".")
+    git(tmp_path, "-c", "core.hooksPath=/dev/null", "commit", "-qm", "base")
+
+    cases = []
+    mixed = scenario == "mixed"
+    if mixed or scenario == "deleted-file":
+        (tmp_path / "deleted.py").unlink()
+        cases.append(("deleted.py", 1, "deleted entire file", False if mixed else None, []))
+    if mixed or scenario == "deleted-lines":
+        (tmp_path / "reduced.py").write_text("survives before\nsurvives after\n")
+        cases.extend(
+            [
+                ("reduced.py", 1, "survives before", False, []),
+                ("reduced.py", 0, "remove lone line", False, []),
+            ]
+        )
+    if mixed or scenario == "emptied-file":
+        (tmp_path / "empty.py").write_text("")
+        cases.append(("empty.py", 1, "clear all contents", False, []))
+    if mixed or scenario == "rename-only":
+        git(tmp_path, "mv", "rename_old.py", "rename_new.py")
+        cases.extend(
+            [
+                ("rename_old.py", 1, "rename only unique content", False if mixed else None, []),
+                ("rename_new.py", 1, "rename only unique content", False if mixed else None, []),
+            ]
+        )
+    if mixed:
+        (tmp_path / "normal.py").write_text(
+            "normal before\nnew value\nintervening stable\nunchanged mid\nnew tail\nnormal after\n"
+        )
+    git(tmp_path, "add", "-A")
+    if mixed or scenario == "mode-only":
+        # Stage the mode directly, without relying on the host filesystem's
+        # executable-bit support or changing the file's bytes.
+        git(tmp_path, "update-index", "--chmod=+x", "mode.py")
+        cases.append(("mode.py", 1, "unchanged executable content", False if mixed else None, []))
+    diff = git(tmp_path, "diff", "--cached", "--full-index", "--find-renames", "-U0")
+    assert diff
+    if mixed or scenario == "deleted-file":
+        assert "+++ /dev/null" in diff
+    if mixed or scenario == "mode-only":
+        assert "old mode 100644\nnew mode 100755" in diff
+    if mixed or scenario == "rename-only":
+        assert "similarity index 100%" in diff
+        assert "rename from rename_old.py\nrename to rename_new.py" in diff
+
+    pure_post, pure_hunks, pure_exempt = verify._diff_validation_context(diff)
+    expected_empty = set()
+    if mixed or scenario == "deleted-lines":
+        expected_empty.add("reduced.py")
+        assert pure_post["reduced.py"] == {}
+        assert pure_hunks["reduced.py"] == [{"start": 1, "end": 0}]
+    if mixed or scenario == "emptied-file":
+        expected_empty.add("empty.py")
+        assert pure_post["empty.py"] == {}
+        assert pure_hunks["empty.py"] == [{"start": 0, "end": -1}]
+    assert set(pure_exempt) == expected_empty
+    assert pure_post.keys() == pure_hunks.keys()
+    if mixed:
+        normal_oid = git(tmp_path, "rev-parse", ":normal.py").strip()
+        assert pure_post["normal.py"] == {2: "new value", 5: "new tail"}
+        assert pure_hunks["normal.py"] == [
+            {"start": 2, "end": 2},
+            {"start": 3, "end": 2},
+            {"start": 5, "end": 5},
+        ]
+        cases.extend(
+            [
+                ("normal.py", 2, "normal before\nnew value", True, [normal_oid]),
+                ("normal.py", 3, "intervening stable", True, [normal_oid]),
+                ("normal.py", 0, "intervening stable", False, [normal_oid]),
+                ("normal.py", 0, "new value\nintervening stable", True, [normal_oid]),
+                ("normal.py", 5, "new tail", True, [normal_oid]),
+                ("normal.py", 5, "old tail", False, [normal_oid]),
+            ]
+        )
+    else:
+        assert set(pure_post) == expected_empty
+
+    original_read = git_module.read_diff_blob
+    original_parse = verify._diff_validation_context
+    reads = []
+    parses = []
+
+    def read(oid, cwd):
+        reads.append(oid)
+        return original_read(oid, cwd)
+
+    def parse(text, **kwargs):
+        parses.append(text)
+        return original_parse(text, **kwargs)
+
+    monkeypatch.setattr(git_module, "read_diff_blob", read)
+    monkeypatch.setattr(verify, "_diff_validation_context", parse)
+    context = verify._FindingDiffContext(diff)
+    control = []
+    indexed = []
+    for path, line, quote, expected, expected_reads in cases:
+        reads.clear()
+        result = verify.finding_excerpt_binding(diff, path, line, quote, cwd=tmp_path)
+        assert result is expected and reads == expected_reads
+        control.append((result, tuple(reads)))
+
+        reads.clear()
+        result = verify.finding_excerpt_binding(
+            diff, path, line, quote, cwd=tmp_path, _diff_context=context
+        )
+        assert result is expected and reads == expected_reads
+        indexed.append((result, tuple(reads)))
+    assert control == indexed
+    # One real parse per control plus one for the shared exact diff object.
+    assert parses == [diff] * (len(cases) + 1)
+    frozen = context.index_for(diff)
+    assert frozen.post_image == pure_post
+    assert frozen.hunks == {
+        file: tuple((span["start"], span["end"]) for span in spans) for file, spans in pure_hunks.items()
+    }
