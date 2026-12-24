@@ -9,6 +9,7 @@ from __future__ import annotations
 from collections.abc import Callable
 from dataclasses import dataclass, replace
 from io import StringIO
+from threading import Lock
 from typing import Optional, TYPE_CHECKING
 
 import unidiff
@@ -108,7 +109,28 @@ def _readers_for_file(rows, path: str) -> str:
     return "\n".join(lines) + "\n" if lines else ""
 
 
-def _other_changed_files(diff_text: Optional[str], anchored: str) -> list[str]:
+class _ChangedFileContext:
+    """Lazy, immutable ordered path projection for one falsifier's original diff."""
+
+    def __init__(self, diff_text: str):
+        self._diff_text = diff_text
+        self._lock = Lock()
+        self._paths: tuple[str, ...] | None = None
+
+    def paths_for(self, diff_text: str) -> tuple[str, ...] | None:
+        if type(diff_text) is not str or diff_text is not self._diff_text:
+            return None
+        from .diff import changed_files_in_order
+
+        with self._lock:
+            if self._paths is None:
+                self._paths = tuple(changed_files_in_order(diff_text))
+            return self._paths
+
+
+def _other_changed_files(
+    diff_text: Optional[str], anchored: str, *, _context: _ChangedFileContext | None = None
+) -> list[str]:
     """Files the same diff changes besides the one the finding names.
 
     The judge only sees hunks for the anchored file. Without even the names
@@ -119,7 +141,10 @@ def _other_changed_files(diff_text: Optional[str], anchored: str) -> list[str]:
         return []
     from .diff import changed_files_in_order
 
-    return [path for path in changed_files_in_order(diff_text) if path != anchored]
+    paths = _context.paths_for(diff_text) if _context is not None else None
+    if paths is None:
+        paths = changed_files_in_order(diff_text)
+    return [path for path in paths if path != anchored]
 
 
 def _clip_diff_line(text: str) -> str:
@@ -268,6 +293,12 @@ class RealFalsifier(Falsifier):
         # described the upstream fix as a defect. None keeps the old
         # prompt byte-for-byte so that number can be re-run.
         self._diff_text = diff_text
+        # The ordered changed-file names are a pure projection. Falsification
+        # still selects and annotates its own raw hunks every time; no live
+        # source, anchor, rendered prompt or verdict is shared.
+        self._changed_file_context = (
+            _ChangedFileContext(diff_text) if type(diff_text) is str and diff_text else None
+        )
 
     def _effective_backend(self) -> Optional[BackendConfig]:
         be = self._backend
@@ -311,7 +342,7 @@ class RealFalsifier(Falsifier):
         hunks = _diff_for_file(self._diff_text, finding.file, finding.line_range)
         if hunks:
             prompt += _DIFF_SECTION + hunks
-        others = _other_changed_files(self._diff_text, finding.file)
+        others = _other_changed_files(self._diff_text, finding.file, _context=self._changed_file_context)
         if others:
             listing = "\n".join(others)
             prompt += (
