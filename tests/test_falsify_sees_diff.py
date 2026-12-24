@@ -481,3 +481,261 @@ def test_dispatch_subagent_does_not_reference_an_undefined_args():
         [sys.executable, "-m", "pyflakes", "src/code_forge/cli.py"], capture_output=True, text=True
     )
     assert "undefined name 'args'" not in r.stdout, r.stdout
+
+
+def test_repeated_falsifier_names_reuse_preserves_file_specific_hunks():
+    from code_forge import diff
+
+    findings = [
+        _finding("sphinx/domains/std.py"),
+        _finding("other/file.py", (1, 1)),
+        _finding("absent.py", (1, 1)),
+    ]
+    expected = [_capture(RealFalsifier(diff_text=DIFF), f) for f in findings]
+    falsifier = RealFalsifier(diff_text=DIFF)
+
+    with patch.object(diff, "changed_files_in_order", wraps=diff.changed_files_in_order) as names:
+        actual = [_capture(falsifier, f) for f in findings]
+        assert names.call_count == 1
+    assert actual == expected
+    assert "SECRET_OTHER_FILE_LINE" not in actual[0]
+    assert "SECRET_OTHER_FILE_LINE" in actual[1]
+    assert "## Diff" not in actual[2]
+
+
+def test_falsifier_names_reuse_is_instance_and_exact_diff_identity_bound():
+    from code_forge import diff
+
+    same_value = "".join((DIFF[:1], DIFF[1:]))
+    assert same_value == DIFF and same_value is not DIFF
+    changed = DIFF.replace("other/file.py", "different/file.py")
+    falsifier = RealFalsifier(diff_text=DIFF)
+    with patch.object(diff, "changed_files_in_order", wraps=diff.changed_files_in_order) as names:
+        original = _capture(falsifier, _finding())
+        assert names.call_count == 1
+        falsifier._diff_text = same_value
+        assert _capture(falsifier, _finding()) == original
+        assert names.call_count == 2
+        falsifier._diff_text = changed
+        assert "different/file.py" in _capture(falsifier, _finding())
+        assert names.call_count == 3
+        falsifier._diff_text = DIFF
+        assert _capture(falsifier, _finding()) == original
+        assert names.call_count == 3
+        assert _capture(RealFalsifier(diff_text=DIFF), _finding()) == original
+        assert names.call_count == 4
+
+
+def test_falsifier_names_reuse_preserves_malformed_and_metadata_path_contracts():
+    from code_forge import diff
+
+    # A traditional sibling belongs in the ordered names but not in the
+    # Git-frame hunk projection. Repeat the anchored Git frame as well.
+    mixed = (
+        "--- a/plain.py\n+++ b/plain.py\n@@ -1 +1 @@\n-old\n+new\n"
+        "diff --git a/mode.py b/mode.py\nold mode 100644\nnew mode 100755\n" + DIFF + DIFF
+    )
+    malformed = mixed.replace("@@ -305,3 +305,3 @@", "@@ -305,30 +305,3 @@")
+    for packet in (mixed, malformed, mixed.replace("\n", "\r\n")):
+        findings = [_finding("plain.py"), _finding("mode.py"), _finding()]
+        expected = [_capture(RealFalsifier(diff_text=packet), f) for f in findings]
+        falsifier = RealFalsifier(diff_text=packet)
+        with patch.object(diff, "changed_files_in_order", wraps=diff.changed_files_in_order) as names:
+            assert [_capture(falsifier, f) for f in findings] == expected
+            assert names.call_count == 1
+
+
+def test_falsifier_names_reuse_is_synchronized_across_workers():
+    import threading
+    from concurrent.futures import ThreadPoolExecutor
+
+    from code_forge import diff
+
+    findings = [_finding("sphinx/domains/std.py"), _finding("other/file.py", (1, 1))] * 4
+    expected = [_capture(RealFalsifier(diff_text=DIFF), f) for f in findings]
+    falsifier = RealFalsifier(diff_text=DIFF)
+    barrier = threading.Barrier(len(findings))
+    actual = {}
+    call_count = 0
+    real_names = diff.changed_files_in_order
+    lock = threading.Lock()
+
+    def counted_names(packet):
+        nonlocal call_count
+        with lock:
+            call_count += 1
+        return real_names(packet)
+
+    def fake(prompt, **kw):
+        with lock:
+            actual[threading.get_ident()] = prompt
+        return SimpleNamespace(content={"verdict": "DISMISSED", "reasoning": "r"})
+
+    def invoke(finding):
+        barrier.wait(timeout=5)
+        assert falsifier.falsify(finding) is Disposition.DISMISSED
+        return actual[threading.get_ident()]
+
+    with (
+        patch.object(diff, "changed_files_in_order", side_effect=counted_names),
+        patch("code_forge.falsify_real.llm_invoke", side_effect=fake),
+        ThreadPoolExecutor(max_workers=len(findings)) as pool,
+    ):
+        assert list(pool.map(invoke, findings)) == expected
+    assert call_count == 1
+
+
+def test_falsifier_names_reuse_keeps_failed_parse_unstored():
+    from code_forge import diff
+
+    falsifier = RealFalsifier(diff_text=DIFF)
+    original = diff.changed_files_in_order
+    with patch.object(diff, "changed_files_in_order", side_effect=RuntimeError("parse interrupted")):
+        with pytest.raises(RuntimeError, match="parse interrupted"):
+            _capture(falsifier, _finding())
+    with patch.object(diff, "changed_files_in_order", wraps=original) as names:
+        prompt = _capture(falsifier, _finding())
+        assert _capture(falsifier, _finding()) == prompt
+        assert names.call_count == 1
+
+
+def test_falsifier_names_reuse_caches_empty_projection_across_workers():
+    import threading
+    from concurrent.futures import ThreadPoolExecutor
+
+    from code_forge import diff
+
+    packet = "nonempty but no diff frames\n"
+    assert packet and tuple(diff.changed_files_in_order(packet)) == ()
+    expected = _capture(RealFalsifier(), _finding())
+    falsifier = RealFalsifier(diff_text=packet)
+    barrier = threading.Barrier(8)
+    seen = []
+    seen_lock = threading.Lock()
+
+    def fake(prompt, **kw):
+        with seen_lock:
+            seen.append(prompt)
+        return SimpleNamespace(content={"verdict": "DISMISSED", "reasoning": "r"})
+
+    def invoke(_):
+        barrier.wait(timeout=10)
+        return falsifier.falsify(_finding())
+
+    with (
+        patch.object(diff, "changed_files_in_order", wraps=diff.changed_files_in_order) as names,
+        patch("code_forge.falsify_real.llm_invoke", side_effect=fake),
+        ThreadPoolExecutor(max_workers=8) as pool,
+    ):
+        assert list(pool.map(invoke, range(8))) == [Disposition.DISMISSED] * 8
+    assert names.call_count == 1
+    assert seen == [expected] * 8
+    assert all("## Other files changed" not in prompt for prompt in seen)
+
+
+def test_falsifier_names_reuse_preserves_quoted_raw_spelling_and_repeated_sections():
+    from code_forge import diff
+
+    def frame(a, b, marker):
+        return f"diff --git {a} {b}\n--- {a}\n+++ {b}\n@@ -1 +1 @@\n-OLD_{marker}\n+NEW_{marker}\n"
+
+    quoted = frame(r'"a/quoted\040name.py"', r'"b/quoted\040name.py"', "QUOTED")
+    raw = frame("a/café.py", "b/café.py", "RAW")
+    decomposed = frame("a/cafe\u0301.py", "b/cafe\u0301.py", "DECOMPOSED")
+    repeated = frame(r'"a/caf\303\251.py"', r'"b/caf\303\251.py"', "REPEATED")
+    packet = quoted + raw + decomposed + repeated + quoted
+    paths = ["quoted name.py", "café.py", "cafe\u0301.py"]
+    assert diff.changed_files_in_order(packet) == paths
+    uncached = RealFalsifier(diff_text=packet)
+    uncached._changed_file_context = None
+    reused = RealFalsifier(diff_text=packet)
+    findings = [_finding(path, (1, 1)) for path in paths] * 2
+
+    with patch.object(diff, "changed_files_in_order", wraps=diff.changed_files_in_order) as names:
+        expected = [_capture(uncached, f) for f in findings]
+        assert names.call_count == len(findings)
+        actual = [_capture(reused, f) for f in findings]
+        assert names.call_count == len(findings) + 1
+    assert actual == expected
+
+    for finding, prompt in zip(findings, actual, strict=True):
+        hunks, siblings = prompt.split("## Other files changed in the same diff\n")
+        assert siblings.split("their contents are not shown.\n", 1)[1].splitlines() == [
+            path for path in paths if path != finding.file
+        ]
+        expected_markers = {
+            "quoted name.py": ["QUOTED", "QUOTED"],
+            "café.py": ["RAW", "REPEATED"],
+            "cafe\u0301.py": ["DECOMPOSED"],
+        }
+        assert [
+            line.partition("+NEW_")[2] for line in hunks.splitlines() if "+NEW_" in line
+        ] == expected_markers[finding.file]
+
+
+def test_falsifier_names_reuse_rebuilds_after_first_worker_parse_failure():
+    import threading
+    from concurrent.futures import ThreadPoolExecutor
+
+    from code_forge import diff
+
+    falsifier = RealFalsifier(diff_text=DIFF)
+    context = falsifier._changed_file_context
+    assert context is not None
+    real_lock = context._lock
+    parser_entered = threading.Event()
+    waiter_at_lock = threading.Event()
+    attempts = 0
+    successes = 0
+    real_parser = diff.changed_files_in_order
+    expected = _capture(RealFalsifier(diff_text=DIFF), _finding())
+    seen = []
+    seen_lock = threading.Lock()
+
+    class ObservedLock:
+        def __enter__(self):
+            if parser_entered.is_set():
+                waiter_at_lock.set()
+            return real_lock.__enter__()
+
+        def __exit__(self, *args):
+            return real_lock.__exit__(*args)
+
+    context._lock = ObservedLock()
+
+    def parse(packet):
+        nonlocal attempts, successes
+        attempts += 1
+        assert packet is DIFF
+        if attempts == 1:
+            parser_entered.set()
+            assert waiter_at_lock.wait(timeout=10)
+            assert context._paths is None
+            raise RuntimeError("first concurrent parse interrupted")
+        result = real_parser(packet)
+        assert context._paths is None
+        successes += 1
+        return result
+
+    def fake(prompt, **kw):
+        with seen_lock:
+            seen.append(prompt)
+        return SimpleNamespace(content={"verdict": "DISMISSED", "reasoning": "r"})
+
+    with (
+        patch.object(diff, "changed_files_in_order", side_effect=parse),
+        patch("code_forge.falsify_real.llm_invoke", side_effect=fake),
+        ThreadPoolExecutor(max_workers=8) as pool,
+    ):
+        failed = pool.submit(falsifier.falsify, _finding())
+        assert parser_entered.wait(timeout=10)
+        waiters = [pool.submit(falsifier.falsify, _finding()) for _ in range(7)]
+        with pytest.raises(RuntimeError, match="first concurrent parse interrupted"):
+            failed.result(timeout=10)
+        assert [f.result(timeout=10) for f in waiters] == [Disposition.DISMISSED] * 7
+        assert falsifier.falsify(_finding()) is Disposition.DISMISSED
+
+    assert waiter_at_lock.is_set()
+    assert attempts == 2 and successes == 1
+    assert context._paths == tuple(real_parser(DIFF))
+    assert seen == [expected] * 8
