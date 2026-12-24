@@ -64,8 +64,10 @@ def adjudicate_candidates(
     # backend config; llm_invoke's API path keeps no shared state);
     # every write to shared diagnostic lists goes under _lock.
     _lock = threading.Lock()
+    finding_diff_context = None
 
     def _one(item):
+        nonlocal finding_diff_context
         i, f, audit_scope = item
         if f.id in context_blocked_ids:
             return f
@@ -85,7 +87,7 @@ def adjudicate_candidates(
                     f, **({"host_audit": audit_scope} if audit_scope is not None else {})
                 )
             )
-            from .verify import bound_excerpt_disposition, finding_excerpt_binding
+            from .verify import _FindingDiffContext, bound_excerpt_disposition, finding_excerpt_binding
 
             f.disposition = bound_excerpt_disposition(
                 returned,
@@ -101,12 +103,19 @@ def adjudicate_candidates(
                     if owned is not None:
                         diff_text, local_path, owned_root = owned
                         root = owned_root or cwd
+                diff_context = None
+                if total > 1 and type(diff_text) is str and diff_text is review_diff:
+                    with _lock:
+                        if finding_diff_context is None:
+                            finding_diff_context = _FindingDiffContext(diff_text)
+                        diff_context = finding_diff_context
                 bound = finding_excerpt_binding(
                     diff_text,
                     local_path,
                     f.line_range[0] if f.line_range else 0,
                     f.excerpt,
                     cwd=root,
+                    _diff_context=diff_context,
                 )
                 if bound is False:
                     f.disposition = Disposition.UNCERTAIN
