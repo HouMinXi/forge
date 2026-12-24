@@ -242,27 +242,51 @@ class ReviewInput:
             for exc in reply["code_excerpts"]:
                 if exc["file"] != path:
                     continue
+                if (
+                    _literal_slice(
+                        lines, part["patch_line"], exc["start_line"], exc["end_line"], exc["content"]
+                    )
+                    is None
+                ):
+                    raise ValueError("wrong literal patch quote")
                 start = exc["start_line"] - part["patch_line"]
                 end = exc["end_line"] - part["patch_line"] + 1
-                content = exc["content"]
-                values = excerpt_lines(content) if isinstance(content, str) else content
-                if not 0 <= start < end <= len(lines) or values != lines[start:end]:
-                    raise ValueError("wrong literal patch quote")
                 quoted.update(range(start, end))
             for kind, begin, end in _segments(part, lines):
                 if kind == "header":
                     if not quoted.issuperset(range(begin, end)):
                         raise ValueError("missing operation header")
                     continue
-                body = range(begin + 1, end)
-                added = [n for n in body if lines[n].startswith("+")]
-                removed = [n for n in body if lines[n].startswith("-")]
+                body, added, removed = _hunk_parts(lines, begin, end)
                 if (
                     (added and not quoted.intersection(added))
                     or (removed and not quoted.intersection(removed))
                     or (not added and not removed and not quoted.intersection(body))
                 ):
                     raise ValueError("missing patch fragment witness")
+
+
+def _literal_values(content):
+    return excerpt_lines(content) if isinstance(content, str) else content
+
+
+def _literal_slice(lines, base, start, end, content):
+    values = _literal_values(content)
+    if not isinstance(values, list):
+        return None
+    begin, finish = start - base, end - base + 1
+    if not 0 <= begin < finish <= len(lines) or values != lines[begin:finish]:
+        return None
+    return values
+
+
+def _hunk_parts(lines, begin, end):
+    body = range(begin + 1, end)
+    return (
+        body,
+        [n for n in body if lines[n].startswith("+")],
+        [n for n in body if lines[n].startswith("-")],
+    )
 
 
 def _segments(part, lines):
@@ -286,16 +310,14 @@ def _segments(part, lines):
 
 
 def _witness_need(lines, begin, end):
-    body = lines[begin + 1 : end]
-    added = any(line.startswith("+") for line in body)
-    removed = any(line.startswith("-") for line in body)
+    body, added, removed = _hunk_parts(lines, begin, end)
     if added and removed:
         return "one + line and one - line"
     if added:
         return "one + line"
     if removed:
         return "one - line"
-    if body and all(line.startswith("\\") for line in body):
+    if body and all(lines[n].startswith("\\") for n in body):
         return "the no-newline marker"
     return "one context line"
 
@@ -305,39 +327,36 @@ def normalize_patch_excerpts(reply, patches):
     if not patches or not isinstance(reply, dict):
         return
     excerpts = reply.get("code_excerpts")
-    if not isinstance(excerpts, list):
-        return
-    for exc in excerpts:
-        if (
-            not isinstance(exc, dict)
-            or not isinstance(exc.get("file"), str)
-            or exc["file"] not in patches
-        ):
-            continue
-        part, lines = patches[exc["file"]]
-        base = part["patch_line"]
-        content = exc.get("content")
-        values = excerpt_lines(content) if isinstance(content, str) else content
-        if not isinstance(values, list):
-            continue
-        candidates = [values]
-        if values and all(isinstance(v, str) and v.startswith("+") for v in values):
-            candidates.append([v[1:] for v in values])
-        start, end = exc.get("start_line"), exc.get("end_line")
-        ranges = [(start, end)]
-        if type(start) is int and type(end) is int:
-            ranges.append((start + base - 1, end + base - 1))
-        matched = False
-        for candidate_start, candidate_end in ranges:
-            if matched:
-                break
-            if type(candidate_start) is not int or type(candidate_end) is not int:
+    if isinstance(excerpts, list):
+        for exc in excerpts:
+            if (
+                not isinstance(exc, dict)
+                or not isinstance(exc.get("file"), str)
+                or exc["file"] not in patches
+            ):
                 continue
-            begin, finish = candidate_start - base, candidate_end - base + 1
-            if not 0 <= begin < finish <= len(lines):
+            part, lines = patches[exc["file"]]
+            base = part["patch_line"]
+            content = exc.get("content")
+            values = _literal_values(content)
+            if not isinstance(values, list):
                 continue
-            for candidate in candidates:
-                if candidate == lines[begin:finish]:
+            candidates = [values]
+            if values and all(isinstance(v, str) and v.startswith("+") for v in values):
+                candidates.append([v[1:] for v in values])
+            start, end = exc.get("start_line"), exc.get("end_line")
+            ranges = [(start, end)]
+            if type(start) is int and type(end) is int:
+                ranges.append((start + base - 1, end + base - 1))
+            matched = False
+            for candidate_start, candidate_end in ranges:
+                if matched:
+                    break
+                if type(candidate_start) is not int or type(candidate_end) is not int:
+                    continue
+                for candidate in candidates:
+                    if _literal_slice(lines, base, candidate_start, candidate_end, candidate) is None:
+                        continue
                     exc["start_line"], exc["end_line"] = candidate_start, candidate_end
                     if isinstance(content, str):
                         exc["content"] = "\n".join(candidate) + ("\n" if content.endswith("\n") else "")
@@ -345,6 +364,52 @@ def normalize_patch_excerpts(reply, patches):
                         exc["content"] = candidate
                     matched = True
                     break
+    findings = reply.get("findings")
+    if isinstance(findings, list):
+        for item in findings:
+            if (
+                not isinstance(item, dict)
+                or not isinstance(item.get("file"), str)
+                or item["file"] not in patches
+            ):
+                continue
+            part, lines = patches[item["file"]]
+            base = part["patch_line"]
+            excerpt = item.get("excerpt")
+            line = item.get("line")
+            if not isinstance(excerpt, str) or type(line) is not int or line < 0:
+                continue
+            values = excerpt_lines(excerpt)
+            candidates = [values]
+            if values and all(value.startswith("+") for value in values):
+                candidates.append([value[1:] for value in values])
+            if line == 0 or line >= base:
+                line_candidates = [line]
+            elif 1 <= line <= len(lines):
+                line_candidates = [line + base - 1]
+            else:
+                line_candidates = []
+            matched = False
+            for candidate_line in line_candidates:
+                if matched:
+                    break
+                starts = (
+                    range(0, len(lines) - len(values) + 1)
+                    if candidate_line == 0
+                    else [candidate_line - base - len(values) + 1]
+                )
+                for start in starts:
+                    if start < 0 or start + len(values) > len(lines):
+                        continue
+                    for candidate in candidates:
+                        if candidate != lines[start : start + len(values)]:
+                            continue
+                        item["line"] = candidate_line
+                        item["excerpt"] = "\n".join(candidate) + ("\n" if excerpt.endswith("\n") else "")
+                        matched = True
+                        break
+                    if matched:
+                        break
 
 
 def review_input(request):
