@@ -531,13 +531,15 @@ def _parse_toml(data: bytes, label: str) -> dict:
         raise MutationWorkspaceError(f"cannot parse pytest config {label}") from exc
 
 
-def _toml_table(document: dict, label: str, *, tool: bool = False) -> tuple[str, dict] | None:
+def _toml_table(
+    document: dict, label: str, *, tool: bool = False, legacy: bool = False
+) -> tuple[str, dict] | None:
     if tool:
         tool_table = document.get("tool", {})
         table = tool_table.get("pytest", {}) if isinstance(tool_table, dict) else None
         if not isinstance(table, dict):
             raise MutationWorkspaceError(f"[tool.pytest] in {label} must be a table")
-        native = {key: value for key, value in table.items() if key != "ini_options"}
+        native = {} if legacy else {key: value for key, value in table.items() if key != "ini_options"}
         ini = table.get("ini_options")
         if native and ini:
             raise MutationWorkspaceError(f"mixed [tool.pytest] tables in {label}")
@@ -561,11 +563,18 @@ def _toml_table(document: dict, label: str, *, tool: bool = False) -> tuple[str,
     return None
 
 
-def _load_pytest_config(name: str, suffix: str, data: bytes, label: str) -> tuple[str, dict] | None:
+def _load_pytest_config(
+    name: str, suffix: str, data: bytes, label: str, *, legacy: bool = False
+) -> tuple[str, dict] | None:
+    if legacy and suffix == ".toml":
+        return _toml_table(_parse_toml(data, label), label, tool=True, legacy=True)
     if name in ("pytest.toml", ".pytest.toml"):
         return _toml_table(_parse_toml(data, label), label) or ("toml", {})
     if name in ("pytest.ini", ".pytest.ini"):
-        return ("ini", _parse_ini(data, label).get("pytest", {}))
+        sections = _parse_ini(data, label)
+        if legacy and name == ".pytest.ini" and "pytest" not in sections:
+            return None
+        return ("ini", sections.get("pytest", {}))
     if name == "pyproject.toml":
         return _toml_table(_parse_toml(data, label), label, tool=True)
     if name == "tox.ini" or suffix == ".ini":
@@ -771,12 +780,12 @@ def _nested_pytest_config(root, command) -> str | None:
         os.close(root_fd)
 
 
-def _discover_pytest_config(root, pyproject, setup_cfg, command, *, frozen):
+def _discover_pytest_config(root, pyproject, setup_cfg, command, *, frozen, legacy=False):
     explicit, _ = _pytest_config_arg(command)
     names = (
         (_resolve_explicit_config(root, explicit).name,)
         if explicit is not None
-        else _PYTEST_CONFIG_NAMES
+        else (_PYTEST_CONFIG_NAMES[2:] if legacy else _PYTEST_CONFIG_NAMES)
     )
     saved = {"pyproject.toml": pyproject, "setup.cfg": setup_cfg}
     fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
@@ -796,23 +805,109 @@ def _discover_pytest_config(root, pyproject, setup_cfg, command, *, frozen):
                         raise MutationWorkspaceError("missing explicit pytest configuration") from None
                     continue
                 _, data = MutationWorkspace._read_config(fd, name)
-            result = _load_pytest_config(name, Path(name).suffix, data, name)
-            if result is not None:
-                return name, data, result
+            result = _load_pytest_config(name, Path(name).suffix, data, name, legacy=legacy)
+            if result is not None or explicit is not None:
+                return name, data, result if result is not None else ("ini", {})
         return None
     finally:
         os.close(fd)
 
 
-def _verify_pytest_config_snapshot(root, command, snapshot) -> None:
+def _verify_pytest_config_snapshot(root, command, snapshot, *, legacy=False) -> None:
     if snapshot is _UNSET:
         return
     nested = _nested_pytest_config(root, command)
     if nested is not None:
         raise MutationWorkspaceError(f"nested pytest configuration would be selected: {nested}")
-    current = _discover_pytest_config(root, None, None, command, frozen=False)
+    current = _discover_pytest_config(root, None, None, command, frozen=False, legacy=legacy)
     if (current is None) != (snapshot is None) or (current is not None and current[:2] != snapshot[:2]):
         raise MutationWorkspaceError("pytest configuration changed during baseline")
+
+
+def _pytest_config_variants(root, pyproject, setup_cfg, command):
+    """Freeze the two discovery contracts before any baseline attempt."""
+
+    def discover(*, legacy):
+        try:
+            return _discover_pytest_config(
+                root, pyproject, setup_cfg, command, frozen=True, legacy=legacy
+            )
+        except MutationWorkspaceError as exc:
+            return exc
+
+    modern = discover(legacy=False)
+    if modern is None:
+        return modern, modern
+    if not isinstance(modern, MutationWorkspaceError):
+        name, _, (mode, _) = modern
+        # Ordinary INI and legacy pyproject tables have the same precedence
+        # and interpretation in both runtimes. Avoid a second traversal.
+        if name not in ("pytest.toml", ".pytest.toml", ".pytest.ini") and mode != "toml":
+            return modern, modern
+    legacy = discover(legacy=True)
+    if isinstance(modern, MutationWorkspaceError) and isinstance(legacy, MutationWorkspaceError):
+        raise modern
+    return modern, legacy
+
+
+def _reject_environment_config_selector(env: dict[str, str]) -> None:
+    # The generated mirror must select its own pytest.ini to load the child
+    # plugin. An inherited -c would override that file again.
+    try:
+        args = shlex.split(env.get("PYTEST_ADDOPTS", ""))
+    except ValueError as exc:
+        raise MutationWorkspaceError("invalid PYTEST_ADDOPTS") from exc
+    explicit, _ = _pytest_config_arg(["pytest", *args])
+    if explicit is not None:
+        raise MutationWorkspaceError(
+            "pytest configuration from PYTEST_ADDOPTS is unsupported for mutation; use argv -c"
+        )
+
+
+def _probe_pytest_version(command, root, env) -> str | None:
+    """Query the same pytest launcher and environment, without collecting tests."""
+    start = next(i + 1 for i, token in enumerate(command) if _is_pytest_token(token))
+    try:
+        result = run_owned_command(
+            [*command[:start], "--version"],
+            cwd=root,
+            env=env,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=MUTATION_IMPORT_PROBE_TIMEOUT_S,
+            check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    if result.returncode != 0:
+        return None
+    match = re.fullmatch(r"pytest ([89]\.[0-9]+[^\s]*)", (result.stdout or "").strip())
+    return match.group(1) if match else None
+
+
+def _pytest_config_needs_version(variants) -> bool:
+    modern, legacy = variants
+    # Older pytest releases also differ on whether .pytest.ini is
+    # discovered at all. Restrict this path to the tested major families.
+    return modern != legacy or (modern is not None and modern[0] == ".pytest.ini")
+
+
+def _select_pytest_snapshot(variants, before, after):
+    modern, legacy = variants
+    if not _pytest_config_needs_version(variants):
+        return modern, False
+    if before is None or before != after:
+        raise MutationWorkspaceError(
+            "pytest runner version unavailable or changed during baseline; "
+            "cannot bind version-dependent configuration"
+        )
+    use_legacy = int(before.split(".", 1)[0]) < 9
+    snapshot = legacy if use_legacy else modern
+    if isinstance(snapshot, MutationWorkspaceError):
+        raise snapshot
+    return snapshot, use_legacy
 
 
 def _string_list(name: str, value: object, mode: str, label: str) -> list[str]:
@@ -2263,16 +2358,17 @@ def _run_mutation(
 
     _workspace.acquire()
     pytest_config_snapshot = _UNSET
+    pytest_config_variants = None
+    legacy_pytest_config = False
     if _native_exec_declaration is None and any(_is_pytest_token(arg) for arg in baseline_cmd):
         nested = _nested_pytest_config(Path(repo_root), baseline_cmd)
         if nested is not None:
             raise MutationWorkspaceError(f"nested pytest configuration would be selected: {nested}")
-        pytest_config_snapshot = _discover_pytest_config(
+        pytest_config_variants = _pytest_config_variants(
             Path(repo_root),
             _workspace.config_data.get("pyproject.toml"),
             _workspace.config_data.get("setup.cfg"),
             baseline_cmd,
-            frozen=True,
         )
 
     # Flaky guard: run the baseline 3x at the repo root.
@@ -2296,6 +2392,13 @@ def _run_mutation(
         project_bin = os.path.dirname(os.path.abspath(runner))
         if os.path.isdir(project_bin):
             run_env["PATH"] = project_bin + os.pathsep + run_env.get("PATH", "")
+
+    if pytest_config_variants is not None:
+        _reject_environment_config_selector(run_env)
+    version_sensitive = pytest_config_variants is not None and _pytest_config_needs_version(
+        pytest_config_variants
+    )
+    runner_version = None
 
     evidence_dir = None
     controlled_baseline = None
@@ -2371,6 +2474,8 @@ def _run_mutation(
             return completed
 
     try:
+        if version_sensitive:
+            runner_version = _probe_pytest_version(baseline_cmd, repo_root, run_env)
         status, guard_findings, guard_infra = _run_baseline_guard(
             baseline_cmd,
             run_env,
@@ -2392,6 +2497,8 @@ def _run_mutation(
                 from code_forge._mutation_legacy_controlled import controlled_environment
 
                 controlled_baseline["env"] = controlled_environment(run_env)
+            if version_sensitive:
+                runner_version = _probe_pytest_version(baseline_cmd, repo_root, run_env)
             status, guard_findings, guard_infra = _run_baseline_guard(
                 baseline_cmd,
                 run_env,
@@ -2422,6 +2529,13 @@ def _run_mutation(
         error = _process_error(f"baseline guard returned an unknown status: {status}")
         return _with_other([error], [error.description])
     baseline_proven = status == "passed"
+    if pytest_config_variants is not None:
+        current_version = (
+            _probe_pytest_version(baseline_cmd, repo_root, run_env) if version_sensitive else None
+        )
+        pytest_config_snapshot, legacy_pytest_config = _select_pytest_snapshot(
+            pytest_config_variants, runner_version, current_version
+        )
 
     # Resolve the mutmut invocation from the baseline environment. mutmut
     # must share the interpreter with the project test deps (it drives
@@ -2499,7 +2613,9 @@ def _run_mutation(
     cleanup_complete = True
     try:
         if _native_exec_declaration is None:
-            _verify_pytest_config_snapshot(Path(repo_root), baseline_cmd, pytest_config_snapshot)
+            _verify_pytest_config_snapshot(
+                Path(repo_root), baseline_cmd, pytest_config_snapshot, legacy=legacy_pytest_config
+            )
         _workspace.prepare()
         # mutmut renamed the key in 3.4: source_paths replaced paths_to_mutate.
         # 3.3 does not recognise the new name and falls back to guessing the

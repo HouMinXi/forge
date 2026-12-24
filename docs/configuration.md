@@ -57,8 +57,18 @@ scripts/forge-provider.py trust  # audit every gate.yaml on the host
 
 For an ordinary pytest baseline, the mutation mirror uses the project's
 root configuration. An explicit `-c` or `--config-file` must name a regular
-file in that directory. Otherwise discovery checks `pytest.toml`, `.pytest.toml`,
+file in that directory. Pytest 9 discovery checks `pytest.toml`, `.pytest.toml`,
 `pytest.ini`, `.pytest.ini`, `pyproject.toml`, `tox.ini`, then `setup.cfg`.
+Pytest 8 runners ignore implicit standalone TOML configs and native
+`[tool.pytest]` settings. When those discovery contracts differ, Forge freezes
+both candidates and checks the project runner's version before and after the
+successful baseline (including a stripped-virtualenv retry). Version-sensitive
+discovery supports pytest 8 and 9; unavailable, unsupported or changed versions
+refuse measurement rather than guessing a mirror config. The same check
+protects implicit `.pytest.ini` discovery, which changed in older releases.
+Ordinary shared INI-style configurations need no version probe.
+Config selectors in inherited `PYTEST_ADDOPTS` are refused; put `-c` on the
+trusted test command instead so it cannot override the generated mirror INI.
 The Forge interpreter needs `iniconfig` (included with pytest) to read `.ini`
 and `.cfg` files, even if the test interpreter is separate.
 

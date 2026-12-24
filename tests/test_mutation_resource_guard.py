@@ -896,3 +896,245 @@ def test_address_space_adapter_forwards_to_the_shared_limiter(monkeypatch):
     monkeypatch.setattr(mutation_module, "limit_address_space", recorded.append)
     mutation_module._limit_address_space(1048576)
     assert recorded == [1048576]
+
+
+@pytest.mark.parametrize(
+    ("version", "expected"),
+    [("8.4.2", "tests_legacy"), ("9.2.0", "tests_modern")],
+    ids=["pytest8", "pytest9"],
+)
+def test_mutation_mirror_binds_runtime_config_precedence(tmp_path, version, expected):
+    (tmp_path / "pytest.ini").write_text("[pytest]\ntestpaths = tests_legacy\n", encoding="utf-8")
+    (tmp_path / "pytest.toml").write_text('[pytest]\ntestpaths = ["tests_modern"]\n', encoding="utf-8")
+    probes = []
+
+    def execute(argv, **kwargs):
+        if "--version" in argv:
+            probes.append(kwargs["env"]["PATH"])
+            return subprocess.CompletedProcess(argv, 0, f"pytest {version}\n", "")
+        if "run" in argv:
+            assert f"testpaths = {expected}\n" in (tmp_path / "mutants/pytest.ini").read_text()
+            write_inventory(tmp_path, "src/pkg/mod.py")
+        output = "pkg.mod.x_example__mutmut_1: killed" if "results" in argv else ""
+        return subprocess.CompletedProcess(argv, 0, output, "")
+
+    with (
+        patch("code_forge.mutation.shutil.which", return_value="/usr/bin/mutmut"),
+        patch("code_forge.mutation._resolve_mutmut_invocation", return_value=["mutmut"]),
+        patch("code_forge.mutation.run_owned_command", side_effect=execute) as run,
+    ):
+        findings, errors = run_mutation(["src/pkg/mod.py"], ["pytest"], cwd=tmp_path)
+    assert findings == errors == []
+    _run_calls(run)
+    assert len(probes) == 2
+    assert probes[0] == probes[1]
+
+
+@pytest.mark.parametrize(
+    ("version_before", "version_after", "dotini"),
+    [
+        ("pytest 8.4.2\n", "pytest 9.2.0\n", False),
+        ("pytest 8.4.2\n", "", False),
+        ("pytest 7.0.0\n", "pytest 7.0.0\n", False),
+        ("pytest 7.0.0\n", "pytest 7.0.0\n", True),
+    ],
+    ids=["changed", "unknown", "unsupported", "unsupported-dotini"],
+)
+def test_mutation_mirror_refuses_unbound_runtime_version(
+    tmp_path, version_before, version_after, dotini
+):
+    if dotini:
+        (tmp_path / ".pytest.ini").write_text("[pytest]\ntestpaths = legacy\n", encoding="utf-8")
+    else:
+        (tmp_path / "pytest.ini").write_text("[pytest]\ntestpaths = legacy\n", encoding="utf-8")
+        (tmp_path / "pytest.toml").write_text('[pytest]\ntestpaths = ["modern"]\n', encoding="utf-8")
+    versions = iter((version_before, version_after))
+
+    def execute(argv, **kwargs):
+        output = next(versions) if "--version" in argv else ""
+        assert "run" not in argv
+        return subprocess.CompletedProcess(argv, 0, output, "")
+
+    with patch("code_forge.mutation.run_owned_command", side_effect=execute):
+        findings, errors = run_mutation(["src/pkg/mod.py"], ["pytest"], cwd=tmp_path)
+    assert findings
+    assert any("cannot bind version-dependent configuration" in error for error in errors)
+    assert not (tmp_path / "mutants").exists()
+
+
+def test_mutation_mirror_uses_retry_environment_for_version_probe(tmp_path):
+    (tmp_path / "pytest.ini").write_text("[pytest]\ntestpaths = legacy\n", encoding="utf-8")
+    (tmp_path / "pytest.toml").write_text('[pytest]\ntestpaths = ["modern"]\n', encoding="utf-8")
+    probes = []
+    venv = str(tmp_path / "missing-runner")
+
+    def execute(argv, **kwargs):
+        if "--version" in argv:
+            inherited = kwargs["env"].get("VIRTUAL_ENV")
+            probes.append(inherited)
+            version = "9.2.0" if inherited else "8.4.2"
+            return subprocess.CompletedProcess(argv, 0, f"pytest {version}\n", "")
+        if "run" in argv:
+            assert "testpaths = legacy\n" in (tmp_path / "mutants/pytest.ini").read_text()
+            assert "VIRTUAL_ENV" not in kwargs["env"]
+            write_inventory(tmp_path, "src/pkg/mod.py")
+        output = "pkg.mod.x_example__mutmut_1: killed" if "results" in argv else ""
+        return subprocess.CompletedProcess(argv, 0, output, "")
+
+    with (
+        patch("code_forge.mutation.shutil.which", return_value="/usr/bin/mutmut"),
+        patch("code_forge.mutation._resolve_mutmut_invocation", return_value=["mutmut"]),
+        patch("code_forge.mutation.run_owned_command", side_effect=execute) as run,
+        patch(
+            "code_forge.mutation._run_baseline_guard",
+            side_effect=[("needs_strip_retry", [], []), ("passed", [], [])],
+        ) as guard,
+    ):
+        findings, errors = run_mutation(
+            ["src/pkg/mod.py"],
+            ["pytest"],
+            cwd=tmp_path,
+            _subprocess_env={**os.environ, "VIRTUAL_ENV": venv, "PATH": venv + "/bin:/usr/bin"},
+        )
+    assert findings == errors == []
+    assert probes == [venv, None, None]
+    assert guard.call_args_list[0].args[1]["VIRTUAL_ENV"] == venv
+    assert "VIRTUAL_ENV" not in guard.call_args_list[1].args[1]
+    _run_calls(run)
+
+
+@pytest.mark.parametrize(
+    "addopts", ["-c alternative.ini", "--config-file=alternative.ini", "-calternative.ini"]
+)
+def test_mutation_mirror_refuses_environment_config_selector(tmp_path, addopts):
+    (tmp_path / "alternative.ini").write_text("[pytest]\ntestpaths = alternative\n", encoding="utf-8")
+    with patch("code_forge.mutation.run_owned_command") as run:
+        findings, errors = run_mutation(
+            ["src/pkg/mod.py"],
+            ["pytest"],
+            cwd=tmp_path,
+            _subprocess_env={**os.environ, "PYTEST_ADDOPTS": addopts},
+        )
+    assert findings
+    assert any("configuration from PYTEST_ADDOPTS is unsupported" in error for error in errors)
+    run.assert_not_called()
+    assert not (tmp_path / "mutants").exists()
+
+
+def test_mutation_mirror_detects_drift_in_legacy_selected_config(tmp_path):
+    legacy = tmp_path / "pytest.ini"
+    legacy.write_text("[pytest]\ntestpaths = legacy\n", encoding="utf-8")
+    (tmp_path / "pytest.toml").write_text('[pytest]\ntestpaths = ["modern"]\n', encoding="utf-8")
+
+    def execute(argv, **kwargs):
+        if "--version" in argv:
+            return subprocess.CompletedProcess(argv, 0, "pytest 8.4.2\n", "")
+        if "pytest" in argv:
+            legacy.write_text("[pytest]\ntestpaths = changed\n", encoding="utf-8")
+        assert "run" not in argv
+        return subprocess.CompletedProcess(argv, 0, "", "")
+
+    with (
+        patch("code_forge.mutation._resolve_mutmut_invocation", return_value=["mutmut"]),
+        patch("code_forge.mutation.run_owned_command", side_effect=execute),
+    ):
+        findings, errors = run_mutation(["src/pkg/mod.py"], ["pytest"], cwd=tmp_path)
+    assert findings
+    assert any("pytest configuration changed during baseline" in error for error in errors)
+    assert not (tmp_path / "mutants").exists()
+
+
+@pytest.mark.parametrize(
+    ("modern_name", "legacy_name"),
+    [("pytest.toml", "pytest.ini"), (".pytest.toml", "pytest.ini"), ("pyproject.toml", "tox.ini")],
+    ids=["toml", "dot-toml", "native-pyproject"],
+)
+def test_mutation_mirror_matches_real_runtime_collection(tmp_path, modern_name, legacy_name):
+    """Exercise the real baseline and mirror collectors with the installed pytest."""
+    import shutil
+    from pathlib import Path
+
+    (tmp_path / legacy_name).write_text("[pytest]\ntestpaths = tests_legacy\n", encoding="utf-8")
+    table = "tool.pytest" if modern_name == "pyproject.toml" else "pytest"
+    (tmp_path / modern_name).write_text(f'[{table}]\ntestpaths = ["tests_modern"]\n', encoding="utf-8")
+    for name in ("legacy", "modern"):
+        directory = tmp_path / f"tests_{name}"
+        directory.mkdir()
+        (directory / f"test_{name}.py").write_text(f"def test_{name}(): pass\n", encoding="utf-8")
+    (tmp_path / "conftest.py").write_text(
+        "def pytest_collection_finish(session):\n"
+        '    print("CONFIG_NAME=" + session.config.inipath.name)\n',
+        encoding="utf-8",
+    )
+    # Ensure the subprocess imports the same actual pytest package, including
+    # when the compatibility suite is itself run with an older pytest.
+    runner = tmp_path / "pytest"
+    runner.write_text(
+        "import sys\n"
+        f"sys.path.insert(0, {str(Path(pytest.__file__).parent.parent)!r})\n"
+        "import pytest\n"
+        "raise SystemExit(pytest.main())\n",
+        encoding="utf-8",
+    )
+    prefix = [sys.executable, "-B", str(runner)]
+    args = ["--collect-only", "-p", "no:cacheprovider", "-q", "-s"]
+    cmd = [*prefix, *args]
+    legs = []
+
+    def collect(result):
+        assert result.returncode == 0, result.stderr
+        lines = result.stdout.splitlines()
+        return (
+            [line for line in lines if line.startswith("CONFIG_NAME=")],
+            [line for line in lines if "::test_" in line],
+        )
+
+    def execute(argv, **kwargs):
+        if argv[: len(prefix)] == prefix:
+            result = subprocess.run(argv, **kwargs)
+            if argv == cmd:
+                legs.append(collect(result))
+            return result
+        if "run" in argv:
+            mirror = tmp_path / "mutants"
+            for name in ("tests_legacy", "tests_modern"):
+                shutil.copytree(tmp_path / name, mirror / name)
+            shutil.copyfile(tmp_path / "conftest.py", mirror / "conftest.py")
+            mirror_run = subprocess.run(
+                cmd,
+                cwd=mirror,
+                env=kwargs["env"],
+                capture_output=True,
+                text=True,
+                timeout=30,
+                check=True,
+            )
+            legs.append(collect(mirror_run))
+            write_inventory(tmp_path, "src/pkg/mod.py")
+        output = "pkg.mod.x_example__mutmut_1: killed" if "results" in argv else ""
+        return subprocess.CompletedProcess(argv, 0, output, "")
+
+    with (
+        patch("code_forge.mutation._resolve_mutmut_invocation", return_value=["mutmut"]),
+        patch("code_forge.mutation.run_owned_command", side_effect=execute) as run,
+    ):
+        findings, errors = run_mutation(
+            ["src/pkg/mod.py"],
+            cmd,
+            cwd=tmp_path,
+            _subprocess_env={
+                **os.environ,
+                "PYTEST_ADDOPTS": "",
+                "PYTEST_DISABLE_PLUGIN_AUTOLOAD": "1",
+                "PYTHONDONTWRITEBYTECODE": "1",
+            },
+        )
+    assert findings == errors == []
+    _run_calls(run)
+    assert len(legs) == 4
+    modern = int(pytest.__version__.split(".", 1)[0]) >= 9
+    label = "modern" if modern else "legacy"
+    baseline_cfg = modern_name if modern else legacy_name
+    nodes = [f"tests_{label}/test_{label}.py::test_{label}"]
+    assert legs[:3] == [([f"CONFIG_NAME={baseline_cfg}"], nodes)] * 3
+    assert legs[3] == (["CONFIG_NAME=pytest.ini"], nodes)
