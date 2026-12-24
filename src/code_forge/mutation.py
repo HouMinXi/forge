@@ -564,7 +564,13 @@ def _toml_table(
 
 
 def _load_pytest_config(
-    name: str, suffix: str, data: bytes, label: str, *, legacy: bool = False
+    name: str,
+    suffix: str,
+    data: bytes,
+    label: str,
+    *,
+    legacy: bool = False,
+    custom_toml_native: bool = True,
 ) -> tuple[str, dict] | None:
     if legacy and suffix == ".toml":
         return _toml_table(_parse_toml(data, label), label, tool=True, legacy=True)
@@ -590,6 +596,10 @@ def _load_pytest_config(
     if suffix == ".toml":
         document = _parse_toml(data, label)
         tool = _toml_table(document, label, tool=True)
+        # pytest 9.0/9.1 used only the pyproject-style tables for arbitrary
+        # TOML filenames. pytest 9.2 adds the standalone [pytest] form.
+        if not custom_toml_native:
+            return tool
         if tool is not None:
             if "pytest" in document:
                 raise MutationWorkspaceError(f"cannot use both [pytest] and [tool.pytest] in {label}")
@@ -780,7 +790,9 @@ def _nested_pytest_config(root, command) -> str | None:
         os.close(root_fd)
 
 
-def _discover_pytest_config(root, pyproject, setup_cfg, command, *, frozen, legacy=False):
+def _discover_pytest_config(
+    root, pyproject, setup_cfg, command, *, frozen, legacy=False, custom_toml_native=True
+):
     explicit, _ = _pytest_config_arg(command)
     names = (
         (_resolve_explicit_config(root, explicit).name,)
@@ -805,7 +817,9 @@ def _discover_pytest_config(root, pyproject, setup_cfg, command, *, frozen, lega
                         raise MutationWorkspaceError("missing explicit pytest configuration") from None
                     continue
                 _, data = MutationWorkspace._read_config(fd, name)
-            result = _load_pytest_config(name, Path(name).suffix, data, name, legacy=legacy)
+            result = _load_pytest_config(
+                name, Path(name).suffix, data, name, legacy=legacy, custom_toml_native=custom_toml_native
+            )
             if result is not None or explicit is not None:
                 return name, data, result if result is not None else ("ini", {})
         return None
@@ -813,19 +827,52 @@ def _discover_pytest_config(root, pyproject, setup_cfg, command, *, frozen, lega
         os.close(fd)
 
 
-def _verify_pytest_config_snapshot(root, command, snapshot, *, legacy=False) -> None:
+def _verify_pytest_config_snapshot(
+    root, command, snapshot, *, legacy=False, custom_toml_native=True
+) -> None:
     if snapshot is _UNSET:
         return
     nested = _nested_pytest_config(root, command)
     if nested is not None:
         raise MutationWorkspaceError(f"nested pytest configuration would be selected: {nested}")
-    current = _discover_pytest_config(root, None, None, command, frozen=False, legacy=legacy)
+    current = _discover_pytest_config(
+        root, None, None, command, frozen=False, legacy=legacy, custom_toml_native=custom_toml_native
+    )
     if (current is None) != (snapshot is None) or (current is not None and current[:2] != snapshot[:2]):
         raise MutationWorkspaceError("pytest configuration changed during baseline")
 
 
 def _pytest_config_variants(root, pyproject, setup_cfg, command):
-    """Freeze the two discovery contracts before any baseline attempt."""
+    """Freeze supported discovery contracts before any baseline attempt."""
+    explicit, _ = _pytest_config_arg(command)
+    if explicit is not None:
+        name = _resolve_explicit_config(root, explicit).name
+        if Path(name).suffix == ".toml" and name not in _PYTEST_CONFIG_NAMES:
+            # Read the explicitly chosen custom file once, then parse the same
+            # bytes under all three contracts. No newer config can enter a
+            # variant between snapshots.
+            fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+            try:
+                try:
+                    _, data = MutationWorkspace._read_config(fd, name)
+                except FileNotFoundError:
+                    raise MutationWorkspaceError("missing explicit pytest configuration") from None
+            finally:
+                os.close(fd)
+
+            def custom(*, legacy=False, custom_toml_native=True):
+                try:
+                    config = _load_pytest_config(
+                        name, ".toml", data, name, legacy=legacy, custom_toml_native=custom_toml_native
+                    )
+                    return name, data, config if config is not None else ("ini", {})
+                except MutationWorkspaceError as exc:
+                    return exc
+
+            variants = (custom(), custom(custom_toml_native=False), custom(legacy=True))
+            if all(isinstance(candidate, MutationWorkspaceError) for candidate in variants):
+                raise variants[0]
+            return variants
 
     def discover(*, legacy):
         try:
@@ -837,17 +884,17 @@ def _pytest_config_variants(root, pyproject, setup_cfg, command):
 
     modern = discover(legacy=False)
     if modern is None:
-        return modern, modern
+        return modern, modern, modern
     if not isinstance(modern, MutationWorkspaceError):
         name, _, (mode, _) = modern
         # Ordinary INI and legacy pyproject tables have the same precedence
         # and interpretation in both runtimes. Avoid a second traversal.
         if name not in ("pytest.toml", ".pytest.toml", ".pytest.ini") and mode != "toml":
-            return modern, modern
+            return modern, modern, modern
     legacy = discover(legacy=True)
     if isinstance(modern, MutationWorkspaceError) and isinstance(legacy, MutationWorkspaceError):
         raise modern
-    return modern, legacy
+    return modern, modern, legacy
 
 
 def _reject_environment_config_selector(env: dict[str, str]) -> None:
@@ -888,26 +935,36 @@ def _probe_pytest_version(command, root, env) -> str | None:
 
 
 def _pytest_config_needs_version(variants) -> bool:
-    modern, legacy = variants
+    modern, early9, legacy = variants
     # Older pytest releases also differ on whether .pytest.ini is
     # discovered at all. Restrict this path to the tested major families.
-    return modern != legacy or (modern is not None and modern[0] == ".pytest.ini")
+    return modern != early9 or modern != legacy or (modern is not None and modern[0] == ".pytest.ini")
 
 
 def _select_pytest_snapshot(variants, before, after):
-    modern, legacy = variants
+    modern, early9, legacy = variants
     if not _pytest_config_needs_version(variants):
-        return modern, False
+        return modern, False, True
     if before is None or before != after:
         raise MutationWorkspaceError(
             "pytest runner version unavailable or changed during baseline; "
             "cannot bind version-dependent configuration"
         )
     use_legacy = int(before.split(".", 1)[0]) < 9
-    snapshot = legacy if use_legacy else modern
+    custom_toml_native = True
+    if not use_legacy and modern != early9:
+        # Never round a prerelease or a vendor-specific version into a
+        # proven minor-version contract. The 9.2 change is #14705.
+        version = re.fullmatch(r"9\.([012])\.[0-9]+", before)
+        if version is None:
+            raise MutationWorkspaceError(
+                "cannot bind explicit custom TOML to an unsupported pytest minor version"
+            )
+        custom_toml_native = int(version.group(1)) >= 2
+    snapshot = legacy if use_legacy else (modern if custom_toml_native else early9)
     if isinstance(snapshot, MutationWorkspaceError):
         raise snapshot
-    return snapshot, use_legacy
+    return snapshot, use_legacy, custom_toml_native
 
 
 def _string_list(name: str, value: object, mode: str, label: str) -> list[str]:
@@ -2360,6 +2417,7 @@ def _run_mutation(
     pytest_config_snapshot = _UNSET
     pytest_config_variants = None
     legacy_pytest_config = False
+    custom_toml_native = True
     if _native_exec_declaration is None and any(_is_pytest_token(arg) for arg in baseline_cmd):
         nested = _nested_pytest_config(Path(repo_root), baseline_cmd)
         if nested is not None:
@@ -2533,7 +2591,7 @@ def _run_mutation(
         current_version = (
             _probe_pytest_version(baseline_cmd, repo_root, run_env) if version_sensitive else None
         )
-        pytest_config_snapshot, legacy_pytest_config = _select_pytest_snapshot(
+        pytest_config_snapshot, legacy_pytest_config, custom_toml_native = _select_pytest_snapshot(
             pytest_config_variants, runner_version, current_version
         )
 
@@ -2614,7 +2672,11 @@ def _run_mutation(
     try:
         if _native_exec_declaration is None:
             _verify_pytest_config_snapshot(
-                Path(repo_root), baseline_cmd, pytest_config_snapshot, legacy=legacy_pytest_config
+                Path(repo_root),
+                baseline_cmd,
+                pytest_config_snapshot,
+                legacy=legacy_pytest_config,
+                custom_toml_native=custom_toml_native,
             )
         _workspace.prepare()
         # mutmut renamed the key in 3.4: source_paths replaced paths_to_mutate.

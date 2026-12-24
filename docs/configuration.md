@@ -55,9 +55,10 @@ scripts/forge-provider.py trust  # audit every gate.yaml on the host
 
 ### Python mutation test discovery
 
-For an ordinary pytest baseline, the mutation mirror uses the project's
-root configuration. An explicit `-c` or `--config-file` must name a regular
-file in that directory. Pytest 9 discovery checks `pytest.toml`, `.pytest.toml`,
+For an ordinary pytest baseline, Forge reconstructs and rechecks supported
+root configuration layouts using the project runner version. This does not
+independently observe the baseline's effective `config.inipath` or `rootpath`.
+An explicit `-c` or `--config-file` must name a regular file in the project root. Pytest 9 discovery checks `pytest.toml`, `.pytest.toml`,
 `pytest.ini`, `.pytest.ini`, `pyproject.toml`, `tox.ini`, then `setup.cfg`.
 Pytest 8 runners ignore implicit standalone TOML configs and native
 `[tool.pytest]` settings. When those discovery contracts differ, Forge freezes
@@ -67,6 +68,16 @@ discovery supports pytest 8 and 9; unavailable, unsupported or changed versions
 refuse measurement rather than guessing a mirror config. The same check
 protects implicit `.pytest.ini` discovery, which changed in older releases.
 Ordinary shared INI-style configurations need no version probe.
+For an explicit arbitrary TOML filename, pytest 9.0/9.1 use only the
+pyproject-style tables; pytest 9.2 also accepts standalone `[pytest]`
+([pytest #14705](https://github.com/pytest-dev/pytest/issues/14705)).
+Forge freezes one copy of the explicit file and selects the matching
+interpretation with the same before/after launcher probe if these
+interpretations differ. For that minor-sensitive case, unsupported newer
+minors, prerelease and vendor-specific 9.x versions are refused rather than
+rounded to a tested contract. Dedicated `pytest.toml`/`.pytest.toml` and
+`pyproject.toml` keep their name-specific semantics, and explicit INI is
+unchanged.
 Config selectors in inherited `PYTEST_ADDOPTS` are refused; put `-c` on the
 trusted test command instead so it cannot override the generated mirror INI.
 The Forge interpreter needs `iniconfig` (included with pytest) to read `.ini`
