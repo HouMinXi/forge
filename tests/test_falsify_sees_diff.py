@@ -739,3 +739,237 @@ def test_falsifier_names_reuse_rebuilds_after_first_worker_parse_failure():
     assert attempts == 2 and successes == 1
     assert context._paths == tuple(real_parser(DIFF))
     assert seen == [expected] * 8
+
+
+def test_falsifier_frame_offsets_retain_order_and_raw_identity():
+    from code_forge import diff
+
+    def frame(a, b, marker):
+        return (
+            f"diff --git {a} {b}\n--- {a}\n+++ {b}\n@@ -1,2 +1,2 @@\n"
+            f"--- body {marker}\n+++ body {marker}\n context\n"
+        )
+
+    quoted = frame(r'"a/space\040name.py"', r'"b/space\040name.py"', "QUOTED")
+    raw = frame("a/café.py", "b/café.py", "RAW")
+    decomposed = frame("a/cafe\u0301.py", "b/cafe\u0301.py", "DECOMPOSED")
+    repeat = frame(r'"a/caf\303\251.py"', r'"b/caf\303\251.py"', "REPEATED")
+    meta = "diff --git a/mode.py b/mode.py\nold mode 100644\nnew mode 100755\n"
+    plain = "--- a/plain.py\n+++ b/plain.py\n@@ -1 +1 @@\n-old\n+new\n"
+    packet = plain + quoted + raw + meta + decomposed + repeat + quoted
+    paths = ["space name.py", "café.py", "cafe\u0301.py", "mode.py", "plain.py", "absent.py"]
+    for text in (
+        packet,
+        packet.replace("\n", "\r\n"),
+        packet.rstrip("\n"),
+        packet.replace("@@ -1,2 +1,2 @@", "@@ -1,20 +1,20 @@", 1),
+    ):
+        # The original splitter, not the path-name parser, defines membership.
+        # In particular a traditional frame has None identity.
+        wanted = {path: diff.split_diff_for_files(text, [path]) for path in paths}
+        assert not wanted["plain.py"] and not wanted["absent.py"]
+        cached = RealFalsifier(diff_text=text)
+        context = cached._changed_file_context
+        assert context is not None
+        uncached = RealFalsifier(diff_text=text)
+        uncached._changed_file_context = None
+        findings = [_finding(path, (1, 1)) for path in paths] * 2
+        expected = [_capture(uncached, f) for f in findings]
+        with patch.object(diff, "split_diff_for_files", wraps=diff.split_diff_for_files) as split:
+            assert [_capture(cached, f) for f in findings] == expected
+            assert split.call_count == 0
+        assert {path: context.section_for(text, path) for path in paths} == wanted
+        assert context.section_for(text, "absent.py") == ""
+        assert context._frame_offsets is not None
+        assert all(
+            type(spans) is tuple
+            and all(type(span) is tuple and all(type(i) is int for i in span) for span in spans)
+            for spans in context._frame_offsets.values()
+        )
+        with pytest.raises(TypeError):
+            context._frame_offsets["unexpected"] = ()
+    valid = diff.split_diff_for_files(packet, ["café.py"])
+    assert valid == raw + repeat and "DECOMPOSED" not in valid
+
+
+def test_falsifier_frame_offsets_do_not_share_annotations_or_anchor_excerpts():
+    from code_forge import diff
+
+    packet = _large_diff() + DIFF
+    reused = RealFalsifier(diff_text=packet)
+    cold = RealFalsifier(diff_text=packet)
+    cold._changed_file_context = None
+    findings = [
+        _finding("x.py", (50, 50)),
+        _finding("x.py", (600, 600)),
+        _finding("x.py", (50, 50)),
+        _finding("x.py", (9000, 9000)),
+    ]
+    expected = [_capture(cold, f) for f in findings]
+    with patch.object(diff, "annotate_diff_lines", wraps=diff.annotate_diff_lines) as annotate:
+        actual = [_capture(reused, f) for f in findings]
+        assert annotate.call_count == len(findings)
+        assert all(call.args == (_large_diff(),) for call in annotate.call_args_list)
+    assert actual == expected
+    assert actual[0] == actual[2] and actual[0] != actual[1]
+    assert "anchor unavailable" in actual[3]
+
+
+def test_falsifier_frame_offsets_fall_back_on_different_diff_identity():
+    from code_forge import diff
+
+    packet = _large_diff(values=["old_x = 1", "new_x = 1"])
+    same_value = ("!" + packet)[1:]
+    assert same_value == packet and same_value is not packet
+    changed = packet.replace("new_x = 1", "replaced = 2")
+    falsifier = RealFalsifier(diff_text=packet)
+    finding = _finding("x.py", (2, 2))
+    expected = _capture(falsifier, finding)
+    context = falsifier._changed_file_context
+    assert context is not None and context._frame_offsets is not None
+    original_index = context._frame_offsets
+    with patch.object(diff, "split_diff_for_files", wraps=diff.split_diff_for_files) as split:
+        for current in (same_value, changed):
+            falsifier._diff_text = current
+            assert context.section_for(current, "x.py") is None
+            prompt = _capture(falsifier, finding)
+            cold = RealFalsifier(diff_text=current)
+            cold._changed_file_context = None
+            assert prompt == _capture(cold, finding)
+        falsifier._diff_text = packet
+        assert _capture(falsifier, finding) == expected
+        assert split.call_count == 4
+    assert context._frame_offsets is original_index
+
+
+def test_falsifier_frame_offsets_publish_empty_once_across_workers():
+    import threading
+    from concurrent.futures import ThreadPoolExecutor
+
+    from code_forge import diff
+
+    packet = "nonempty with no Git frames\n"
+    falsifier = RealFalsifier(diff_text=packet)
+    expected = _capture(RealFalsifier(), _finding())
+    barrier = threading.Barrier(8)
+    seen = []
+    lock = threading.Lock()
+
+    def fake(prompt, **kw):
+        with lock:
+            seen.append(prompt)
+        return SimpleNamespace(content={"verdict": "DISMISSED", "reasoning": "r"})
+
+    def invoke(_):
+        barrier.wait(timeout=10)
+        return falsifier.falsify(_finding())
+
+    with (
+        patch.object(diff, "iter_diff_sections", wraps=diff.iter_diff_sections) as frames,
+        patch.object(diff, "split_diff_for_files", wraps=diff.split_diff_for_files) as split,
+        patch("code_forge.falsify_real.llm_invoke", side_effect=fake),
+        ThreadPoolExecutor(max_workers=8) as pool,
+    ):
+        assert list(pool.map(invoke, range(8))) == [Disposition.DISMISSED] * 8
+        assert frames.call_count == 1  # Names' own empty-parse fallback never enters the iterator.
+        assert split.call_count == 0
+    assert seen == [expected] * 8
+
+
+def test_falsifier_frame_offsets_rebuild_after_contended_partial_parse():
+    import threading
+    from concurrent.futures import ThreadPoolExecutor
+
+    from code_forge import diff
+
+    packet = _large_diff(values=["one = 1", "two = 2"]) + DIFF.split("diff --git a/other/file.py")[0]
+    falsifier = RealFalsifier(diff_text=packet)
+    context = falsifier._changed_file_context
+    assert context is not None
+    real_lock = context._lock
+    first_frame = threading.Event()
+    waiter_at_lock = threading.Event()
+    real_iterator = diff.iter_diff_sections
+    attempts = successes = 0
+    cold = RealFalsifier(diff_text=packet)
+    cold._changed_file_context = None
+    expected = _capture(cold, _finding("x.py", (2, 2)))
+    seen = []
+    lock = threading.Lock()
+
+    class ObservedLock:
+        def __enter__(self):
+            if first_frame.is_set():
+                waiter_at_lock.set()
+            return real_lock.__enter__()
+
+        def __exit__(self, *args):
+            return real_lock.__exit__(*args)
+
+    context._lock = ObservedLock()
+
+    def frames(text):
+        nonlocal attempts, successes
+        building = context._frame_offsets is None
+        if building:
+            attempts += 1
+        for i, entry in enumerate(real_iterator(text)):
+            yield entry
+            if building and attempts == 1 and i == 0:
+                first_frame.set()
+                assert waiter_at_lock.wait(timeout=10)
+                assert context._frame_offsets is None
+                raise RuntimeError("partial frame scan interrupted")
+        if building:
+            successes += 1
+
+    def fake(prompt, **kw):
+        with lock:
+            seen.append(prompt)
+        return SimpleNamespace(content={"verdict": "DISMISSED", "reasoning": "r"})
+
+    with (
+        patch.object(diff, "iter_diff_sections", side_effect=frames),
+        patch("code_forge.falsify_real.llm_invoke", side_effect=fake),
+        ThreadPoolExecutor(max_workers=8) as pool,
+    ):
+        failed = pool.submit(falsifier.falsify, _finding("x.py", (2, 2)))
+        assert first_frame.wait(timeout=10)
+        waiters = [pool.submit(falsifier.falsify, _finding("x.py", (2, 2))) for _ in range(7)]
+        with pytest.raises(RuntimeError, match="partial frame scan interrupted"):
+            failed.result(timeout=10)
+        assert [f.result(timeout=10) for f in waiters] == [Disposition.DISMISSED] * 7
+        assert falsifier.falsify(_finding("x.py", (2, 2))) is Disposition.DISMISSED
+    assert attempts == 2 and successes == 1 and waiter_at_lock.is_set()
+    assert seen == [expected] * 8
+    assert context._frame_offsets is not None and len(context._frame_offsets) == 2
+
+
+def test_falsifier_frame_offsets_decline_nonverbatim_iterator_output():
+    from code_forge import diff
+    from code_forge.falsify_real import _ChangedFileContext, _diff_for_file
+
+    packet = _large_diff(values=["one = 1", "two = 2"])
+    expected = _diff_for_file(packet, "x.py")
+    context = _ChangedFileContext(packet)
+    real_iterator = diff.iter_diff_sections
+    attempts = 0
+
+    def frames(text):
+        nonlocal attempts
+        attempts += 1
+        for member, frame in real_iterator(text):
+            if attempts == 1:
+                yield member, "!" + frame[1:]
+            else:
+                yield member, frame
+
+    with (
+        patch.object(diff, "iter_diff_sections", side_effect=frames),
+        patch.object(diff, "split_diff_for_files", wraps=diff.split_diff_for_files) as split,
+    ):
+        assert _diff_for_file(packet, "x.py", _context=context) == expected
+        assert context._frame_offsets is None and split.call_count == 1
+        assert _diff_for_file(packet, "x.py", _context=context) == expected
+        assert context._frame_offsets is not None and split.call_count == 1
+    assert attempts == 3
