@@ -6,10 +6,11 @@ verify each L1 candidate.  Maps the verdict to a Disposition value.
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, replace
 from io import StringIO
 from threading import Lock
+from types import MappingProxyType
 from typing import Optional, TYPE_CHECKING
 
 import unidiff
@@ -110,12 +111,13 @@ def _readers_for_file(rows, path: str) -> str:
 
 
 class _ChangedFileContext:
-    """Lazy, immutable ordered path projection for one falsifier's original diff."""
+    """Lazy immutable path and raw-frame projections for the original diff."""
 
     def __init__(self, diff_text: str):
         self._diff_text = diff_text
         self._lock = Lock()
         self._paths: tuple[str, ...] | None = None
+        self._frame_offsets: Mapping[str, tuple[tuple[int, int], ...]] | None = None
 
     def paths_for(self, diff_text: str) -> tuple[str, ...] | None:
         if type(diff_text) is not str or diff_text is not self._diff_text:
@@ -126,6 +128,36 @@ class _ChangedFileContext:
             if self._paths is None:
                 self._paths = tuple(changed_files_in_order(diff_text))
             return self._paths
+
+    def section_for(self, diff_text: str, path: str) -> str | None:
+        """Slice this file's original frames; None means use the uncached splitter."""
+        if type(diff_text) is not str or diff_text is not self._diff_text or type(path) is not str:
+            return None
+        from .diff import iter_diff_sections
+
+        with self._lock:
+            if self._frame_offsets is None:
+                offsets: dict[str, list[tuple[int, int]]] = {}
+                start = 0
+                for member, frame in iter_diff_sections(diff_text):
+                    end = start + len(frame)
+                    # The existing iterator promises verbatim, ordered frames.
+                    # If that contract changes, use the original splitter
+                    # rather than slicing unverified coordinates.
+                    if not diff_text.startswith(frame, start):
+                        return None
+                    if member is not None:
+                        offsets.setdefault(member, []).append((start, end))
+                    start = end
+                if start != len(diff_text):
+                    return None
+                self._frame_offsets = MappingProxyType(
+                    {member: tuple(spans) for member, spans in offsets.items()}
+                )
+            spans = self._frame_offsets.get(path, ())
+        # Every finding still obtains its own section, annotation and excerpt.
+        # Do not retain any duplicated section strings or parsed hunks.
+        return "".join(diff_text[start:end] for start, end in spans)
 
 
 def _other_changed_files(
@@ -218,13 +250,21 @@ def _anchored_diff_excerpt(section: str, text: str, line_range: Optional[list[in
     return ""
 
 
-def _diff_for_file(diff_text: Optional[str], path: str, line_range: Optional[list[int]] = None) -> str:
+def _diff_for_file(
+    diff_text: Optional[str],
+    path: str,
+    line_range: Optional[list[int]] = None,
+    *,
+    _context: _ChangedFileContext | None = None,
+) -> str:
     """Annotated hunks for one file, or "" when the file has none."""
     if not diff_text or not path:
         return ""
     from .diff import annotate_diff_lines, split_diff_for_files
 
-    section = split_diff_for_files(diff_text, [path])
+    section = _context.section_for(diff_text, path) if _context is not None else None
+    if section is None:
+        section = split_diff_for_files(diff_text, [path])
     if not section:
         return ""
     text = annotate_diff_lines(section)
@@ -293,8 +333,8 @@ class RealFalsifier(Falsifier):
         # described the upstream fix as a defect. None keeps the old
         # prompt byte-for-byte so that number can be re-run.
         self._diff_text = diff_text
-        # The ordered changed-file names are a pure projection. Falsification
-        # still selects and annotates its own raw hunks every time; no live
+        # Only the ordered names and raw frame offsets are shared.
+        # Each finding still slices and annotates its own raw hunks; no live
         # source, anchor, rendered prompt or verdict is shared.
         self._changed_file_context = (
             _ChangedFileContext(diff_text) if type(diff_text) is str and diff_text else None
@@ -339,7 +379,9 @@ class RealFalsifier(Falsifier):
         )
         if finding.file in self._patch_boundaries:
             prompt += "\nReview scope: " + self._patch_boundaries[finding.file] + "\n"
-        hunks = _diff_for_file(self._diff_text, finding.file, finding.line_range)
+        hunks = _diff_for_file(
+            self._diff_text, finding.file, finding.line_range, _context=self._changed_file_context
+        )
         if hunks:
             prompt += _DIFF_SECTION + hunks
         others = _other_changed_files(self._diff_text, finding.file, _context=self._changed_file_context)
