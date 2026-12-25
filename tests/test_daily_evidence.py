@@ -458,6 +458,298 @@ def test_zero_context_removal_in_mixed_patch_requires_deleted_line():
         review.check_operations(dict(operations=[1], code_excerpts=[quote]))
 
 
+def test_patch_document_context_lists_absolute_literal_lines():
+    from code_forge.daily_evidence import parse_request
+    from code_forge.daily_patch import review_input
+
+    patch = _header("f") + "@@ -1 +1 @@\n-old\n+new\n@@ -15 +14,0 @@\n-deleted\n"
+    request = REQUEST | dict(
+        kind="daily-request-v2", parts=[_modified("f", 1, 0, patch)], files=["f"], diff=patch
+    )
+    review = review_input(parse_request(json.dumps(request).encode()))
+    lines = patch.removesuffix("\n").split("\n")
+    for number, line in enumerate(lines, 1):
+        assert f"{number}\t{line}" in review.context
+    assert "Required witnesses:" in review.context
+    assert "daily-patch/1.patch header: lines 1-4, quote all lines" in review.context
+    assert (
+        "daily-patch/1.patch hunk 1: lines 6-7, quote at least one + line and one - line"
+        in review.context
+    )
+    assert "daily-patch/1.patch hunk 2: lines 9-9, quote at least one - line" in review.context
+    quote = dict(file="daily-patch/1.patch", start_line=1, end_line=len(lines), content=lines)
+    review.check_operations(dict(operations=[1], code_excerpts=[quote]))
+    quote["content"] = ["+" + line for line in lines]
+    with pytest.raises(ValueError, match="literal patch quote"):
+        review.check_operations(dict(operations=[1], code_excerpts=[quote]))
+
+
+def test_patch_excerpt_normalization_accepts_synthetic_prefix_and_relative_lines():
+    from code_forge.daily_evidence import parse_request
+    from code_forge.daily_patch import normalize_patch_excerpts, review_input
+
+    patch = _header("f") + "@@ -1 +1 @@\n-old\n+new\n@@ -15 +14,0 @@\n-deleted\n"
+    request = REQUEST | dict(
+        kind="daily-request-v2", parts=[_modified("f", 1, 0, patch)], files=["f"], diff=patch
+    )
+    review = review_input(parse_request(json.dumps(request).encode()))
+    lines = patch.removesuffix("\n").split("\n")
+    reply = dict(
+        operations=[1],
+        code_excerpts=[
+            dict(
+                file="daily-patch/1.patch",
+                start_line=1,
+                end_line=len(lines),
+                content=["+" + line for line in lines],
+            )
+        ],
+    )
+    normalize_patch_excerpts(reply, review.patches)
+    review.check_operations(reply)
+    assert reply["code_excerpts"][0]["content"] == lines
+
+
+def test_patch_excerpt_normalization_handles_partial_relative_lines_and_repeats():
+    from code_forge.daily_evidence import parse_request
+    from code_forge.daily_patch import normalize_patch_excerpts, review_input
+
+    prefix = _header("f") + "@@ -1 +1 @@\n-old\n+new\n"
+    body = " }\n+a\n+b\n+c\n+d\n+e\n+f\n }\n"
+    request = REQUEST | dict(
+        kind="daily-request-v2",
+        parts=[
+            _modified("f", 1, len(prefix.encode()), body, prefix=prefix)
+            | {"base_line": 10, "target_line": 10}
+        ],
+        files=["f"],
+        diff=body,
+    )
+    review = review_input(parse_request(json.dumps(request).encode()))
+    part, lines = review.patches["daily-patch/1.patch"]
+    assert part["patch_line"] == 8 and len(lines) == 8
+    assert "daily-patch/1.patch hunk 1: lines 8-15, quote at least one + line" in review.context
+    reply = dict(
+        operations=[1],
+        code_excerpts=[
+            dict(file="daily-patch/1.patch", start_line=1, end_line=8, content=lines),
+            dict(file="daily-patch/1.patch", start_line=8, end_line=8, content=[" }"]),
+        ],
+    )
+    normalize_patch_excerpts(reply, review.patches)
+    assert reply["code_excerpts"][0]["start_line"] == 8
+    assert reply["code_excerpts"][0]["end_line"] == 15
+    assert reply["code_excerpts"][1]["start_line"] == 8
+    review.check_operations(reply)
+
+
+def test_patch_excerpt_normalization_rejects_wrong_content_and_bad_types():
+    from code_forge.daily_evidence import parse_request
+    from code_forge.daily_patch import normalize_patch_excerpts, review_input
+
+    patch = _header("f") + "@@ -1 +1 @@\n-old\n+new\n@@ -15 +14,0 @@\n-deleted\n"
+    request = REQUEST | dict(
+        kind="daily-request-v2", parts=[_modified("f", 1, 0, patch)], files=["f"], diff=patch
+    )
+    review = review_input(parse_request(json.dumps(request).encode()))
+    lines = patch.removesuffix("\n").split("\n")
+    wrong = ["+" + line for line in lines]
+    wrong[1] = "+index changed"
+    reply = dict(
+        operations=[1],
+        code_excerpts=[
+            dict(file="daily-patch/1.patch", start_line=1, end_line=len(lines), content=wrong)
+        ],
+    )
+    normalize_patch_excerpts(reply, review.patches)
+    assert reply["code_excerpts"][0]["content"] == wrong
+    with pytest.raises(ValueError, match="literal patch quote"):
+        review.check_operations(reply)
+    normalize_patch_excerpts(
+        dict(code_excerpts=[dict(file=[], start_line=1, end_line=1, content=["x"])]), review.patches
+    )
+
+
+def test_patch_excerpt_normalization_preserves_string_content_and_other_files():
+    from code_forge.daily_evidence import parse_request
+    from code_forge.daily_patch import normalize_patch_excerpts, review_input
+
+    patch = _header("f") + "@@ -1 +1 @@\n-old\n+new\n@@ -15 +14,0 @@\n-deleted\n"
+    request = REQUEST | dict(
+        kind="daily-request-v2", parts=[_modified("f", 1, 0, patch)], files=["f"], diff=patch
+    )
+    review = review_input(parse_request(json.dumps(request).encode()))
+    lines = patch.removesuffix("\n").split("\n")
+    content = "\n".join("+" + line for line in lines) + "\n"
+    reply = dict(
+        operations=[1],
+        code_excerpts=[
+            dict(file="daily-patch/1.patch", start_line=1, end_line=len(lines), content=content),
+            dict(file="board.dts", start_line=1, end_line=1, content=["+" + line for line in lines[:1]]),
+        ],
+    )
+    normalize_patch_excerpts(reply, review.patches)
+    assert reply["code_excerpts"][0]["content"] == "\n".join(lines) + "\n"
+    assert reply["code_excerpts"][1]["content"] == ["+" + lines[0]]
+    review.check_operations(dict(operations=[1], code_excerpts=[reply["code_excerpts"][0]]))
+
+
+def test_patch_excerpt_normalization_runs_after_alias_and_hoist_validation():
+    from code_forge.daily_evidence import parse_request
+    from code_forge.daily_patch import normalize_patch_excerpts, review_input
+    from code_forge.reviewer_json import validate_reviewer_json
+
+    patch = _header("f") + "@@ -1 +1 @@\n-old\n+new\n@@ -15 +14,0 @@\n-deleted\n"
+    request = REQUEST | dict(
+        kind="daily-request-v2", parts=[_modified("f", 1, 0, patch)], files=["f"], diff=patch
+    )
+    review = review_input(parse_request(json.dumps(request).encode()))
+    lines = patch.removesuffix("\n").split("\n")
+    reply = dict(
+        findings=[],
+        code_excerpts=[
+            dict(
+                file="daily-patch/1.patch",
+                line_start=1,
+                line_end=len(lines),
+                code=["+" + line for line in lines],
+            )
+        ],
+    )
+    data = validate_reviewer_json(reply, frozen_diff=review.diff)
+    normalize_patch_excerpts(data, review.patches)
+    review.check_operations(dict(operations=[1], code_excerpts=data["code_excerpts"]))
+    nested = dict(
+        findings=[
+            dict(
+                file="daily-patch/1.patch",
+                line=1,
+                severity="P3",
+                description="nested",
+                code_excerpts=reply["code_excerpts"],
+            )
+        ]
+    )
+    hoisted = validate_reviewer_json(nested, frozen_diff=review.diff)
+    assert "code_excerpts" not in hoisted["findings"][0]
+    normalize_patch_excerpts(hoisted, review.patches)
+    review.check_operations(dict(operations=[1], code_excerpts=hoisted["code_excerpts"]))
+
+
+def test_patch_finding_excerpt_normalization_keeps_literal_plus_and_maps_relative_line():
+    from code_forge.daily_evidence import parse_request
+    from code_forge.daily_patch import normalize_patch_excerpts, review_input
+
+    prefix = _header("f") + "@@ -1 +1 @@\n-old\n+new\n"
+    body = " }\n+a\n+b\n"
+    request = REQUEST | dict(
+        kind="daily-request-v2",
+        parts=[
+            _modified("f", 1, len(prefix.encode()), body, prefix=prefix)
+            | {"base_line": 10, "target_line": 10}
+        ],
+        files=["f"],
+        diff=body,
+    )
+    review = review_input(parse_request(json.dumps(request).encode()))
+    reply = dict(
+        findings=[
+            dict(file="daily-patch/1.patch", line=9, severity="P3", description="literal", excerpt="+a"),
+            dict(
+                file="daily-patch/1.patch", line=2, severity="P3", description="relative", excerpt="++a"
+            ),
+        ]
+    )
+    normalize_patch_excerpts(reply, review.patches)
+    assert reply["findings"][0]["line"] == 9 and reply["findings"][0]["excerpt"] == "+a"
+    assert reply["findings"][1]["line"] == 9 and reply["findings"][1]["excerpt"] == "+a"
+
+
+def test_patch_no_newline_marker_witness_and_leading_fragment_hunk():
+    from code_forge.daily_evidence import parse_request
+    from code_forge.daily_patch import review_input
+
+    prefix = _header("f") + "@@ -1 +1 @@\n-old\n+new\n"
+    marker = "\\ No newline at end of file\n"
+    request = REQUEST | dict(
+        kind="daily-request-v2",
+        parts=[
+            _modified("f", 1, len(prefix.encode()), marker, prefix=prefix)
+            | {"base_line": 10, "target_line": 10}
+        ],
+        files=["f"],
+        diff=marker,
+    )
+    review = review_input(parse_request(json.dumps(request).encode()))
+    assert (
+        "daily-patch/1.patch hunk 1: lines 8-8, quote at least the no-newline marker" in review.context
+    )
+    review.check_operations(
+        dict(
+            operations=[1],
+            code_excerpts=[
+                dict(
+                    file="daily-patch/1.patch",
+                    start_line=8,
+                    end_line=8,
+                    content=marker.splitlines(),
+                )
+            ],
+        )
+    )
+    body = " context\n@@ -20 +20 @@\n-old\n+new\n"
+    request = REQUEST | dict(
+        kind="daily-request-v2",
+        parts=[
+            _modified("f", 1, len(prefix.encode()), body, prefix=prefix)
+            | {"base_line": 10, "target_line": 10}
+        ],
+        files=["f"],
+        diff=body,
+    )
+    context = review_input(parse_request(json.dumps(request).encode())).context
+    assert "daily-patch/1.patch hunk 1: lines 8-8, quote at least one context line" in context
+    assert "daily-patch/1.patch hunk 2: lines 10-11, quote at least one + line and one - line" in context
+
+
+def test_patch_context_degradation_intermediate_levels(monkeypatch):
+    from code_forge import daily_patch
+    from code_forge.daily_evidence import parse_request
+    from code_forge.daily_patch import review_input
+
+    patch = _header("f") + "@@ -1 +1 @@\n-old\n+new\n@@ -15 +14,0 @@\n-deleted\n"
+    request = REQUEST | dict(
+        kind="daily-request-v2", parts=[_modified("f", 1, 0, patch)], files=["f"], diff=patch
+    )
+    full = review_input(parse_request(json.dumps(request).encode())).context
+    monkeypatch.setattr(daily_patch, "_MAX_CONTEXT_BYTES", len(full.encode()) - 1)
+    no_literal = review_input(parse_request(json.dumps(request).encode())).context
+    assert "literal listing is omitted for size" in no_literal
+    assert "Exact literal lines:" not in no_literal and "Required witnesses:" in no_literal
+    monkeypatch.setattr(daily_patch, "_MAX_CONTEXT_BYTES", len(no_literal.encode()) - 1)
+    no_witnesses = review_input(parse_request(json.dumps(request).encode())).context
+    assert "Required witnesses:" not in no_witnesses and "Documents:" in no_witnesses
+
+
+def test_patch_context_degrades_to_bounded_fallback(monkeypatch):
+    from code_forge import daily_patch
+    from code_forge.daily_evidence import parse_request
+    from code_forge.daily_patch import review_input
+
+    patch = _header("f") + "@@ -1 +1 @@\n-old\n+new\n@@ -15 +14,0 @@\n-deleted\n"
+    request = REQUEST | dict(
+        kind="daily-request-v2", parts=[_modified("f", 1, 0, patch)], files=["f"], diff=patch
+    )
+    full = review_input(parse_request(json.dumps(request).encode())).context
+    assert "Exact literal lines:" in full and "Required witnesses:" in full
+    monkeypatch.setattr(daily_patch, "_MAX_CONTEXT_BYTES", 1)
+    fallback = review_input(parse_request(json.dumps(request).encode())).context
+    assert "literal listing is omitted for size" in fallback
+    assert "Exact literal lines:" not in fallback
+    assert "Required witnesses:" not in fallback
+    assert "Documents:" not in fallback
+
+
 @pytest.mark.parametrize("stream", [True, False, "false", 1])
 def test_stream_setting_is_an_explicit_boolean(tmp_path, backend, stream):
     config = tmp_path / "config.yaml"
