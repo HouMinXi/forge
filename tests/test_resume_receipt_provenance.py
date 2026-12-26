@@ -748,6 +748,252 @@ def test_confirmed_hold_reset_survives_unstarted_pending_attempt(review_workspac
     assert not _verify(root).passed
 
 
+def _qodo_prompt(prompt):
+    return prompt.rsplit("\nYou are a ", 1)[-1].startswith("structural code reviewer:")
+
+
+def _claim_payload(findings):
+    return {"findings": findings, "code_excerpts": copy.deepcopy(VALID["code_excerpts"])}
+
+
+def _hold_same_fingerprint_claims(root, monkeypatch, order):
+    from code_forge.hold import run_hold_ui
+
+    path = root / ".code-forge" / "state.json"
+    monkeypatch.setenv("FORGE_FALSIFY_WORKERS", "1")
+    alpha = {
+        "severity": "P3",
+        "file": "control.ts",
+        "line": 2,
+        "description": "P3: quota claim alpha",
+        "excerpt": "const value = 2;",
+    }
+    beta = {
+        "severity": "P3",
+        "file": "control.ts",
+        "line": 2,
+        "description": "P3: audit claim beta",
+        "excerpt": "const value = 2;",
+    }
+    claims = [alpha, beta] if order == "alpha-beta" else [beta, alpha]
+
+    assert _machine(root, monkeypatch, rounds=2).run() != Verdict.PASS
+    assert load_state(path).consecutive_clean_rounds == 2
+
+    def hold_payload(machine, prompt):
+        return _claim_payload(claims if _qodo_prompt(prompt) else [])
+
+    machine = _machine(root, monkeypatch, rounds=1, payload=hold_payload)
+    machine.falsifier = RealFalsifier(diff_text=DIFF)
+    with monkeypatch.context() as patch:
+        patch.setattr(
+            "code_forge.falsify_real.llm_invoke",
+            lambda *args, **kwargs: llm_invoke.LLMResult("not JSON"),
+        )
+        assert machine.run() == Verdict.PENDING
+
+    interrupted = load_state(path)
+    hold_row = interrupted.round_history[-1]
+    assert hold_row["clean_credit_action"] == "interrupted"
+    assert interrupted.consecutive_clean_rounds == 2
+    assert len(hold_row["l1_fingerprints"]) == 2
+    assert len(set(hold_row["l1_fingerprints"])) == 1
+    assert len(hold_row["slice_candidate_dispositions"]) == 2
+    assert set(hold_row["slice_candidate_dispositions"].values()) == {"UNCERTAIN"}
+    uncertain = [f for f in interrupted.findings if f.disposition == Disposition.UNCERTAIN]
+    assert len(uncertain) == 2
+    decisions = iter("c" if "alpha" in f.description else "d" for f in uncertain)
+    run_hold_ui(interrupted, path, input_fn=lambda _: next(decisions), output_fn=lambda _: None)
+    decided = load_state(path)
+    assert {f.description: f.disposition for f in decided.findings} == {
+        "[qodo] P3: quota claim alpha": Disposition.CONFIRMED,
+        "[qodo] P3: audit claim beta": Disposition.DISMISSED,
+    }
+    decided_findings = {f.description: f for f in decided.findings}
+    alpha_identity = StateMachine._slice_history_identity(
+        decided_findings["[qodo] P3: quota claim alpha"]
+    )
+    beta_identity = StateMachine._slice_history_identity(
+        decided_findings["[qodo] P3: audit claim beta"]
+    )
+    assert alpha_identity is not None and beta_identity is not None
+    assert alpha_identity != beta_identity
+    return alpha, beta, hold_row["round"], alpha_identity, beta_identity
+
+
+@pytest.mark.parametrize("order", ["alpha-beta", "beta-alpha"])
+def test_hold_same_fingerprint_confirmation_keeps_dismissed_sibling_across_gap_round(
+    review_workspace, monkeypatch, order
+):
+    root = review_workspace
+    path = root / ".code-forge" / "state.json"
+    alpha, beta, hold_round, alpha_identity, _ = _hold_same_fingerprint_claims(
+        root, monkeypatch, order
+    )
+
+    def resume_payload(active, prompt):
+        if not _qodo_prompt(prompt):
+            return _claim_payload([])
+        if active._state.round == hold_round + 1:
+            return _claim_payload([alpha])
+        if active._state.round == hold_round + 2:
+            return _claim_payload([beta])
+        return _claim_payload([])
+
+    with monkeypatch.context() as patch:
+        patch.setattr(
+            "code_forge.falsify_real.llm_invoke",
+            lambda *args, **kwargs: llm_invoke.LLMResult(
+                {"verdict": "CONFIRMED", "reasoning": "owned semantic confirmation"}
+            ),
+        )
+        gap = _machine(root, monkeypatch, rounds=1, payload=resume_payload)
+        gap.falsifier = RealFalsifier(diff_text=DIFF)
+        assert gap.run() != Verdict.PASS
+        after_gap = load_state(path)
+        confirmed_row = after_gap.round_history[-1]
+        assert confirmed_row["round"] == hold_round + 1
+        assert confirmed_row["clean_credit_action"] == "reset"
+        assert confirmed_row["fixpoint"] == "RESET"
+        assert confirmed_row["clean_rounds_after"] == 0
+        assert confirmed_row["slice_candidate_dispositions"] == {alpha_identity: "CONFIRMED"}
+        resumed = _machine(root, monkeypatch, rounds=1, payload=resume_payload)
+        resumed.falsifier = RealFalsifier(diff_text=DIFF)
+        assert resumed.run() != Verdict.PASS
+
+    after = load_state(path)
+    sibling_row = after.round_history[-1]
+    assert sibling_row["round"] == hold_round + 2
+    assert sibling_row["clean_credit_action"] == "earned"
+    assert sibling_row["fixpoint"] == "CLEAN"
+    assert sibling_row["clean_rounds_after"] == 1
+    assert after.consecutive_clean_rounds == 1
+    assert [entry["cycle"] for entry in after.earned_clean_window["cycles"]] == [hold_round + 3]
+    assert [f.disposition for f in after.findings] == [Disposition.DISMISSED]
+    assert not _verify(root).passed
+
+
+@pytest.mark.parametrize(
+    "variant",
+    ["different-description", "different-severity", "forged-carry", "malformed-carry"],
+)
+def test_hold_dismissed_slice_does_not_admit_different_claim_or_forged_carry(
+    review_workspace, monkeypatch, variant
+):
+    root = review_workspace
+    path = root / ".code-forge" / "state.json"
+    alpha, beta, hold_round, _alpha_identity, _beta_identity = _hold_same_fingerprint_claims(
+        root, monkeypatch, "alpha-beta"
+    )
+    gamma = dict(beta)
+    if variant == "different-description":
+        gamma["description"] = "P3: unrelated claim gamma"
+    elif variant == "different-severity":
+        gamma["severity"] = "P2"
+
+    def resume_payload(active, prompt):
+        if not _qodo_prompt(prompt):
+            return _claim_payload([])
+        if active._state.round == hold_round + 1:
+            return _claim_payload([alpha])
+        if active._state.round == hold_round + 2:
+            return _claim_payload([gamma])
+        return _claim_payload([])
+
+    with monkeypatch.context() as patch:
+        patch.setattr(
+            "code_forge.falsify_real.llm_invoke",
+            lambda *args, **kwargs: llm_invoke.LLMResult(
+                {"verdict": "CONFIRMED", "reasoning": "owned semantic confirmation"}
+            ),
+        )
+        gap = _machine(root, monkeypatch, rounds=1, payload=resume_payload)
+        gap.falsifier = RealFalsifier(diff_text=DIFF)
+        assert gap.run() != Verdict.PASS
+        if variant in ("forged-carry", "malformed-carry"):
+            data = json.loads(path.read_text())
+            gap_row = data["round_history"][-1]
+            assert gap_row["round"] == hold_round + 1
+            gap_row["hold_dismissed_slices"] = (
+                ["forged-identity"] if variant == "forged-carry" else "not-a-list"
+            )
+            path.write_text(json.dumps(data))
+        resumed = _machine(root, monkeypatch, rounds=1, payload=resume_payload)
+        resumed.falsifier = RealFalsifier(diff_text=DIFF)
+        assert resumed.run() != Verdict.PASS
+
+    after = load_state(path)
+    row = after.round_history[-1]
+    assert row["round"] == hold_round + 2
+    assert row["fixpoint"] == "RESET"
+    assert row["clean_credit_action"] == "reset"
+    assert after.consecutive_clean_rounds == 0
+    assert after.earned_clean_window["cycles"] == []
+    assert [f.disposition for f in after.findings] == [Disposition.CONFIRMED]
+
+
+@pytest.mark.parametrize("damage", ["wrong-source", "old-format", "not-uncertain"])
+def test_hold_dismissed_slice_carry_requires_same_source_uncertain_snapshot(
+    review_workspace, monkeypatch, damage
+):
+    root = review_workspace
+    path = root / ".code-forge" / "state.json"
+    alpha, _beta, hold_round, _alpha_identity, beta_identity = _hold_same_fingerprint_claims(
+        root, monkeypatch, "alpha-beta"
+    )
+
+    def resume_payload(active, prompt):
+        if not _qodo_prompt(prompt):
+            return _claim_payload([])
+        if active._state.round == hold_round + 1:
+            return _claim_payload([alpha])
+        return _claim_payload([])
+
+    with monkeypatch.context() as patch:
+        patch.setattr(
+            "code_forge.falsify_real.llm_invoke",
+            lambda *args, **kwargs: llm_invoke.LLMResult(
+                {"verdict": "CONFIRMED", "reasoning": "owned semantic confirmation"}
+            ),
+        )
+        gap = _machine(root, monkeypatch, rounds=1, payload=resume_payload)
+        gap.falsifier = RealFalsifier(diff_text=DIFF)
+        assert gap.run() != Verdict.PASS
+
+        state = load_state(path)
+    assert state.round_history[-1]["hold_dismissed_slices"] == [beta_identity]
+    if damage == "wrong-source":
+        state.round_history[-1]["source_hash"] = "other-source"
+    elif damage == "old-format":
+        state.round_history[-2].pop("slice_candidate_dispositions")
+    else:
+        state.round_history[-2]["slice_candidate_dispositions"][beta_identity] = "CONFIRMED"
+    save_state(state, path)
+    def damaged_payload(active, prompt):
+        if not _qodo_prompt(prompt):
+            return _claim_payload([])
+        if active._state.round == hold_round + 2:
+            return _claim_payload([alpha])
+        return _claim_payload([])
+
+    with monkeypatch.context() as patch:
+        patch.setattr(
+            "code_forge.falsify_real.llm_invoke",
+            lambda *args, **kwargs: llm_invoke.LLMResult(
+                {"verdict": "CONFIRMED", "reasoning": "owned semantic confirmation"}
+            ),
+        )
+        resumed = _machine(root, monkeypatch, rounds=1, payload=damaged_payload)
+        resumed.falsifier = RealFalsifier(diff_text=DIFF)
+        assert resumed.run() != Verdict.PASS
+    after = load_state(path)
+    row = after.round_history[-1]
+    assert [f.disposition for f in after.findings] == [Disposition.CONFIRMED]
+    assert row["fixpoint"] in ("RESET", "CYCLE_RESTART")
+    assert row["clean_credit_action"] == "reset"
+    assert after.consecutive_clean_rounds == 0
+
+
 def test_first_semantic_confirmation_after_protocol_failure_resets_credit(review_workspace, monkeypatch):
     root = review_workspace
     added = ["const value = 2;"] + [f"const x{i} = {i};" for i in range(19)]

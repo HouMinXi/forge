@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Unwired owned-snapshot baseline factory candidate for #400.
+"""Owned-snapshot baseline factory for the opt-in report v2 path.
 
 Capturing external inputs/locator and publishing/hook execution remain caller
 responsibilities. No filesystem reads, tool recapture or callback execution.

@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Experimental #400 S1a serializer. No reader or consumer wiring.
+"""Serializer for the opt-in report v2 path.
 
 The v1 field serializers are reused only for shapes whose semantics are
 unchanged. Mutation observations never enter a block labeled v1.

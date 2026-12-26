@@ -189,3 +189,93 @@ def test_optional_reader_limit_does_not_change_baseline_streams(monkeypatch):
     )
     result = runtime.prepare_production_report(source, captured, baseline)
     assert result.text is baseline and result.writer_reason == "baseline-unusable"
+
+
+def test_documented_production_limits():
+    from code_forge.report_preparation_v2 import PreparationLimits
+    from code_forge.report_reader_v2 import ReaderLimits
+
+    assert runtime.READER_LIMITS == ReaderLimits(8 * 1024 * 1024, 64, 50_000)
+    assert runtime.SNAPSHOT_LIMITS == SnapshotLimits(1_000_000, 8 * 1024 * 1024, 50_000)
+    assert runtime.PREPARATION_LIMITS == PreparationLimits(
+        1_048_576, 8 * 1024 * 1024, 1024 * 1024, runtime.READER_LIMITS
+    )
+
+
+def test_production_global_fallback_restores_baseline(monkeypatch):
+    from code_forge import report_projection_v2
+
+    source, captured, baseline = inputs()
+
+    def fail(_):
+        raise report_projection_v2.ProjectionComputationFault("synthetic-private-detail")
+
+    monkeypatch.setattr(report_projection_v2, "reporting_product_findings", fail)
+    result = runtime.prepare_production_report(source, captured, baseline)
+    assert result.text is baseline
+    assert result.writer_reason == "v2-global-fallback"
+    assert result.selection.selected_version == "v1"
+    assert "synthetic-private-detail" not in repr(result)
+
+
+def test_production_budget_refusal_restores_baseline(monkeypatch):
+    source, captured, baseline = inputs()
+    monkeypatch.setattr(
+        runtime, "PREPARATION_LIMITS", replace(runtime.PREPARATION_LIMITS, candidate_bytes=1)
+    )
+    result = runtime.prepare_production_report(source, captured, baseline)
+    assert result.text is baseline
+    assert result.writer_reason == "v2-budget-refused"
+    assert result.selection.selected_version == "v1"
+
+
+def test_v2_candidate_preserves_legacy_results_and_receipts():
+    import json
+
+    from code_forge.disposition import Disposition
+    from code_forge.state import FindingDiagnosticKind, StateFinding
+
+    source = fixture_state("product")
+    source.findings.extend(
+        [
+            StateFinding(
+                "MUTATION_ERROR",
+                "mutation-evidence-error",
+                "INFRA",
+                Disposition.CONFIRMED,
+                "<mutation>",
+                [0, 0],
+                "failed",
+                diagnostic_kind=FindingDiagnosticKind.MUTATION_INFRA,
+            ),
+            StateFinding(
+                "RECEIPT_UNTRUSTED",
+                "audit",
+                "UNTRUSTED",
+                Disposition.UNCERTAIN,
+                "a.py",
+                [1, 1],
+                "audit",
+            ),
+        ]
+    )
+    captured = context()
+    baseline = build_owned_report_pair(source, captured, limits=LIMITS).baseline
+    result = runtime.prepare_production_report(source, captured, baseline)
+    assert result.writer_reason == "v2-prepared"
+    old_doc = json.loads(baseline.stdout)
+    new_doc = json.loads(result.text.stdout)
+    assert old_doc["runs"][0]["properties"]["receiptAudit"]
+    assert old_doc["runs"][0]["results"]
+    old_block = old_doc["runs"][0]["properties"].pop("report_classification")
+    new_block = new_doc["runs"][0]["properties"].pop("report_classification")
+    assert old_doc == new_doc
+    assert old_block["schema"] == "forge-report-classification/v1"
+    assert new_block["product_list_count"] == len(old_doc["runs"][0]["results"]) == 1
+    assert new_block["execution"][0]["diagnostic"] == {
+        "kind": "mutation-infra",
+        "basis": "inherited-predicate",
+        "observation_scope": "persisted-record-unbound",
+        "text": None,
+    }
+    assert [row["diagnostic"]["kind"] for row in new_block["gate"]] == ["receipt-audit"]

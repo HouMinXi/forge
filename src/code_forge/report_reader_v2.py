@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Experimental #400 S1b byte reader; no defaults, I/O or consumer wiring.
+"""Byte reader for the opt-in report v2 path; no defaults or I/O.
 
 Every limit is caller-supplied. Depth counts containers with the document root
 at one. Record limits bound both results and total classification occurrences.

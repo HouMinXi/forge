@@ -291,6 +291,30 @@ Old report files are not rewritten, and this does not add change analysis.
 If an opted-in v2 report falls back to v1, the fallback retains these v1
 evidence fields. Native v2 fields remain unchanged.
 
+**Report classification v2 (opt-in, CI):** Request it with
+`code-forge review --report-version v2 --mode ci` (CI mode must be selected
+separately) or `forge_review(report_version="v2")` for MCP inline/job calls.
+The request does not guarantee selection: check
+`runs[0].properties.report_classification.schema` for
+`forge-report-classification/v2`, or MCP `report_reader.selected_version`
+(`structuredContent.report_reader` inline,
+`structuredContent.result.report_reader` after polling). A successful CLI v2
+emission adds `code-forge: report-v2 execution-diagnostics=...` to stderr.
+Refusal or fallback restores the original v1 streams and adds
+`code-forge: report-v2 unavailable; using unchanged v1 report [<reason>]` only
+when it fits the stderr budget; otherwise stderr stays unchanged. MCP job
+version is fixed at creation and selects from original stdout bytes; timeout
+or lost stdout is unavailable. v1 remains the default for historical
+compatibility; default and explicit v1 omit `report_reader`, and legacy
+`report_classification` keeps v1 semantics. LOCAL, canary, whole-file,
+cross-repository, kernel-context, gate-check, historical readers and other
+surfaces are deferred and reject v2; `forge_gate_check` accepts only v1.
+Presentation limits (legacy 1,048,576 characters; reader 8 MiB, depth 64,
+50,000 records; owned admission 1,000,000 nodes, 8 Mi characters, 50,000
+findings; candidate stderr 1 MiB) never drop products or truncate JSON. See
+[production-opt-in.md](gsd/future-direction/400-report-classification-v2/production-opt-in.md)
+for the compatibility rationale and full decision record.
+
 **Live host attribution (default CI SARIF v1):** when a review has live
 attribution, its SARIF may include `runs[0].properties.hostAttribution`.
 Version `1` contains `attributedInterruptCount` (uniquely matched no-JSON

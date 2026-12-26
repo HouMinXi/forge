@@ -2128,6 +2128,81 @@ class StateMachine:
             )
         )
 
+    def _hold_dismissed_slices_for_attempt(self) -> list[str]:
+        """Exact sliced claims a HOLD changed from UNCERTAIN to DISMISSED."""
+        history = self._product_history()
+        if not history:
+            return []
+        previous = history[-1]
+        window = self._state.earned_clean_window
+        scope = window.get("reviewed_repositories") if isinstance(window, dict) else None
+        if (
+            not is_host_round(previous)
+            or previous.get("source_hash") != self.source_hash
+            or previous.get("reviewed_repositories") != scope
+        ):
+            return []
+        previous_slices = self._slice_snapshot(previous)
+        if not previous_slices:
+            return []
+        dismissed = {
+            identity
+            for finding in reporting_product_findings(self._state.findings)
+            if finding.disposition == Disposition.DISMISSED
+            and (identity := self._slice_history_identity(finding)) is not None
+            and previous_slices.get(identity) == Disposition.UNCERTAIN.value
+        }
+        return sorted(dismissed)
+
+    def _validated_hold_dismissed_slices(self) -> list[tuple[int, list[str]]]:
+        """Return prior host carries only when the previous snapshot was UNCERTAIN."""
+        carries: list[tuple[int, list[str]]] = []
+        previous_product: dict | None = None
+        window = self._state.earned_clean_window
+        scope = window.get("reviewed_repositories") if isinstance(window, dict) else None
+        for row in self._state.round_history:
+            if not isinstance(row, dict):
+                continue
+            row_round = row.get("round")
+            if isinstance(row_round, int) and row_round >= self._state.round:
+                break
+            if "hold_dismissed_slices" in row:
+                raw = row.get("hold_dismissed_slices")
+                valid_shape = (
+                    isinstance(raw, list)
+                    and bool(raw)
+                    and all(isinstance(identity, str) and identity for identity in raw)
+                    and len(raw) == len(set(raw))
+                )
+                if (
+                    valid_shape
+                    and is_host_round(row)
+                    and isinstance(row_round, int)
+                    and row.get("source_hash") == self.source_hash
+                    and previous_product is not None
+                    and is_host_round(previous_product)
+                    and previous_product.get("source_hash") == self.source_hash
+                    and previous_product.get("reviewed_repositories")
+                    == row.get("reviewed_repositories")
+                    == scope
+                    and isinstance(previous_product.get("slice_candidate_dispositions"), dict)
+                ):
+                    previous_slices = self._slice_snapshot(previous_product)
+                    admitted = [
+                        identity
+                        for identity in raw
+                        if previous_slices.get(identity) == Disposition.UNCERTAIN.value
+                    ]
+                    if admitted:
+                        carries.append((row_round, admitted))
+            if not is_host_round(row):
+                previous_product = row
+            elif row.get("clean_credit_action") != "pending" and isinstance(
+                row.get("dispositions"), dict
+            ):
+                previous_product = row
+        return carries
+
     def _begin_host_attempt(self, round_index: int) -> None:
         self._settled_preserve_round = None
         # #114: an attempt that fails before its L2 starts (which clears it
@@ -2179,6 +2254,9 @@ class StateMachine:
         }
         if self.local_contract_sha256 is not None:
             row["local_contract_sha256"] = self.local_contract_sha256
+        hold_dismissed = self._hold_dismissed_slices_for_attempt()
+        if hold_dismissed:
+            row["hold_dismissed_slices"] = hold_dismissed
         self._state.round_history.append(row)
         self._persist_state()
 
@@ -7216,11 +7294,22 @@ class StateMachine:
                 for fp in snapshot.get("dispositions", {}):
                     latest_disps.pop(fp, None)
             latest_disps.update(self._unsliced_snapshot(snapshot))
-        latest_slices = {
-            identity: disp
-            for snapshot in history
-            for identity, disp in self._slice_snapshot(snapshot).items()
-        }
+        latest_slices: dict[str, str] = {}
+        latest_slice_rounds: dict[str, object] = {}
+        for snapshot in history:
+            row_round = snapshot.get("round")
+            for identity, disp in self._slice_snapshot(snapshot).items():
+                latest_slices[identity] = disp
+                latest_slice_rounds[identity] = row_round
+        for carry_round, identities in self._validated_hold_dismissed_slices():
+            for identity in identities:
+                observed_round = latest_slice_rounds.get(identity)
+                if observed_round is not None and (
+                    not isinstance(observed_round, int) or observed_round >= carry_round
+                ):
+                    continue
+                latest_slices[identity] = Disposition.DISMISSED.value
+                latest_slice_rounds[identity] = carry_round
         # HOLD decisions are persisted after the last review snapshot.
         # Sliced candidates share a bucket with distinct claims and must
         # not leak into the bucket map. An acquired singleton is one exact
@@ -7236,11 +7325,12 @@ class StateMachine:
         # has usable content but cannot promote its old bucket ruling
         # to an exact claim ruling just because we can hash it now.
         last_claims = self._slice_snapshot(history[-1]) if history else {}
-        latest_slices.update(
-            (identity, disp)
+        hold_slices = {
+            identity: disp
             for identity, disp in self._slice_history_dispositions(self._state.findings).items()
             if identity in last_claims
-        )
+        }
+        latest_slices.update(hold_slices)
         for f in findings:
             identity = self._slice_history_identity(f)
             prior = (
