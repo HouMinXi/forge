@@ -15,6 +15,7 @@ from unittest.mock import patch, MagicMock, Mock
 import pytest
 
 from code_forge import json_cut
+import code_forge.llm_invoke as invoke
 from code_forge.llm_invoke import (
     llm_invoke,
     LLMInvokeError,
@@ -4724,7 +4725,9 @@ class TestBadJsonRetry:
 
         assert result.content == {"findings": [{"ok": True}]}
         assert calls[0] == 2, "bad JSON must draw a fresh attempt"
-        assert result.usage.output_tokens == 8
+        # Both replies spent tokens; the retryable failure is recorded once.
+        assert result.usage.input_tokens == 30
+        assert result.usage.output_tokens == 13
 
     def test_persistent_bad_json_exhausts_attempts_with_kind(self):
         from code_forge.llm_invoke import _invoke_api
@@ -8355,3 +8358,155 @@ def test_zero_width_next_to_real_text_is_still_an_answer():
             _invoke_openai("p", _runaway_backend(max_tokens=4096), api_key="k", timeout_s=10)
     assert isinstance(exc_info.value, _TruncatedResponse)
     assert "without emitting answer" not in str(exc_info.value)
+
+
+def test_wider_reasoning_runaway_settles_duration_once(monkeypatch):
+    """The wider retry's reasoning runaway settles the call duration once.
+
+    truncation 800/4096, runaway inside the continuation 900/4096, a failed
+    continuation attempt 11/17, then a runaway while widening 8/4096. The
+    second runaway ends the call inside the wider retry; the outer handler
+    settles elapsed time and keeps the ledger total without adding it twice.
+    """
+    monkeypatch.setenv("K", "key")
+    clock = [100.0]
+    monkeypatch.setattr(time, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(time, "sleep", lambda delay: clock.__setitem__(0, clock[0] + delay))
+    replies = [
+        _mock_body(_capped_json(_PARTIAL, 800, 4096)),
+        _mock_body(_runaway_body(900, 4096)),
+        _mock_body(_stop_json("invalid", 11, 17)),
+        _mock_body(_runaway_body(8, 4096)),
+    ]
+
+    def respond(*args, **kwargs):
+        clock[0] += 1.0
+        return replies.pop(0)
+
+    backend = dataclasses.replace(_runaway_backend(max_tokens=4096), output_token_limit=32768)
+    with patch("urllib.request.urlopen", side_effect=respond) as opened:
+        with pytest.raises(LLMInvokeError) as exc_info:
+            llm_invoke("p", backend=backend, max_attempts=6, initial_delay_s=0)
+    assert opened.call_count == 4
+    error = exc_info.value
+    assert getattr(error, "reasoning_runaway", False)
+    assert error.retryable is False
+    assert error.observed_usage.input_tokens == 800 + 900 + 11 + 8
+    assert error.observed_usage.output_tokens == 4096 + 4096 + 17 + 4096
+    assert error.usage is error.observed_usage
+    assert error.duration_s == 6.0
+    assert error._duration_observed is True
+
+
+def test_continuation_second_runaway_settles_duration_once(monkeypatch):
+    """A second runaway inside the continuation settles elapsed duration once.
+
+    truncation 800/4096, continuation runaway 900/4096, then another
+    continuation runaway 8/4096 stops the call before widening. The error
+    keeps all three replies and the elapsed time is settled once.
+    """
+    monkeypatch.setenv("K", "key")
+    clock = [100.0]
+    monkeypatch.setattr(time, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(time, "sleep", lambda delay: clock.__setitem__(0, clock[0] + delay))
+    replies = [
+        _mock_body(_capped_json(_PARTIAL, 800, 4096)),
+        _mock_body(_runaway_body(900, 4096)),
+        _mock_body(_runaway_body(8, 4096)),
+    ]
+
+    def respond(*args, **kwargs):
+        clock[0] += 1.0
+        return replies.pop(0)
+
+    backend = dataclasses.replace(_runaway_backend(max_tokens=4096), output_token_limit=32768)
+    with patch("urllib.request.urlopen", side_effect=respond) as opened:
+        with pytest.raises(LLMInvokeError) as exc_info:
+            llm_invoke("p", backend=backend, max_attempts=6, initial_delay_s=0)
+    assert opened.call_count == 3
+    error = exc_info.value
+    assert getattr(error, "reasoning_runaway", False)
+    assert error.retryable is False
+    assert error.observed_usage.input_tokens == 800 + 900 + 8
+    assert error.observed_usage.output_tokens == 4096 * 3
+    assert error.duration_s == 5.0
+    assert error._duration_observed is True
+
+
+@pytest.mark.parametrize("error_cls", [invoke.AuditPersistenceError, invoke.SendDeadlineError])
+@pytest.mark.parametrize("strategy", ["literal", "count"])
+@pytest.mark.parametrize(
+    "observed_usage",
+    [None, invoke.Usage(known_fields=frozenset())],
+    ids=["unobserved", "explicit_empty_known_fields"],
+)
+def test_outer_excerpt_control_with_unknown_failed_usage_keeps_initial_usage(
+    monkeypatch, error_cls, strategy, observed_usage
+):
+    """A control stop with no failed usage keeps the initial reply's usage.
+
+    The correction call spent unknown tokens, but AuditPersistenceError and
+    SendDeadlineError carry control rather than a failed reply. Their special
+    case must not intersect the initial known fields with an empty Usage.
+    When the stop explicitly reports an empty observation instead, the prior
+    counts are summed but stay unknown: docs/receipt-format.md:149-150 says
+    unknown usage stays unknown.
+    """
+    from types import SimpleNamespace
+
+    from code_forge.reviewer_json import REVIEW_REPLY_KEYS
+    from tests._literal_excerpt_fixtures import BAD, DIFF, literal_backend, literal_envelope
+    from tests.test_count_excerpt_recovery import count_reply, source_diff
+
+    if strategy == "literal":
+        payload = json.loads(literal_envelope(BAD))
+        diff = DIFF
+    else:
+        payload = count_reply()
+        diff = source_diff()
+    clock = [100.0]
+    monkeypatch.setattr(invoke.time, "monotonic", lambda: clock[0])
+    primary = error_cls()
+    if observed_usage is not None:
+        primary.observed_usage = observed_usage
+    assert primary.observed_usage is observed_usage and primary.usage is None
+    calls = []
+
+    def fail(*args, **kwargs):
+        calls.append(kwargs)
+        clock[0] += 2.0
+        raise primary
+
+    monkeypatch.setattr(invoke, "llm_invoke", fail)
+    started = clock[0]
+    result = invoke.LLMResult(
+        payload,
+        usage=invoke.Usage(2, 3, 0),
+        duration_s=1.5,
+        raw_response=json.dumps(payload),
+    )
+
+    with pytest.raises(error_cls) as caught:
+        invoke._maybe_correct_literal_excerpts(
+            result,
+            prompt="synthetic review",
+            backend=literal_backend(monkeypatch),
+            reply_keys=REVIEW_REPLY_KEYS,
+            review_diff=diff,
+            allowance=invoke._ExcerptCorrectionAllowance(1),
+            entry_started_at=started,
+            entry_deadline=started + 10,
+            audit_scope=SimpleNamespace(strict=True, disabled=False),
+            timeout_s=10,
+        )
+
+    assert caught.value is primary
+    assert len(calls) == 1
+    assert primary.observed_usage == invoke.Usage(2, 3, 0)
+    if observed_usage is None:
+        assert primary.observed_usage.known_fields == frozenset(invoke._USAGE_FIELDS)
+        assert primary.usage == invoke.Usage(2, 3, 0)
+    else:
+        assert primary.observed_usage.known_fields == frozenset()
+        assert primary.usage is None
+    assert primary.duration_s == 3.5

@@ -16,7 +16,7 @@ import pytest
 from code_forge.baseline import ResolvedReview
 from code_forge.disposition import Disposition
 from code_forge.falsify import StubFalsifier
-from code_forge.llm_invoke import LLMResult, Usage
+from code_forge.llm_invoke import LLMInvokeError, LLMResult, SendDeadlineError, Usage
 from code_forge.outlet_c import run_outlet_c
 from code_forge.state import Verdict, load_state, validate_round_history
 from code_forge.verify import parse_diff_files, run_verify
@@ -1167,12 +1167,33 @@ def test_c3v2_run_chunk_counts_every_outcome_and_sums_chunks(tmp_path, monkeypat
     # A spawn exception yields no response: nothing recorded for that pass.
     def boom(p, d):
         if p == "expert":
-            raise RuntimeError("constructed spawn failure")
+            error = RuntimeError("constructed spawn failure")
+            error.duration_s = 2.0
+            raise error
+        if p == "adversarial":
+            raise LLMInvokeError("unavailable")
         return outcomes["qodo"]
 
     failed = _c3_counting_call()
-    _run_chunk(_C3_DIFF_P, boom, ("qodo", "expert"), attempted=[], rejection_state=failed)
+    failed.pass_usage = []
+    _run_chunk(
+        _C3_DIFF_P,
+        boom,
+        ("qodo", "expert", "adversarial"),
+        attempted=[],
+        rejection_state=failed,
+    )
     assert failed.reviewer_responses == {"qodo": 1}
+    assert [row["duration_s"] for row in failed.pass_usage] == [None, 2.0, None]
+
+    control = _c3_counting_call()
+    control.pass_usage = []
+
+    def control_boom(p, d):
+        raise SendDeadlineError()
+
+    _run_chunk(_C3_DIFF_P, control_boom, ("adversarial",), attempted=[], rejection_state=control)
+    assert [row["duration_s"] for row in control.pass_usage] == [None]
 
     # No owner: nothing anywhere records (count-without-owner). Every owner
     # used above is a live bystander of this ownerless run and must keep its

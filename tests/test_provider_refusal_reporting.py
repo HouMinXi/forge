@@ -8,7 +8,12 @@ import pytest
 from code_forge.backend import BackendConfig, probe_backend_live
 from code_forge.baseline import ResolvedReview
 from code_forge.factories import build_l1_provider
-from code_forge.llm_invoke import ProviderRefusalError
+from code_forge.llm_invoke import (
+    InvocationCancelledError,
+    LLMInvokeError,
+    ProviderRefusalError,
+    SendDeadlineError,
+)
 from code_forge.state import (
     Disposition,
     PassOutcome,
@@ -40,6 +45,33 @@ def test_refusal_kind_survives_public_metadata_filter(include_private_details):
     assert finding.provider_failure["usage"]["output_tokens"] == 7
     assert not finding.is_timeout and finding.diagnostic_kind is None
     assert derive_pass_outcomes([finding])["qodo"] == PassOutcome.ERROR
+
+
+def test_provider_failure_duration_marks_unobserved_zero_unavailable():
+    finding = StateFinding(
+        id="l1-qodo-invoke-fail",
+        fingerprint="invoke-fail-qodo",
+        source="INFRA",
+        disposition=Disposition.CONFIRMED,
+        file="<llm-invoke>",
+        line_range=[0, 0],
+        description="acquisition failed",
+    )
+
+    record_provider_failure(finding, LLMInvokeError("unavailable"))
+    assert finding.provider_failure["duration_s"] is None
+
+    record_provider_failure(finding, LLMInvokeError("unavailable", duration_s=0.0))
+    assert finding.provider_failure["duration_s"] == 0.0
+
+    record_provider_failure(finding, LLMInvokeError("unavailable", duration_s=2.0))
+    assert finding.provider_failure["duration_s"] == 2.0
+
+    record_provider_failure(finding, SendDeadlineError())
+    assert finding.provider_failure["duration_s"] is None
+
+    record_provider_failure(finding, InvocationCancelledError())
+    assert finding.provider_failure["duration_s"] is None
 
 
 def test_probe_reports_refusal_without_schema_or_capacity_advice(monkeypatch):

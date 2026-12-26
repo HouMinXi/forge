@@ -36,6 +36,7 @@ from collections.abc import Callable, Mapping, Sequence
 from typing import Any, Optional, TYPE_CHECKING
 
 from . import progress
+from ._duration import _observed_duration
 from .backend import BackendConfig, check_headers, check_output_token_limit, check_params
 from .errors import CliError
 from .json_cut import json_cut_at_eof, json_cut_inside_string
@@ -94,7 +95,7 @@ class LLMInvokeError(Exception):
         message: str,
         exit_code: int = -1,
         stderr: str = "",
-        duration_s: float = 0.0,
+        duration_s: float | None = None,
         is_timeout: bool = False,
         retryable: bool = True,
         retry_after: float | None = None,
@@ -106,7 +107,8 @@ class LLMInvokeError(Exception):
         super().__init__(message)
         self.exit_code = exit_code
         self.stderr = stderr
-        self.duration_s = duration_s
+        self._duration_observed = duration_s is not None
+        self.duration_s = 0.0 if duration_s is None else duration_s
         self.is_timeout = is_timeout
         self.retryable = retryable
         self.retry_after = retry_after
@@ -158,7 +160,7 @@ class AuditPersistenceError(LLMInvokeError):
 class SendDeadlineError(LLMInvokeError):
     """Typed terminal stop for a host-consumed, pre-network send budget."""
 
-    def __init__(self, *, duration_s: float = 0.0):
+    def __init__(self, *, duration_s: float | None = None):
         super().__init__(
             "invocation send deadline expired before network entry",
             duration_s=duration_s,
@@ -179,7 +181,6 @@ class InvocationCancelledError(LLMInvokeError):
     def __init__(self) -> None:
         super().__init__(
             "invocation cancelled after coordinator unwind; further dispatch denied",
-            duration_s=0.0,
             is_timeout=False,
             retryable=False,
             kind="cancelled",
@@ -532,6 +533,94 @@ def _with_recorded_usage(error, recorded):
     return error
 
 
+def _attach_cancelled_usage(error, recorded):
+    """Attach this invocation's ledger once.
+
+    The marker is scoped to the error object. Outer call segments add their
+    own already-observed usage with ``_settle_segment``.
+    """
+    if recorded is None or getattr(error, "_invoke_cancel_usage_attached", False):
+        return error
+    _with_recorded_usage(error, recorded)
+    error._invoke_cancel_usage_attached = True
+    return error
+
+
+def _call_usage_before_stop(ledger, initial_syntax_usage):
+    """Return the call total already known when a pre-network stop cancels dispatch."""
+    prior = ledger.usage
+    if initial_syntax_usage is not None:
+        prior = _sum_usage(prior, initial_syntax_usage) if prior is not None else initial_syntax_usage
+    return prior
+
+
+def _settle_duration(error, started_at=None, *, base_duration=0.0):
+    """Set duration to a validated base plus the larger of current and elapsed."""
+    elapsed = _observed_duration(0.0 if started_at is None else time.monotonic() - started_at) or 0.0
+    current = _observed_duration(getattr(error, "duration_s", None)) or 0.0
+    base = _observed_duration(base_duration) or 0.0
+    error.duration_s = base + max(current, elapsed)
+    error._duration_observed = True
+    return error
+
+
+def _settle_entry_duration(error, result_duration, entry_started_at):
+    """Settle an entry-gate stop without double-counting the initial call."""
+    elapsed = _observed_duration(time.monotonic() - entry_started_at) or 0.0
+    current = _observed_duration(getattr(error, "duration_s", None)) or 0.0
+    initial = _observed_duration(result_duration) or 0.0
+    error.duration_s = max(current, initial, elapsed)
+    error._duration_observed = True
+    return error
+
+
+def _is_normalized_audit_deadline(error):
+    """Return whether a deadline wrapper came from host-audit late admission."""
+    if not isinstance(error, SendDeadlineError):
+        return False
+    cause = getattr(error, "__cause__", None)
+    if cause is None:
+        return False
+    from .invocation_send_audit import SendDeadlineBeforeNetwork
+
+    source = getattr(cause, "_forge_deadline_source", None)
+    if source is not None and source != "audit":
+        return False
+    if getattr(error, "_forge_deadline_source", None) not in (None, "audit"):
+        return False
+    if getattr(cause, "_forge_non_audit_deadline", False) is True:
+        return False
+    return isinstance(cause, SendDeadlineBeforeNetwork)
+
+
+def _is_shared_deadline_error(error):
+    if not isinstance(error, SendDeadlineError) or _is_normalized_audit_deadline(error):
+        return False
+    source = getattr(error, "_forge_deadline_source", None)
+    if source is not None:
+        return source == "shared"
+    cause = getattr(error, "__cause__", None)
+    source = getattr(cause, "_forge_deadline_source", None)
+    if source is not None:
+        return source == "shared"
+    return _INVOKE_SHARED_DEADLINE.get() is not None
+
+
+def _settle_segment(error, recorded, *, started_at=None, base_duration=0.0):
+    """Add one owning call segment's usage and duration to an escaping error."""
+    _with_recorded_usage(error, recorded)
+    return _settle_duration(error, started_at, base_duration=base_duration)
+
+
+def _set_observed_duration(error, duration):
+    observed = _observed_duration(duration)
+    if observed is None:
+        return error
+    error.duration_s = observed
+    error._duration_observed = True
+    return error
+
+
 def _response_error_usage(usage_data: dict, api_format: str) -> Usage | None:
     """A partial primary report cannot stand in for a complete error Usage."""
     usage = _observed_usage(usage_data, api_format)
@@ -760,6 +849,12 @@ _IDLE_READ_TIMEOUT_OVERRIDE: contextvars.ContextVar[int | None] = contextvars.Co
 _INVOKE_SHARED_DEADLINE: contextvars.ContextVar[float | None] = contextvars.ContextVar(
     "_INVOKE_SHARED_DEADLINE", default=None
 )
+_IN_EXCERPT_REPAIR: contextvars.ContextVar[bool] = contextvars.ContextVar(
+    "_IN_EXCERPT_REPAIR", default=False
+)
+_TRANSPORT_DEADLINE_SOURCE: contextvars.ContextVar[str] = contextvars.ContextVar(
+    "_TRANSPORT_DEADLINE_SOURCE", default="audit"
+)
 
 
 def _effective_idle_read_timeout_s() -> int:
@@ -774,10 +869,14 @@ def _sleep_bounded_by_shared_deadline(delay_s: float, *, started_at: float) -> N
         return
     remaining = shared - time.monotonic()
     if remaining <= 0:
-        raise SendDeadlineError(duration_s=max(0.0, time.monotonic() - started_at))
+        error = SendDeadlineError(duration_s=max(0.0, time.monotonic() - started_at))
+        error._forge_deadline_source = "shared"
+        raise error
     if delay_s >= remaining:
         _sleep_with_invocation_send_gate(max(0.0, remaining))
-        raise SendDeadlineError(duration_s=max(0.0, time.monotonic() - started_at))
+        error = SendDeadlineError(duration_s=max(0.0, time.monotonic() - started_at))
+        error._forge_deadline_source = "shared"
+        raise error
     _sleep_with_invocation_send_gate(delay_s)
 
 
@@ -857,6 +956,31 @@ def _is_explicit_local_url(url: str) -> bool:
     )
 
 
+def _clamp_transport_timeouts(timeout_s, shared_deadline, policy):
+    now = time.monotonic()
+    shared_remaining = shared_deadline - now if shared_deadline is not None else None
+    policy_remaining = (
+        policy.deadline - now if policy is not None and policy.deadline is not None else None
+    )
+    if (
+        shared_remaining is not None
+        and shared_remaining <= 0
+        and (policy_remaining is None or shared_deadline <= policy.deadline)
+    ):
+        error = SendDeadlineError()
+        error._forge_deadline_source = "shared"
+        raise error
+    if policy_remaining is not None and policy_remaining <= 0:
+        error = SendDeadlineError()
+        error._forge_deadline_source = "policy"
+        raise error
+    if shared_remaining is not None:
+        timeout_s = min(timeout_s, shared_remaining)
+    if policy_remaining is not None:
+        timeout_s = min(timeout_s, policy_remaining)
+    return timeout_s
+
+
 def _open_url(req, timeout_s, *, local_fixture: bool = False):
     """Open a request; corrections and explicit local checks refuse redirects.
 
@@ -875,12 +999,8 @@ def _open_url(req, timeout_s, *, local_fixture: bool = False):
     if send_gate is not None and not controlled:
         send_gate.admit()
     shared_deadline = _INVOKE_SHARED_DEADLINE.get()
-    if shared_deadline is not None:
-        remaining_shared = shared_deadline - time.monotonic()
-        if remaining_shared <= 0:
-            raise SendDeadlineError()
-        timeout_s = min(timeout_s, remaining_shared)
     policy = _CORRECTION_READ_POLICY.get()
+    timeout_s = _clamp_transport_timeouts(timeout_s, shared_deadline, policy)
     budget = _OPENAI_POST_BUDGET.get()
     if policy is not None or budget is not None or controlled or local_fixture:
         from .invocation_redirect import _NoRedirect
@@ -889,11 +1009,7 @@ def _open_url(req, timeout_s, *, local_fixture: bool = False):
         # through an ambient proxy. Ordinary transport remains unchanged.
         handlers = [urllib.request.ProxyHandler({})] if local_fixture else []
         opener = urllib.request.build_opener(*handlers, _NoRedirect())
-        if policy is not None and policy.deadline is not None:
-            remaining = policy.deadline - time.monotonic()
-            if remaining <= 0:
-                raise SendDeadlineError()
-            timeout_s = min(timeout_s, remaining)
+        timeout_s = _clamp_transport_timeouts(timeout_s, shared_deadline, policy)
         if controlled:
             if budget is not None:
                 budget.check(req)
@@ -3078,18 +3194,24 @@ class _ExcerptCorrectionAllowance:
             return True
 
 
-def _correction_transport_deadline(timeout_s: float) -> float:
+def _correction_transport_deadline(timeout_s: float, *, record_source: bool = False) -> float:
     """Clamp send/read socket deadlines to active correction or shared budget (does not preempt sync OS DNS)."""
     deadline = time.monotonic() + timeout_s
-    policy = _CORRECTION_READ_POLICY.get()
-    if policy is not None and policy.deadline is not None:
-        deadline = min(deadline, policy.deadline)
+    source = "audit"
     shared = _INVOKE_SHARED_DEADLINE.get()
-    if shared is not None:
-        deadline = min(deadline, shared)
+    if shared is not None and shared <= deadline:
+        deadline = shared
+        source = "shared"
+    policy = _CORRECTION_READ_POLICY.get()
+    if policy is not None and policy.deadline is not None and policy.deadline < deadline:
+        deadline = policy.deadline
+        source = "policy"
     binding = capture_admission()
-    if binding is not None:
-        deadline = min(deadline, binding.controller.deadline)
+    if binding is not None and binding.controller.deadline < deadline:
+        deadline = binding.controller.deadline
+        source = "binding"
+    if record_source:
+        _TRANSPORT_DEADLINE_SOURCE.set(source)
     return deadline
 
 
@@ -3374,6 +3496,9 @@ def _maybe_correct_literal_excerpts(
     # Check the clock before spending a slot: an expired window must not consume
     # global budget that a later pass could still use.
     remaining = entry_deadline - time.monotonic()
+    shared_deadline = _INVOKE_SHARED_DEADLINE.get()
+    if shared_deadline is not None:
+        remaining = min(remaining, shared_deadline - time.monotonic())
     if remaining < 1:
         return result
     try:
@@ -3388,9 +3513,17 @@ def _maybe_correct_literal_excerpts(
     # Prompt construction is part of the original window, not a reason to
     # start a fresh timeout. An expired prompt must not spend a paid slot.
     remaining = entry_deadline - time.monotonic()
+    shared_deadline = _INVOKE_SHARED_DEADLINE.get()
+    if shared_deadline is not None:
+        remaining = min(remaining, shared_deadline - time.monotonic())
     if remaining < 1:
         return result
-    _check_invocation_send_gate()
+    try:
+        _check_invocation_send_gate()
+    except InvocationCancelledError as control:
+        _with_recorded_usage(control, result.usage)
+        _settle_entry_duration(control, result.duration_s, entry_started_at)
+        raise
     if not owner.reserve():
         return result
     budget = int(min(_EXCERPT_CORRECTION_TIMEOUT_CAP, remaining))
@@ -3439,13 +3572,33 @@ def _maybe_correct_literal_excerpts(
         # Control failures escape by identity; the successful initial call
         # still contributes its observed cost exactly once.
         if isinstance(error, LLMInvokeError):
-            if getattr(error, "review_pre_network", False) is True:
-                _with_recorded_usage(error, result.usage)
+            if isinstance(error, SendDeadlineError) and _is_normalized_audit_deadline(error):
                 return
-            total = _sum_usage(result.usage, failed_usage(error))
+            if (
+                isinstance(error, InvocationCancelledError)
+                or getattr(error, "review_pre_network", False) is True
+            ):
+                _settle_segment(
+                    error,
+                    result.usage,
+                    started_at=started,
+                    base_duration=result.duration_s,
+                )
+                return
+            failed = failed_usage(error)
+            if (
+                not failed.known_fields
+                and error.observed_usage is None
+                and error.usage is None
+                and isinstance(error, (AuditPersistenceError, SendDeadlineError))
+            ):
+                _with_recorded_usage(error, result.usage)
+                _settle_duration(error, started, base_duration=result.duration_s)
+                return
+            total = _sum_usage(result.usage, failed)
             error.observed_usage = total
             error.usage = total if {"input_tokens", "output_tokens"} <= total.known_fields else None
-            error.duration_s = result.duration_s + max(error.duration_s, time.monotonic() - started)
+            _settle_duration(error, started, base_duration=result.duration_s)
 
     try:
         correction = llm_invoke(
@@ -3465,7 +3618,7 @@ def _maybe_correct_literal_excerpts(
             **({"_audit_scope": audit_scope} if audit_scope is not None else {}),
         )
     except (MemoryError, KeyboardInterrupt, SystemExit, InvocationCancelledError) as control:
-        if getattr(control, "review_pre_network", False) is True:
+        if isinstance(control, InvocationCancelledError):
             retain_control_cost(control)
         raise
     except (AuditPersistenceError, SendDeadlineError) as control:
@@ -3751,6 +3904,8 @@ def llm_invoke(
         entry_started_at = None
         entry_deadline = None
 
+    _shared_tok = None
+    _idle_tok = None
     if backend.type == "cli":
         if type(backend.output_token_limit) is not int or backend.output_token_limit != 0:
             raise LLMInvokeError(
@@ -3781,10 +3936,18 @@ def llm_invoke(
                     "applied. Remove them, or make this an api backend." % (backend.name, field),
                     retryable=False,
                 )
-        _cli_timeout = max(1, int(shared_deadline_s)) if shared_deadline_s is not None else timeout_s
-        result = _invoke_cli(
-            prompt, backend, _cli_timeout, reply_keys=reply_keys, strict_response=strict_response
-        )
+        _cli_timeout = min(timeout_s, shared_deadline_s) if shared_deadline_s is not None else timeout_s
+        if shared_deadline_s is not None:
+            _shared_tok = _INVOKE_SHARED_DEADLINE.set(time.monotonic() + float(shared_deadline_s))
+        try:
+            result = _invoke_cli(
+                prompt, backend, _cli_timeout, reply_keys=reply_keys, strict_response=strict_response
+            )
+        except BaseException:
+            if _shared_tok is not None:
+                _INVOKE_SHARED_DEADLINE.reset(_shared_tok)
+                _shared_tok = None
+            raise
     elif backend.type == "api":
         _idle_tok = (
             _IDLE_READ_TIMEOUT_OVERRIDE.set(idle_timeout_s)
@@ -3812,73 +3975,99 @@ def llm_invoke(
                 _audit_scope=audit_scope,
                 _audit_cause=_audit_cause,
             )
-        finally:
+        except BaseException:
             if _shared_tok is not None:
                 _INVOKE_SHARED_DEADLINE.reset(_shared_tok)
+                _shared_tok = None
+            raise
+        finally:
             if _idle_tok is not None:
                 _IDLE_READ_TIMEOUT_OVERRIDE.reset(_idle_tok)
+                _idle_tok = None
     else:
         raise LLMInvokeError("unsupported backend type: %r" % backend.type)
 
-    if not strict_response and _needs_excerpt_repair(
-        result.content, expected_keys, l1_evidence_required=l1_evidence_required
-    ):
-        _check_invocation_send_gate()
-        try:
-            repaired, extra, extra_s = _repair_missing_excerpts(
-                result.content,
-                prompt,
-                backend,
-                timeout_s,
-                l1_evidence_required=l1_evidence_required,
-                reply_keys=reply_keys,
-                **({"_audit_scope": audit_scope} if audit_scope is not None else {}),
+    try:
+        if not strict_response and _needs_excerpt_repair(
+            result.content, expected_keys, l1_evidence_required=l1_evidence_required
+        ):
+            try:
+                _check_invocation_send_gate()
+            except InvocationCancelledError as stop:
+                _settle_segment(stop, result.usage, base_duration=result.duration_s)
+                raise
+            try:
+                repaired, extra, extra_s = _repair_missing_excerpts(
+                    result.content,
+                    prompt,
+                    backend,
+                    timeout_s,
+                    l1_evidence_required=l1_evidence_required,
+                    reply_keys=reply_keys,
+                    **({"_audit_scope": audit_scope} if audit_scope is not None else {}),
+                )
+            except LLMInvokeError as stop:
+                if (
+                    isinstance(stop, InvocationCancelledError)
+                    or getattr(stop, "review_pre_network", False) is True
+                    or (_is_shared_deadline_error(stop))
+                    or not _blocking_send_audit_failed(audit_scope)
+                ) and not (isinstance(stop, SendDeadlineError) and _is_normalized_audit_deadline(stop)):
+                    _settle_segment(stop, result.usage, base_duration=result.duration_s)
+                raise
+            result = LLMResult(
+                content=repaired,
+                usage=_sum_usage(result.usage, extra),
+                duration_s=result.duration_s + extra_s,
+                is_truncated=result.is_truncated,
             )
-        except LLMInvokeError as stop:
-            if getattr(stop, "review_pre_network", False) is True:
-                _with_recorded_usage(stop, result.usage)
-            raise
-        result = LLMResult(
-            content=repaired,
-            usage=_sum_usage(result.usage, extra),
-            duration_s=result.duration_s + extra_s,
-            is_truncated=result.is_truncated,
-        )
 
-    if (
-        review_diff is not None
-        and entry_started_at is not None
-        and entry_deadline is not None
-        and backend.type == "api"
-        and backend.format in _EXCERPT_CORRECTION_FORMATS
-        and not strict_response
-        and expected_keys is None
-        and result.raw_response is not None
-    ):
-        _check_invocation_send_gate()
-        result = _maybe_correct_literal_excerpts(
-            result,
-            prompt=prompt,
-            backend=backend,
-            reply_keys=reply_keys,
-            review_diff=review_diff,
-            allowance=_excerpt_allowance,
+        if (
+            review_diff is not None
+            and entry_started_at is not None
+            and entry_deadline is not None
+            and backend.type == "api"
+            and backend.format in _EXCERPT_CORRECTION_FORMATS
+            and not strict_response
+            and expected_keys is None
+            and result.raw_response is not None
+        ):
+            try:
+                _check_invocation_send_gate()
+            except InvocationCancelledError as stop:
+                _with_recorded_usage(stop, result.usage)
+                _settle_entry_duration(stop, result.duration_s, entry_started_at)
+                raise
+            result = _maybe_correct_literal_excerpts(
+                result,
+                prompt=prompt,
+                backend=backend,
+                reply_keys=reply_keys,
+                review_diff=review_diff,
+                allowance=_excerpt_allowance,
+                entry_started_at=entry_started_at,
+                entry_deadline=entry_deadline,
+                audit_scope=audit_scope,
+                timeout_s=timeout_s,
+            )
+
+        return LLMResult(
+            content=result.content,
+            usage=result.usage,
+            duration_s=result.duration_s,
+            is_truncated=result.is_truncated,
+            raw_response=result.raw_response,
+            excerpt_diagnostics=result.excerpt_diagnostics,
             entry_started_at=entry_started_at,
             entry_deadline=entry_deadline,
-            audit_scope=audit_scope,
-            timeout_s=timeout_s,
         )
-
-    return LLMResult(
-        content=result.content,
-        usage=result.usage,
-        duration_s=result.duration_s,
-        is_truncated=result.is_truncated,
-        raw_response=result.raw_response,
-        excerpt_diagnostics=result.excerpt_diagnostics,
-        entry_started_at=entry_started_at,
-        entry_deadline=entry_deadline,
-    )
+    finally:
+        if _shared_tok is not None:
+            _INVOKE_SHARED_DEADLINE.reset(_shared_tok)
+            _shared_tok = None
+        if _idle_tok is not None:
+            _IDLE_READ_TIMEOUT_OVERRIDE.reset(_idle_tok)
+            _idle_tok = None
 
 
 # Largest prompt passed as a single argv string (#108). POSIX: half of
@@ -3905,7 +4094,7 @@ def _argv_prompt_limit(binary: str = "") -> int:
 def _invoke_cli(
     prompt: str,
     backend: BackendConfig,
-    timeout_s: int,
+    timeout_s: float,
     *,
     reply_keys: ReplyKeys | None = None,
     strict_response: bool = False,
@@ -3940,7 +4129,6 @@ def _invoke_cli(
             % (len(prompt_bytes), limit, backend.name, binary_name),
             exit_code=-1,
             stderr="prompt exceeds argv limit",
-            duration_s=0.0,
         )
     cmd = [binary, "-p"] if use_stdin else [binary, "-p", prompt]
     if effective_model:
@@ -3995,7 +4183,7 @@ def _invoke_cli(
             _kill_tree(proc)
             duration = time.monotonic() - start
             raise LLMInvokeError(
-                "LLM subprocess timed out after %ds" % timeout_s,
+                "LLM subprocess timed out after %gs" % timeout_s,
                 exit_code=-1,
                 stderr=str(exc),
                 duration_s=duration,
@@ -4249,35 +4437,75 @@ def _repair_missing_excerpts(
     repair_prompt = _excerpt_repair_prompt(parsed, prompt, l1_evidence_required=l1_evidence_required)
     progress.emit("excerpt-repair: asking for code_excerpts")
     repair_start = time.monotonic()
+    cli_shared_deadline = None
     try:
         if backend.type == "cli":
-            follow = _invoke_cli(repair_prompt, backend, timeout_s, reply_keys=reply_keys)
+            cli_timeout = timeout_s
+            shared = _INVOKE_SHARED_DEADLINE.get()
+            if shared is not None:
+                remaining_shared = shared - time.monotonic()
+                if remaining_shared <= 0:
+                    error = SendDeadlineError(duration_s=max(0.0, time.monotonic() - repair_start))
+                    error._forge_deadline_source = "shared"
+                    raise error
+                if remaining_shared <= timeout_s:
+                    cli_timeout = remaining_shared
+                    cli_shared_deadline = shared
+                else:
+                    cli_timeout = timeout_s
+            repair_token = _IN_EXCERPT_REPAIR.set(True)
+            try:
+                follow = _invoke_cli(repair_prompt, backend, cli_timeout, reply_keys=reply_keys)
+            finally:
+                _IN_EXCERPT_REPAIR.reset(repair_token)
         else:
-            follow = _invoke_api(
-                repair_prompt,
-                backend,
-                timeout_s,
-                expected_keys=None,
-                max_attempts=1,
-                reply_keys=reply_keys,
-                **(
-                    {"_audit_scope": _audit_scope, "_audit_cause": "excerpt_repair"}
-                    if _audit_scope is not None
-                    else {}
-                ),
-            )
-    except (AuditPersistenceError, SendDeadlineError, InvocationCancelledError):
+            repair_token = _IN_EXCERPT_REPAIR.set(True)
+            try:
+                follow = _invoke_api(
+                    repair_prompt,
+                    backend,
+                    timeout_s,
+                    expected_keys=None,
+                    max_attempts=1,
+                    reply_keys=reply_keys,
+                    **(
+                        {"_audit_scope": _audit_scope, "_audit_cause": "excerpt_repair"}
+                        if _audit_scope is not None
+                        else {}
+                    ),
+                )
+            finally:
+                _IN_EXCERPT_REPAIR.reset(repair_token)
+    except (AuditPersistenceError, SendDeadlineError, InvocationCancelledError) as control:
+        if (
+            isinstance(control, InvocationCancelledError)
+            or getattr(control, "review_pre_network", False) is True
+            or _is_shared_deadline_error(control)
+            or not _blocking_send_audit_failed(_audit_scope)
+        ) and not (isinstance(control, SendDeadlineError) and _is_normalized_audit_deadline(control)):
+            _settle_duration(control, repair_start)
         raise
     except LLMInvokeError as exc:
-        if getattr(exc, "review_pre_network", False) is True or _blocking_send_audit_failed(
-            _audit_scope
-        ):
+        if getattr(exc, "review_pre_network", False) is True:
+            _settle_duration(exc, repair_start)
             raise
-        duration = max(exc.duration_s, time.monotonic() - repair_start)
+        if (
+            cli_shared_deadline is not None
+            and time.monotonic() >= cli_shared_deadline
+            and getattr(exc, "is_timeout", False)
+        ):
+            error = SendDeadlineError(duration_s=max(0.0, time.monotonic() - repair_start))
+            error._forge_deadline_source = "shared"
+            if exc.observed_usage is not None:
+                _with_recorded_usage(error, exc.observed_usage)
+            raise error from exc
+        if _blocking_send_audit_failed(_audit_scope):
+            raise
+        _settle_duration(exc, repair_start)
         return (
             parsed,
             exc.observed_usage if exc.observed_usage is not None else Usage(known_fields=frozenset()),
-            duration,
+            exc.duration_s,
         )
     excerpts = _excerpts_from(follow.content)
     if not excerpts:
@@ -4383,6 +4611,7 @@ def _continue_truncated(
     observed = _observed_usage(truncated.usage_data, backend.format)
     if ledger is not None:
         ledger.add(observed)
+        truncated.ledger_recorded = True
 
     def exhausted():
         error = _exhaustion_error(
@@ -4561,12 +4790,10 @@ def _continue_truncated(
         exc.observed_usage = observed
         exc.usage = observed if {"input_tokens", "output_tokens"} <= observed.known_fields else None
         raise
-    except (
-        ProviderRefusalError,
-        AuditPersistenceError,
-        SendDeadlineError,
-        InvocationCancelledError,
-    ):
+    except InvocationCancelledError as control:
+        _attach_cancelled_usage(control, ledger.usage if ledger is not None else observed)
+        raise
+    except (ProviderRefusalError, AuditPersistenceError, SendDeadlineError):
         raise
     except LLMInvokeError as exc:
         if getattr(exc, "review_pre_network", False) is True or _blocking_send_audit_failed(
@@ -4709,7 +4936,11 @@ def _retry_with_more_headroom(
             )
         else:
             content, usage_data = _invoke_vertex(prompt, widened, timeout_s)
-    except (TruncationBreakerError, InvocationCancelledError):
+    except InvocationCancelledError as control:
+        if ledger is not None:
+            _attach_cancelled_usage(control, ledger.usage)
+        raise
+    except TruncationBreakerError:
         raise
     except LLMInvokeError as exc:
         if getattr(exc, "review_pre_network", False) is True:
@@ -4728,9 +4959,22 @@ def _retry_with_more_headroom(
                 ledger.add(exc.observed_usage)
                 ledger.note_runaway()
                 exc.ledger_recorded = True
+            if ledger is not None and getattr(exc, "ledger_recorded", False):
+                exc.observed_usage = ledger.usage
+                exc.usage = (
+                    ledger.usage
+                    if ledger.usage is not None
+                    and {"input_tokens", "output_tokens"} <= ledger.usage.known_fields
+                    else None
+                )
             if ledger is not None and ledger.runaways >= 2:
                 raise ledger.finish(exc, final=True) from None
-        if on_failure_usage is not None:
+        runaway_recorded = (
+            getattr(exc, "reasoning_runaway", False)
+            and ledger is not None
+            and getattr(exc, "ledger_recorded", False)
+        )
+        if on_failure_usage is not None and not runaway_recorded:
             observed = (
                 _observed_usage(exc.usage_data, backend.format)
                 if isinstance(exc, _TruncatedResponse)
@@ -4844,11 +5088,24 @@ def _invoke_api(
     # the converted TimeoutError, applying retry logic.
     ledger = _CallLedger()
     for attempt in range(max_attempts):
-        _check_invocation_send_gate()
+        try:
+            _check_invocation_send_gate()
+        except InvocationCancelledError as control:
+            prior = _call_usage_before_stop(ledger, initial_syntax_usage)
+            _attach_cancelled_usage(control, prior)
+            _settle_duration(control, start)
+            raise
         # Fail fast before any network call once the run-level breaker
         # has tripped: further passes would only repeat the same
         # truncation-and-recover cycle against a capped backend.
-        breaker.check_tripped()
+        try:
+            breaker.check_tripped()
+        except TruncationBreakerError as tripped:
+            if not _blocking_send_audit_failed(_audit_scope):
+                prior = _call_usage_before_stop(ledger, initial_syntax_usage)
+                _with_recorded_usage(tripped, prior)
+                _settle_duration(tripped, start)
+            raise
         try:
             try:
                 if backend.format == "openai":
@@ -4964,7 +5221,16 @@ def _invoke_api(
                                 retryable=False,
                             ) from exc
                         if not correction_active and attempt + 1 < max_attempts:
-                            _check_invocation_send_gate()
+                            try:
+                                _check_invocation_send_gate()
+                            except InvocationCancelledError as control:
+                                recorded = (
+                                    _sum_usage(ledger.usage, usage)
+                                    if ledger.usage is not None
+                                    else usage
+                                )
+                                _attach_cancelled_usage(control, recorded)
+                                raise
                             corrected_prompt = _json_correction_prompt(
                                 prompt,
                                 content,
@@ -5003,23 +5269,52 @@ def _invoke_api(
                     retryable=retry_timeout,
                 ) from exc
         except LLMInvokeError as exc:
-            if getattr(exc, "review_pre_network", False) is True:
-                prior = ledger.usage
-                if correction_active and initial_syntax_usage is not None:
-                    prior = (
-                        _sum_usage(prior, initial_syntax_usage)
-                        if prior is not None
-                        else initial_syntax_usage
-                    )
-                _with_recorded_usage(exc, prior)
+            if isinstance(exc, InvocationCancelledError):
+                if not getattr(exc, "_invoke_cancel_usage_attached", False):
+                    prior = _call_usage_before_stop(ledger, initial_syntax_usage)
+                    _attach_cancelled_usage(exc, prior)
+                _settle_duration(exc, start)
                 raise
-            shared_deadline_error = (
-                isinstance(exc, SendDeadlineError) and _INVOKE_SHARED_DEADLINE.get() is not None
-            )
-            if not shared_deadline_error and (
-                isinstance(exc, (SendDeadlineError, InvocationCancelledError))
-                or _blocking_send_audit_failed(_audit_scope)
-            ):
+            if isinstance(exc, SendDeadlineError) and getattr(exc, "review_pre_network", False) is True:
+                if _IN_EXCERPT_REPAIR.get() and not _is_normalized_audit_deadline(exc):
+                    prior = _call_usage_before_stop(ledger, initial_syntax_usage)
+                    if prior is not None:
+                        _with_recorded_usage(exc, prior)
+                    _settle_duration(exc, start)
+                raise
+            if getattr(exc, "review_pre_network", False) is True:
+                prior = _call_usage_before_stop(ledger, initial_syntax_usage)
+                _with_recorded_usage(exc, prior)
+                _settle_duration(exc, start)
+                raise
+            shared_deadline_error = _is_shared_deadline_error(exc)
+            if shared_deadline_error:
+                if correction_active and initial_syntax_usage is not None:
+                    correction_usage = exc.observed_usage
+                    base = initial_syntax_usage
+                    if ledger.usage is not None:
+                        base = _sum_usage(ledger.usage, base)
+                    observed = base if correction_usage is None else _sum_usage(base, correction_usage)
+                    exc.observed_usage = observed
+                    exc.usage = (
+                        observed if {"input_tokens", "output_tokens"} <= observed.known_fields else None
+                    )
+                else:
+                    _with_recorded_usage(exc, ledger.usage)
+                _settle_duration(exc, start)
+                raise
+            if _blocking_send_audit_failed(_audit_scope):
+                raise
+            if isinstance(exc, SendDeadlineError):
+                if _IN_EXCERPT_REPAIR.get() and not _is_normalized_audit_deadline(exc):
+                    prior = _call_usage_before_stop(ledger, initial_syntax_usage)
+                    if prior is not None:
+                        _with_recorded_usage(exc, prior)
+                    _settle_duration(exc, start)
+                raise
+            if isinstance(exc, AuditPersistenceError):
+                _with_recorded_usage(exc, _call_usage_before_stop(ledger, initial_syntax_usage))
+                _settle_duration(exc, start)
                 raise
             # Both read failures and shared-deadline stops during syntax
             # correction include that first response exactly once.
@@ -5030,31 +5325,21 @@ def _invoke_api(
                 base = initial_syntax_usage
                 if ledger.usage is not None:
                     base = _sum_usage(ledger.usage, base)
-                # The shared send stop occurs before a request, so there
-                # is no unknown on-wire correction usage to add.
-                if shared_deadline_error and correction_usage is None:
-                    observed = base
-                else:
-                    observed = _sum_usage(
-                        base,
-                        correction_usage
-                        if correction_usage is not None
-                        else Usage(known_fields=frozenset()),
-                    )
+                observed = _sum_usage(
+                    base,
+                    correction_usage
+                    if correction_usage is not None
+                    else Usage(known_fields=frozenset()),
+                )
                 exc.observed_usage = observed
                 exc.usage = (
                     observed if {"input_tokens", "output_tokens"} <= observed.known_fields else None
                 )
-            elif shared_deadline_error:
-                _with_recorded_usage(exc, ledger.usage)
-            if shared_deadline_error:
-                raise
             if isinstance(exc, ProviderRefusalError):
-                exc.duration_s = time.monotonic() - start
+                _set_observed_duration(exc, time.monotonic() - start)
             if correction_active:
+                _settle_duration(exc, start)
                 exc.retryable = False
-                raise
-            if isinstance(exc, AuditPersistenceError):
                 raise
             if isinstance(exc, _TruncatedResponse) and not _no_continuation:
                 # The partial belongs to the original truncation; the
@@ -5067,7 +5352,18 @@ def _invoke_api(
                 # `exc` there would be undone on the way out and the
                 # exhaustion diagnosis would be lost.
                 spent_error = None
-                _check_invocation_send_gate()
+                try:
+                    _check_invocation_send_gate()
+                except InvocationCancelledError as control:
+                    initial_usage = _observed_usage(exc.usage_data, backend.format)
+                    recorded = (
+                        _sum_usage(ledger.usage, initial_usage)
+                        if ledger.usage is not None
+                        else initial_usage
+                    )
+                    _attach_cancelled_usage(control, recorded)
+                    _settle_duration(control, start)
+                    raise
                 try:
                     recovered = _continue_truncated(
                         prompt,
@@ -5083,38 +5379,63 @@ def _invoke_api(
                         ledger=ledger,
                     )
                 except TruncationBreakerError as tripped:
+                    if _blocking_send_audit_failed(_audit_scope):
+                        raise
+                    _settle_duration(tripped, start)
                     raise ledger.finish(tripped, final=True) from None
                 except ProviderRefusalError as refused:
-                    if _blocking_send_audit_failed(_audit_scope):
+                    if getattr(
+                        refused, "review_pre_network", False
+                    ) is not True and _blocking_send_audit_failed(_audit_scope):
                         raise
                     # The refusal carries only its own reply. The ledger holds
                     # every reply before it, each recorded once.
-                    if ledger.usage is not None:
-                        refused._add_prior_usage(ledger.usage)
-                    refused.duration_s = time.monotonic() - start
+                    prior = _call_usage_before_stop(ledger, initial_syntax_usage)
+                    if prior is not None:
+                        refused._add_prior_usage(prior)
+                    _set_observed_duration(refused, time.monotonic() - start)
                     raise
                 except SendDeadlineError as deadline_error:
                     if (
-                        _INVOKE_SHARED_DEADLINE.get() is not None
-                        or getattr(deadline_error, "review_pre_network", False) is True
+                        _is_shared_deadline_error(deadline_error)
+                        and getattr(deadline_error, "review_pre_network", False) is not True
                     ):
-                        _with_recorded_usage(deadline_error, ledger.usage)
+                        _settle_duration(deadline_error, start)
+                        _with_recorded_usage(
+                            deadline_error, _call_usage_before_stop(ledger, initial_syntax_usage)
+                        )
+                    elif (
+                        _IN_EXCERPT_REPAIR.get()
+                        and not _is_normalized_audit_deadline(deadline_error)
+                        and (
+                            getattr(deadline_error, "review_pre_network", False) is True
+                            or not _blocking_send_audit_failed(_audit_scope)
+                        )
+                    ):
+                        prior = _call_usage_before_stop(ledger, initial_syntax_usage)
+                        if prior is not None:
+                            _with_recorded_usage(deadline_error, prior)
+                        _settle_duration(deadline_error, start)
                     raise
-                except (AuditPersistenceError, InvocationCancelledError) as control:
-                    if getattr(control, "review_pre_network", False) is True:
-                        _with_recorded_usage(control, ledger.usage)
+                except InvocationCancelledError as control:
+                    _settle_duration(control, start)
+                    raise
+                except AuditPersistenceError as control:
+                    if getattr(
+                        control, "review_pre_network", False
+                    ) is not True and _blocking_send_audit_failed(_audit_scope):
+                        raise
+                    _with_recorded_usage(control, _call_usage_before_stop(ledger, initial_syntax_usage))
+                    _settle_duration(control, start)
                     raise
                 except LLMInvokeError as spent:
                     if getattr(spent, "review_pre_network", False) is True:
-                        _with_recorded_usage(spent, ledger.usage)
+                        _with_recorded_usage(
+                            spent, _call_usage_before_stop(ledger, initial_syntax_usage)
+                        )
+                        _settle_duration(spent, start)
                         raise
                     if _blocking_send_audit_failed(_audit_scope):
-                        raise
-                    # A second runaway raised by the continuation already
-                    # carries the call's recorded total. Settling it again
-                    # below would replace that total with the first reply.
-                    if getattr(spent, "usage_complete", False):
-                        spent.retryable = False
                         raise
                     recovered = None
                     spent_error = spent
@@ -5155,9 +5476,20 @@ def _invoke_api(
                             else None
                         )
 
+                if spent_error is not None and ledger.runaways >= 2:
+                    if not _blocking_send_audit_failed(_audit_scope):
+                        _settle_duration(spent_error, start)
+                    raise ledger.finish(spent_error, final=True) from None
                 wider = None
                 if partial.strip() and "{" in partial:
-                    _check_invocation_send_gate()
+                    try:
+                        _check_invocation_send_gate()
+                    except InvocationCancelledError as control:
+                        _attach_cancelled_usage(
+                            control, _call_usage_before_stop(ledger, initial_syntax_usage)
+                        )
+                        _settle_duration(control, start)
+                        raise
                     try:
                         wider = _retry_with_more_headroom(
                             prompt,
@@ -5173,24 +5505,57 @@ def _invoke_api(
                         )
                     except SendDeadlineError as deadline_error:
                         if (
-                            _INVOKE_SHARED_DEADLINE.get() is not None
-                            or getattr(deadline_error, "review_pre_network", False) is True
+                            _is_shared_deadline_error(deadline_error)
+                            and getattr(deadline_error, "review_pre_network", False) is not True
                         ):
-                            _with_recorded_usage(deadline_error, ledger.usage)
+                            _settle_duration(deadline_error, start)
+                            _with_recorded_usage(
+                                deadline_error, _call_usage_before_stop(ledger, initial_syntax_usage)
+                            )
+                        elif (
+                            _IN_EXCERPT_REPAIR.get()
+                            and not _is_normalized_audit_deadline(deadline_error)
+                            and (
+                                getattr(deadline_error, "review_pre_network", False) is True
+                                or not _blocking_send_audit_failed(_audit_scope)
+                            )
+                        ):
+                            prior = _call_usage_before_stop(ledger, initial_syntax_usage)
+                            if prior is not None:
+                                _with_recorded_usage(deadline_error, prior)
+                            _settle_duration(deadline_error, start)
                         raise
                     except ProviderRefusalError as refused:
-                        if _blocking_send_audit_failed(_audit_scope):
+                        if getattr(
+                            refused, "review_pre_network", False
+                        ) is not True and _blocking_send_audit_failed(_audit_scope):
                             raise
                         # The ledger already holds every reply before this
                         # refusal. Adding the spent error's usage on top
                         # counts that history a second time.
-                        if ledger.usage is not None:
-                            refused._add_prior_usage(ledger.usage)
-                        refused.duration_s = time.monotonic() - start
+                        prior = _call_usage_before_stop(ledger, initial_syntax_usage)
+                        if prior is not None:
+                            refused._add_prior_usage(prior)
+                        _set_observed_duration(refused, time.monotonic() - start)
+                        raise
+                    except InvocationCancelledError as stop:
+                        _settle_duration(stop, start)
                         raise
                     except LLMInvokeError as stop:
                         if getattr(stop, "review_pre_network", False) is True:
-                            _with_recorded_usage(stop, ledger.usage)
+                            _with_recorded_usage(
+                                stop, _call_usage_before_stop(ledger, initial_syntax_usage)
+                            )
+                            _settle_duration(stop, start)
+                            raise
+                        if not _blocking_send_audit_failed(_audit_scope) and (
+                            isinstance(stop, (AuditPersistenceError, TruncationBreakerError))
+                            or getattr(stop, "reasoning_runaway", False) is True
+                        ):
+                            _with_recorded_usage(
+                                stop, _call_usage_before_stop(ledger, initial_syntax_usage)
+                            )
+                            _settle_duration(stop, start)
                         raise
                 if wider is not None:
                     parsed, usage = wider
@@ -5209,6 +5574,8 @@ def _invoke_api(
                     # Report the spent budget, not the last cut-off
                     # reply: the exhaustion message names every attempt
                     # and the reason each failed.
+                    if not _blocking_send_audit_failed(_audit_scope):
+                        _settle_duration(spent_error, start)
                     raise ledger.finish(spent_error, final=True) from None
             cause = _retry_cause(exc, audited=_audit_scope is not None)
             # One fresh reply after a reasoning loop is worth its cost: the
@@ -5225,6 +5592,11 @@ def _invoke_api(
                     ledger.note_runaway()
                     exc.ledger_recorded = True
                 if ledger.runaways >= 2:
+                    if (
+                        not _blocking_send_audit_failed(_audit_scope)
+                        and getattr(exc, "review_pre_network", False) is not True
+                    ):
+                        _settle_duration(exc, start)
                     raise ledger.finish(exc, final=True) from None
             if not exc.retryable or attempt == max_attempts - 1:
                 if attempt > 0 or (exc.retryable and max_attempts == 1):
@@ -5239,11 +5611,23 @@ def _invoke_api(
                 # Record it once, then read the total back, so a runaway
                 # followed by a refusal reports both and neither twice.
                 if not getattr(exc, "ledger_recorded", False):
+                    if isinstance(exc, _TruncatedResponse) and exc.observed_usage is None:
+                        exc.observed_usage = _observed_usage(exc.usage_data, backend.format)
                     ledger.add(exc.observed_usage)
                     exc.ledger_recorded = True
                 if ledger.usage is not None:
                     exc = ledger.finish(exc, final=False)
+                if (
+                    not _blocking_send_audit_failed(_audit_scope)
+                    and getattr(exc, "review_pre_network", False) is not True
+                ):
+                    _settle_duration(exc, start)
                 raise
+            if not getattr(exc, "ledger_recorded", False):
+                if isinstance(exc, _TruncatedResponse) and exc.observed_usage is None:
+                    exc.observed_usage = _observed_usage(exc.usage_data, backend.format)
+                ledger.add(exc.observed_usage)
+                exc.ledger_recorded = True
             delay = _retry_delay_s(attempt, initial_delay_s, exc.retry_after)
             # Carry the cause. Without it this line names a backend and a
             # delay and nothing else, so a run that retries forever gives the
@@ -5258,23 +5642,57 @@ def _invoke_api(
             # delay is printed BEFORE the sleep, so the gap between two lines
             # is the sleep plus the NEXT attempt's duration. The line does not
             # say how long an attempt took.
-            _check_invocation_send_gate()
+            try:
+                _check_invocation_send_gate()
+            except InvocationCancelledError as control:
+                prior = _call_usage_before_stop(ledger, initial_syntax_usage)
+                _attach_cancelled_usage(control, prior)
+                _settle_duration(control, start)
+                raise
             _shared_now = _INVOKE_SHARED_DEADLINE.get()
             if _shared_now is not None and (_shared_now - time.monotonic() <= 0):
                 _dl_err = SendDeadlineError(duration_s=max(0.0, time.monotonic() - start))
-                if ledger.usage is not None:
-                    _dl_err = ledger.finish(_dl_err, final=False)
+                _dl_err._forge_deadline_source = "shared"
+                prior = _call_usage_before_stop(ledger, initial_syntax_usage)
+                if prior is not None:
+                    _with_recorded_usage(_dl_err, prior)
                 raise _dl_err from None
             _emit_retrying(backend.name, attempt, max_attempts, delay, cause)
             try:
                 _sleep_bounded_by_shared_deadline(delay, started_at=start)
             except SendDeadlineError as _dl_err:
-                if ledger.usage is not None:
-                    _dl_err = ledger.finish(_dl_err, final=False)
+                if (
+                    _is_shared_deadline_error(_dl_err)
+                    and getattr(_dl_err, "review_pre_network", False) is not True
+                ):
+                    _with_recorded_usage(_dl_err, _call_usage_before_stop(ledger, initial_syntax_usage))
+                    _settle_duration(_dl_err, start)
+                elif (
+                    _IN_EXCERPT_REPAIR.get()
+                    and not _is_normalized_audit_deadline(_dl_err)
+                    and (
+                        getattr(_dl_err, "review_pre_network", False) is True
+                        or not _blocking_send_audit_failed(_audit_scope)
+                    )
+                ):
+                    prior = _call_usage_before_stop(ledger, initial_syntax_usage)
+                    if prior is not None:
+                        _with_recorded_usage(_dl_err, prior)
+                    _settle_duration(_dl_err, start)
+                raise
+            except InvocationCancelledError as control:
+                prior = _call_usage_before_stop(ledger, initial_syntax_usage)
+                _attach_cancelled_usage(control, prior)
+                _settle_duration(control, start)
                 raise
             except LLMInvokeError as stop:
                 if getattr(stop, "review_pre_network", False) is True:
-                    _with_recorded_usage(stop, ledger.usage)
+                    _with_recorded_usage(stop, _call_usage_before_stop(ledger, initial_syntax_usage))
+                    _settle_duration(stop, start)
+                    raise
+                if _IN_EXCERPT_REPAIR.get() and not _blocking_send_audit_failed(_audit_scope):
+                    _with_recorded_usage(stop, _call_usage_before_stop(ledger, initial_syntax_usage))
+                    _settle_duration(stop, start)
                 raise
             continue
         break  # success
@@ -5284,8 +5702,8 @@ def _invoke_api(
     if initial_syntax_usage is not None:
         usage = _sum_usage(initial_syntax_usage, usage)
     if ledger.usage is not None:
-        # The reply that landed came after a reasoning runaway. Both requests
-        # spent tokens, and the result has to say so.
+        # ledger.usage holds every prior reply already recorded for this call,
+        # including retryable failed attempts and reasoning-runaway replies.
         usage = _sum_usage(ledger.usage, usage)
     return LLMResult(content=parsed_content, usage=usage, duration_s=duration, raw_response=raw_content)
 
@@ -5373,14 +5791,30 @@ def _invoke_openai(
         post_budget=_OPENAI_POST_BUDGET.get(),
     )
     primary = result = None
+    source_token = _TRANSPORT_DEADLINE_SOURCE.set("audit")
     try:
-        result = _invoke_openai_impl(prompt, backend, api_key, timeout_s, _audit_transport=transport)
+        result = _invoke_openai_impl(
+            prompt,
+            backend,
+            api_key,
+            timeout_s,
+            _audit_transport=transport,
+            _record_deadline_source=True,
+        )
         return result
     except SendDeadlineBeforeNetwork as error:
         # Keep the original object for host settlement and as the public cause.
         # Normalize here so continuation/headroom/repair use the same boundary.
         primary = error
-        raise SendDeadlineError(duration_s=max(0.0, time.monotonic() - started)) from error
+        now = time.monotonic()
+        source = _TRANSPORT_DEADLINE_SOURCE.get()
+        if source != "audit":
+            error._forge_deadline_source = source
+            error._forge_non_audit_deadline = True
+        wrapped = SendDeadlineError(duration_s=max(0.0, now - started))
+        if source != "audit":
+            wrapped._forge_deadline_source = source
+        raise wrapped from error
     except CaptureUnavailable as error:
         primary = AuditPersistenceError()
         raise primary from error
@@ -5388,6 +5822,7 @@ def _invoke_openai(
         primary = error
         raise
     finally:
+        _TRANSPORT_DEADLINE_SOURCE.reset(source_token)
         usage = (
             _observed_usage(result[1], "openai")
             if result is not None
@@ -5449,6 +5884,7 @@ def _invoke_openai_impl(
     *,
     wire_capture=None,
     _audit_transport=None,
+    _record_deadline_source: bool = False,
 ) -> tuple[str, dict]:
     """OpenAI-format API call. Returns (content_str, usage_dict)."""
     url = backend.base_url + "/chat/completions"
@@ -5502,7 +5938,7 @@ def _invoke_openai_impl(
         req = urllib.request.Request(  # noqa: S310 - scheme allowlist enforced above
             url, data=payload, headers=headers
         )
-        deadline = _correction_transport_deadline(timeout_s)
+        deadline = _correction_transport_deadline(timeout_s, record_source=_record_deadline_source)
         set_physical_deadline(deadline)
         opened = (
             _open_url(req, timeout_s, **({"local_fixture": True} if local_evidence is not None else {}))

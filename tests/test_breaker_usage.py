@@ -123,3 +123,71 @@ def test_already_tripped_before_dispatch_does_not_invent_usage(stop):
     error, calls, breaker = stop("before", metadata(10, 5, 2))
     assert calls.call_count == 0 and breaker.count == 1
     assert error.usage is None and error.observed_usage is None
+
+
+def test_breaker_loop_entry_after_syntax_correction_carries_initial_syntax_usage(monkeypatch):
+    """A loop-entry breaker stop keeps both retry and syntax-correction usage.
+
+    The first attempt spent 10/5/2 and failed retryably. The second returned
+    invalid JSON with 7/3/1, which armed JSON syntax correction, and tripped
+    the shared breaker before the corrected attempt could dispatch. The
+    breaker stop must report the sum, not only the ledger's earlier reply.
+    """
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("unexpected external I/O")
+
+    monkeypatch.setattr("socket.socket", forbidden)
+    monkeypatch.setattr("subprocess.Popen", forbidden)
+    monkeypatch.setattr(invoke.time, "sleep", lambda _delay: None)
+    monkeypatch.setenv("BREAKER_USAGE_KEY", "synthetic")
+    backend = BackendConfig(
+        name="synthetic",
+        type="api",
+        model="synthetic",
+        format="openai",
+        api_key_env="BREAKER_USAGE_KEY",
+        max_tokens=100,
+        output_token_limit=200,
+    )
+    breaker = invoke.TruncationBreaker(1)
+    calls = Mock()
+
+    def dispatch(*args, **kwargs):
+        if calls.call_count == 1:
+            raise invoke.LLMInvokeError(
+                "synthetic retryable failure",
+                kind="conn",
+                observed_usage=invoke.Usage(10, 5, 2, known_fields=frozenset(invoke._USAGE_FIELDS)),
+            )
+        try:
+            breaker.record_truncation()
+        except invoke.TruncationBreakerError:
+            pass
+        return '{"unfinished":,}', metadata(7, 3, 1)
+
+    calls.side_effect = dispatch
+    monkeypatch.setattr(invoke, "_invoke_openai", calls)
+
+    with pytest.raises(invoke.TruncationBreakerError) as caught:
+        invoke._invoke_api(
+            "original prompt",
+            backend,
+            10,
+            max_attempts=3,
+            initial_delay_s=0,
+            expected_keys=frozenset({"verdict", "reasoning"}),
+            continuation_breaker=breaker,
+        )
+
+    error = caught.value
+    assert calls.call_count == 2
+    assert breaker.count == 1
+    observed = error.observed_usage
+    assert (observed.input_tokens, observed.output_tokens, observed.cached_input_tokens) == (
+        17,
+        8,
+        3,
+    )
+    assert observed.known_fields == frozenset(invoke._USAGE_FIELDS)
+    assert error.usage is observed

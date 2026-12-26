@@ -2084,3 +2084,373 @@ def test_outer_waits_cover_the_largest_cleanup_budget(monkeypatch):
     assert owner.timeouts[0] >= 900 + 2 * largest + process._OWNER_REPORT_SLACK
     # Interrupt path: the post-interrupt drain covers one full largest cleanup.
     assert process._INTERRUPT_DRAIN_SECONDS >= largest + process._OWNER_REPORT_SLACK
+
+
+_PIDFD_SIGNAL_PROCESS_GROUP = 4
+
+
+def _require_pidfd_process_group():
+    if not hasattr(os, "pidfd_open") or not hasattr(signal, "pidfd_send_signal"):
+        pytest.skip("pidfd process-group signaling unavailable")
+    probe = subprocess.Popen(
+        [sys.executable, "-c", "import time; time.sleep(5)"],
+        start_new_session=True,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    try:
+        fd = os.pidfd_open(probe.pid)
+        try:
+            signal.pidfd_send_signal(fd, 0, None, _PIDFD_SIGNAL_PROCESS_GROUP)
+        except OSError as exc:
+            if exc.errno in (errno.EINVAL, errno.ENOSYS, errno.EOPNOTSUPP):
+                pytest.skip("kernel lacks PIDFD_SIGNAL_PROCESS_GROUP")
+            raise
+        finally:
+            os.close(fd)
+    finally:
+        probe.kill()
+        probe.wait(timeout=5)
+
+
+def test_kill_owned_process_group_reaps_descendant_after_leader_exit(tmp_path, monkeypatch):
+    _require_pidfd_process_group()
+    real_popen = subprocess.Popen
+    marker = tmp_path / "descendant.json"
+    leader = f"""
+import json, subprocess, sys
+from pathlib import Path
+def identity(pid):
+    fields = Path('/proc/' + str(pid) + '/stat').read_bytes().rsplit(b') ', 1)[1].split()
+    return {{'pid': pid, 'start_ticks': int(fields[19])}}
+sys.stdin.buffer.read()
+child = subprocess.Popen(
+    [sys.executable, '-c', 'import time; time.sleep(10)'],
+    stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+)
+recorded = identity(child.pid)
+Path({str(marker)!r}).write_text(json.dumps(recorded), encoding='utf-8')
+print(json.dumps({{'cleanup_complete': True, 'returncode': 0, 'stdout': '', 'stderr': ''}}))
+"""
+    helpers = []
+    helper_identities = []
+    killpg_calls = []
+
+    def spawn(argv, **kwargs):
+        helper = real_popen([sys.executable, "-c", leader], **kwargs)
+        helpers.append(helper)
+        helper_identities.append(_kernel_identity(helper.pid))
+        return helper
+
+    def killpg(pgid, sig):
+        killpg_calls.append((pgid, sig))
+
+    monkeypatch.setattr(process.subprocess, "Popen", spawn)
+    monkeypatch.setattr(os, "killpg", killpg)
+    try:
+        result = process.run_owned_command(["fixture"], timeout=5)
+        assert result.returncode == 0 and result.ownership["cleanup_complete"]
+        assert len(helpers) == 1 and helpers[0].poll() is not None
+        assert killpg_calls == []
+        recorded = json.loads(marker.read_text(encoding="utf-8"))
+        deadline = time.monotonic() + 3.0
+        while time.monotonic() < deadline:
+            current = _kernel_identity(recorded["pid"])
+            if (
+                current is None
+                or current["start_ticks"] != recorded["start_ticks"]
+                or current["state"] in ("Z", "X", "x")
+            ):
+                break
+            time.sleep(0.05)
+        else:
+            pytest.fail("owned process group survived leader exit")
+    finally:
+        for helper, identity in zip(helpers, helper_identities, strict=True):
+            if identity is not None:
+                _rescue_kernel_identity(identity)
+            try:
+                helper.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                pass
+            for stream in (helper.stdin, helper.stdout, helper.stderr):
+                if stream is not None:
+                    stream.close()
+        if marker.exists():
+            try:
+                recorded = json.loads(marker.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                recorded = None
+            if isinstance(recorded, dict) and "pid" in recorded and "start_ticks" in recorded:
+                _rescue_kernel_identity(recorded)
+
+
+def test_real_popen_process_lookup_error_cleanup_preserves_interruption(monkeypatch):
+    real_popen = subprocess.Popen
+    original_wait = real_popen.wait
+    helpers = []
+    identities = []
+    calls = []
+    report = {"cleanup_complete": True, "returncode": 0, "stdout": "", "stderr": ""}
+
+    def spawn(*args, **kwargs):
+        helper = real_popen(*args, **kwargs)
+        helpers.append(helper)
+        identities.append(_kernel_identity(helper.pid))
+        return helper
+
+    def communicate(self, input=None, timeout=None):
+        calls.append("communicate")
+        if calls.count("communicate") == 1:
+            raise KeyboardInterrupt("caller interrupted")
+        return json.dumps(report).encode(), b""
+
+    def send_signal(self, signum):
+        calls.append("signal")
+        assert signum == signal.SIGTERM
+        raise ProcessLookupError()
+
+    killed = []
+
+    def kill(helper):
+        killed.append(helper)
+        raise SystemExit("cleanup interrupted")
+
+    monkeypatch.setattr(real_popen, "communicate", communicate)
+    monkeypatch.setattr(real_popen, "send_signal", send_signal)
+    monkeypatch.setattr(process.subprocess, "Popen", spawn)
+    monkeypatch.setattr(process, "_kill_owned_process_group", kill)
+    try:
+        with pytest.raises(KeyboardInterrupt) as caught:
+            process.run_owned_command(["fixture"], timeout=1)
+    finally:
+        for helper, identity in zip(helpers, identities, strict=True):
+            if identity is not None:
+                _rescue_kernel_identity(identity)
+            original_wait(helper, timeout=5)
+            for stream in (helper.stdin, helper.stdout, helper.stderr):
+                if stream is not None:
+                    stream.close()
+    assert caught.value.args == ("caller interrupted",)
+    assert len(killed) == 2 and all(type(helper) is process._POPEN_TYPE for helper in killed)
+    assert calls == ["communicate", "signal", "communicate"]
+
+
+def test_cleanup_wait_base_exception_preserves_cleanup_failure(monkeypatch):
+    real_popen = subprocess.Popen
+    original_wait = real_popen.wait
+    helpers = []
+    identities = []
+    calls = []
+    cleanup_failure = RuntimeError("drain failed")
+    wait_failure = SystemExit("wait interrupted")
+
+    def spawn(*args, **kwargs):
+        helper = real_popen(*args, **kwargs)
+        helpers.append(helper)
+        identities.append(_kernel_identity(helper.pid))
+        return helper
+
+    def communicate(self, input=None, timeout=None):
+        calls.append("communicate")
+        if calls.count("communicate") == 1:
+            raise KeyboardInterrupt("caller interrupted")
+        raise cleanup_failure
+
+    def send_signal(self, signum):
+        calls.append("signal")
+
+    def wait(self, timeout=None):
+        calls.append("wait")
+        raise wait_failure
+
+    def poll(self):
+        calls.append("poll")
+        return None
+
+    killed = []
+
+    def kill(helper):
+        killed.append(helper)
+
+    monkeypatch.setattr(real_popen, "communicate", communicate)
+    monkeypatch.setattr(real_popen, "send_signal", send_signal)
+    monkeypatch.setattr(real_popen, "wait", wait)
+    monkeypatch.setattr(real_popen, "poll", poll)
+    monkeypatch.setattr(process.subprocess, "Popen", spawn)
+    monkeypatch.setattr(process, "_kill_owned_process_group", kill)
+    try:
+        with pytest.raises(KeyboardInterrupt) as caught:
+            process.run_owned_command(["fixture"], timeout=1)
+    finally:
+        for helper, identity in zip(helpers, identities, strict=True):
+            if identity is not None:
+                _rescue_kernel_identity(identity)
+            original_wait(helper, timeout=5)
+            for stream in (helper.stdin, helper.stdout, helper.stderr):
+                if stream is not None:
+                    stream.close()
+    assert isinstance(caught.value.__cause__, process.MutationProcessError)
+    assert caught.value.__cause__.__cause__ is cleanup_failure
+    assert caught.value.cleanup_error is caught.value.__cause__
+    assert caught.value.cleanup_complete is False
+    assert killed and type(killed[0]) is process._POPEN_TYPE
+    assert calls == ["communicate", "signal", "communicate", "wait", "poll"]
+
+
+def test_normal_communicate_return_calls_owned_group_cleanup(monkeypatch):
+    original = process._kill_owned_process_group
+    killed = []
+    killpg_calls = []
+
+    def record(helper):
+        killed.append(helper)
+        original(helper)
+
+    def killpg(pgid, sig):
+        killpg_calls.append((pgid, sig))
+
+    monkeypatch.setattr(process, "_kill_owned_process_group", record)
+    monkeypatch.setattr(os, "killpg", killpg)
+    result = process.run_owned_command([sys.executable, "-c", "print('ok')"], timeout=5, text=True)
+    assert result.returncode == 0
+    assert result.stdout == "ok\n"
+    assert len(killed) == 1
+    assert type(killed[0]) is process._POPEN_TYPE
+    assert killpg_calls == []
+
+
+@pytest.mark.parametrize("error_type", [KeyboardInterrupt, SystemExit, OSError])
+def test_normal_cleanup_keyboard_interrupt_propagates_original(monkeypatch, error_type):
+    interruption = error_type("owned cleanup interrupted")
+
+    def interrupt(helper):
+        raise interruption
+
+    monkeypatch.setattr(process, "_kill_owned_process_group", interrupt)
+    if issubclass(error_type, Exception):
+        with pytest.raises(process.MutationProcessError) as caught:
+            process.run_owned_command([sys.executable, "-c", "print('ok')"], timeout=5)
+        assert caught.value.cleanup_complete is False
+        assert caught.value.__cause__ is interruption
+    else:
+        with pytest.raises(error_type) as caught:
+            process.run_owned_command([sys.executable, "-c", "print('ok')"], timeout=5)
+        assert caught.value is interruption
+        assert caught.value.cleanup_complete is False
+
+
+@pytest.mark.parametrize(
+    "binding_kind, wait_kind",
+    [
+        ("permission", "ok"),
+        ("permission", "timeout"),
+        ("interrupt", "timeout"),
+        ("interrupt", "system-exit"),
+        ("permission", "system-exit"),
+    ],
+)
+def test_pidfd_open_permission_error_abandons_real_helper(monkeypatch, binding_kind, wait_kind):
+    real_popen = subprocess.Popen
+    original_communicate = real_popen.communicate
+    helpers = []
+    identities = []
+    sent = []
+    if binding_kind == "permission":
+        binding_exc = PermissionError(errno.EACCES, "pidfd denied")
+    else:
+        binding_exc = KeyboardInterrupt("pidfd interrupted")
+    if wait_kind == "timeout":
+        wait_exc = subprocess.TimeoutExpired(["fixture"], 2.0)
+    elif wait_kind == "system-exit":
+        wait_exc = SystemExit("secondary wait interrupted")
+    else:
+        wait_exc = None
+
+    def spawn(*args, **kwargs):
+        helper = real_popen(*args, **kwargs)
+        helpers.append(helper)
+        identities.append(_kernel_identity(helper.pid))
+        return helper
+
+    def communicate(self, *args, **kwargs):
+        sent.append(self)
+        return original_communicate(self, *args, **kwargs)
+
+    def pidfd_open(pid):
+        raise binding_exc
+
+    def fail_wait(self, timeout=None):
+        raise wait_exc
+
+    if binding_kind == "interrupt":
+        expected = KeyboardInterrupt
+    elif wait_kind == "system-exit":
+        expected = SystemExit
+    else:
+        expected = process.MutationProcessError
+
+    try:
+        with monkeypatch.context() as patch:
+            patch.setattr(process.subprocess, "Popen", spawn)
+            patch.setattr(real_popen, "communicate", communicate)
+            patch.setattr(os, "pidfd_open", pidfd_open)
+            if wait_exc is not None:
+                patch.setattr(real_popen, "wait", fail_wait)
+            with pytest.raises(expected) as failure:
+                process.run_owned_command(["fixture"], timeout=1)
+        assert sent == []
+        assert len(helpers) == 1
+        helper = helpers[0]
+        assert helper.stdin.closed and helper.stdout.closed and helper.stderr.closed
+        if expected is process.MutationProcessError:
+            assert failure.value.cleanup_complete is False
+            assert failure.value.__cause__ is binding_exc
+            if wait_exc is None:
+                assert helper.poll() is not None
+            else:
+                assert failure.value.cleanup_error is wait_exc
+        else:
+            primary = binding_exc if binding_kind == "interrupt" else wait_exc
+            secondary = wait_exc if binding_kind == "interrupt" else binding_exc
+            assert failure.value is primary
+            assert failure.value.cleanup_complete is False
+            assert failure.value.cleanup_error is secondary
+    finally:
+        for helper, identity in zip(helpers, identities, strict=True):
+            if identity is not None:
+                _rescue_kernel_identity(identity)
+            try:
+                helper.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                pass
+            for stream in (helper.stdin, helper.stdout, helper.stderr):
+                if stream is not None and not stream.closed:
+                    stream.close()
+
+
+def test_einval_leader_fallback_uses_same_fd_and_closes_it(monkeypatch):
+    calls = []
+    killpg_calls = []
+
+    def send_pidfd_signal(fd, sig, siginfo=None, flags=0):
+        calls.append((fd, sig, siginfo, flags))
+        if flags == _PIDFD_SIGNAL_PROCESS_GROUP:
+            raise OSError(errno.EINVAL, "Invalid argument")
+
+    def killpg(pgid, sig):
+        killpg_calls.append((pgid, sig))
+
+    monkeypatch.setattr(signal, "pidfd_send_signal", send_pidfd_signal)
+    monkeypatch.setattr(os, "killpg", killpg)
+    result = process.run_owned_command([sys.executable, "-c", "print('ok')"], timeout=5, text=True)
+    assert result.returncode == 0 and result.stdout == "ok\n"
+    assert len(calls) == 2
+    assert calls[0][0] == calls[1][0]
+    assert calls[0][3] == _PIDFD_SIGNAL_PROCESS_GROUP
+    assert calls[1] == (calls[0][0], signal.SIGKILL, None, 0)
+    assert killpg_calls == []
+    with pytest.raises(OSError) as closed:
+        os.fstat(calls[0][0])
+    assert closed.value.errno == errno.EBADF

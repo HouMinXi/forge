@@ -20,6 +20,7 @@ from enum import Enum
 from pathlib import Path
 from typing import Any, Literal
 
+from ._duration import _failure_duration
 from .disposition import DISPOSITION_PROTOCOL_VERSION, Disposition
 from .errors import CorruptedStateError, SchemaVersionMismatchError
 from .state_preserved import (  # re-exported: preserved-row validation (D-v11-1)
@@ -294,7 +295,7 @@ def record_provider_failure(
     finding.provider_failure = provider_failure_snapshot(
         {
             "kind": kind,
-            "duration_s": error.duration_s,
+            "duration_s": _failure_duration(error),
             "exit_code": error.exit_code,
             "stderr": error.stderr if include_private_details else None,
             "usage": None

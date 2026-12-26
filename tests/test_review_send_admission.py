@@ -462,6 +462,7 @@ def test_excerpt_repair_budget_denial_keeps_first_usage(server):
         assert ctl.snapshot()["entered"] == 1
         assert exc.value.usage is not None
         assert (exc.value.usage.input_tokens, exc.value.usage.output_tokens) == (18, 12)
+        assert exc.value.duration_s > 0
 
 
 def test_existing_group_gate_cancels_waiter_under_shared_admission(server):

@@ -16,7 +16,13 @@ from code_forge.reviewer_json import REVIEW_REPLY_KEYS
 from code_forge.state import Mode, Verdict
 from tests import test_review_pass_evidence_contract as contract
 from tests.test_count_excerpt_recovery import LINES, count_reply, source_diff
-from tests.test_literal_excerpt_factory import BAD, DIFF, _backend, _envelope, _provider
+from tests._literal_excerpt_fixtures import (
+    BAD,
+    DIFF,
+    literal_backend,
+    literal_envelope,
+    literal_provider,
+)
 
 isolated_execution = contract.isolated_execution
 PRIVATE = "PRIVATE-REFUSAL-INTERACTION-SYNTHETIC"
@@ -81,7 +87,7 @@ def install_wire(
 
     monkeypatch.setattr(invoke, "_open_url", open_response)
     monkeypatch.setattr(invoke, "_invoke_api", record_api)
-    backend = dataclasses.replace(_backend(monkeypatch), stream=stream)
+    backend = dataclasses.replace(literal_backend(monkeypatch), stream=stream)
     return backend, requests, refusals, raw
 
 
@@ -137,7 +143,7 @@ def test_count_correction_refusal_wins_over_length_and_keeps_complete_initial_re
 def test_initial_refusal_never_enters_either_evidence_strategy(
     monkeypatch, capsys, caplog, stream, strategy
 ):
-    original = count_reply() if strategy == "count" else json.loads(_envelope(BAD))
+    original = count_reply() if strategy == "count" else json.loads(literal_envelope(BAD))
     diff = source_diff() if strategy == "count" else DIFF
     backend, requests, refusals, _ = install_wire(
         monkeypatch, original, stream=stream, finish="length", initial_refusal=True
@@ -170,7 +176,7 @@ def test_refused_count_correction_retains_original_gate_sidecar_and_all_costs(
 ):
     original = count_reply()
     backend, requests, refusals, raw = install_wire(monkeypatch, original, finish="length")
-    provider = _provider(backend, source_diff())
+    provider = literal_provider(backend, source_diff())
     machine = contract.machine_for(tmp_path, mode, provider, source_diff(), ["a.py"])
     machine.max_total_rounds = 1
     (tmp_path / "a.py").write_text("\n".join(LINES) + "\n")
@@ -247,7 +253,7 @@ def test_nonrefusal_truncation_keeps_observed_cost_and_does_not_continue(monkeyp
 
 @pytest.mark.parametrize("disabled", [False, True], ids=["ordinary-fallback", "strict-stop"])
 def test_count_outer_control_keeps_baseline_aggregate_and_primary_identity(monkeypatch, disabled):
-    backend = _backend(monkeypatch)
+    backend = literal_backend(monkeypatch)
     primary = invoke.ProviderRefusalError(backend, FOLLOWUP_USAGE)
     cause = RuntimeError("synthetic audit cause")
     primary.__cause__ = cause
@@ -295,7 +301,7 @@ def test_count_outer_control_keeps_baseline_aggregate_and_primary_identity(monke
 def test_core_control_preserves_full_primary_while_ordinary_syntax_failure_sums_cost(
     monkeypatch, strict_stop, kind
 ):
-    backend = _backend(monkeypatch)
+    backend = literal_backend(monkeypatch)
     if kind == "refusal":
         primary = invoke.ProviderRefusalError(backend, FOLLOWUP_USAGE)
     elif kind == "audit":
@@ -344,9 +350,39 @@ def test_core_control_preserves_full_primary_while_ordinary_syntax_failure_sums_
         assert primary.usage is primary.observed_usage
 
 
+def test_review_pre_network_send_deadline_preserves_primary(monkeypatch):
+    backend = literal_backend(monkeypatch)
+    primary = invoke.SendDeadlineError()
+    primary.review_pre_network = True
+    primary.observed_usage = invoke.Usage(5, 7, 0)
+    before = snapshot_primary(primary)
+    scope = SimpleNamespace(strict=True, disabled=False)
+    calls = []
+
+    def transport(*args, **kwargs):
+        calls.append(kwargs)
+        if len(calls) == 1:
+            return '{"findings": [],, "code_excerpts": []}', INITIAL_USAGE
+        raise primary
+
+    monkeypatch.setattr(invoke, "_invoke_openai", transport)
+    with pytest.raises(invoke.SendDeadlineError) as caught:
+        invoke._invoke_api(
+            "synthetic review",
+            backend,
+            10,
+            max_attempts=5,
+            initial_delay_s=0,
+            reply_keys=REVIEW_REPLY_KEYS,
+            _audit_scope=scope,
+        )
+    assert len(calls) == 2 and caught.value is primary
+    assert_primary_unchanged(primary, before)
+
+
 @pytest.mark.parametrize("strict_stop", [False, True], ids=["ordinary", "strict-stop"])
 def test_core_unknown_refusal_keeps_strict_primary_or_ordinary_partial_cost(monkeypatch, strict_stop):
-    backend = _backend(monkeypatch)
+    backend = literal_backend(monkeypatch)
     primary = invoke.ProviderRefusalError(backend, None)
     before = snapshot_primary(primary)
     scope = SimpleNamespace(strict=True, disabled=False)
@@ -384,7 +420,7 @@ def test_core_refusal_keeps_strict_primary_or_records_ordinary_entry_elapsed(
     monkeypatch, strict_stop, stage
 ):
     backend = dataclasses.replace(
-        _backend(monkeypatch),
+        literal_backend(monkeypatch),
         max_tokens=10,
         max_completion_tokens=0,
         output_ceiling=0,
@@ -456,7 +492,7 @@ def test_core_refusal_keeps_strict_primary_or_records_ordinary_entry_elapsed(
 def test_count_outer_refusal_duration_keeps_baseline_aggregate_once(monkeypatch, strict_stop):
     clock = [10.0]
     monkeypatch.setattr(invoke.time, "monotonic", lambda: clock[0])
-    backend = _backend(monkeypatch)
+    backend = literal_backend(monkeypatch)
     scope = SimpleNamespace(strict=True, disabled=False)
     primary = invoke.ProviderRefusalError(backend, FOLLOWUP_USAGE)
     original = count_reply()
