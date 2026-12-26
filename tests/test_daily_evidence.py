@@ -258,7 +258,7 @@ def _fragment_answer(text, first, line, excerpt):
 
 def _invoke_variant(tmp_path, backend, name, request, answer):
     root = tmp_path / name
-    root.mkdir()
+    root.mkdir(mode=0o700)
     config = root / "config.yaml"
     config.write_bytes((tmp_path / "config.yaml").read_bytes())
     config.chmod(0o600)
