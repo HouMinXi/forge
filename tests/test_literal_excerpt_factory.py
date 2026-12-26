@@ -10,49 +10,16 @@ import time
 from pathlib import Path
 
 from code_forge import llm_invoke as invoke
-from code_forge.backend import BackendConfig
 from code_forge.baseline import ResolvedReview
 from code_forge.factories import build_l1_provider
-
-DIFF = "diff --git a/a.py b/a.py\n--- a/a.py\n+++ b/a.py\n@@ -1,3 +1,3 @@\n one\n-old.\n+new.\n three\n"
-
-GOOD = "one\nnew.\nthree"
-BAD = "one\nnew!\nthree"
-
-
-def _envelope(content, *, findings=None, excerpts=None):
-    return json.dumps(
-        {
-            "findings": findings if findings is not None else [],
-            "code_excerpts": excerpts
-            if excerpts is not None
-            else [{"file": "a.py", "start_line": 1, "end_line": 3, "content": content}],
-        }
-    )
-
-
-def _backend(monkeypatch, *, kind="api"):
-    monkeypatch.setenv("FORGE_L1_SERIAL", "1")
-    monkeypatch.setenv("EXCERPT_TEST_KEY", "fixture-not-a-credential")
-    return BackendConfig(
-        name="literal-test",
-        type=kind,
-        model="fixture",
-        format="openai",
-        base_url="https://example.invalid",
-        api_key_env="EXCERPT_TEST_KEY",
-        timeout_s=10,
-    )
-
-
-def _provider(backend, diff=DIFF):
-    return build_l1_provider(
-        "auto",
-        ResolvedReview([Path("a.py")], None, diff, "git"),
-        backend=backend,
-        max_attempts=1,
-        initial_delay_s=0,
-    )
+from tests._literal_excerpt_fixtures import (
+    BAD,
+    DIFF,
+    GOOD,
+    literal_backend,
+    literal_envelope,
+    literal_provider,
+)
 
 
 def test_factory_recovers_literal_quote_once(monkeypatch):
@@ -61,10 +28,13 @@ def test_factory_recovers_literal_quote_once(monkeypatch):
 
     def transport(prompt, backend, key, timeout_s, **kwargs):
         calls.append(prompt)
-        return (_envelope(BAD if len(calls) % 2 else GOOD), {"prompt_tokens": 2, "completion_tokens": 3})
+        return (
+            literal_envelope(BAD if len(calls) % 2 else GOOD),
+            {"prompt_tokens": 2, "completion_tokens": 3},
+        )
 
     monkeypatch.setattr(invoke, "_invoke_openai", transport)
-    provider = _provider(_backend(monkeypatch))
+    provider = literal_provider(literal_backend(monkeypatch))
     findings, excerpts, usage, _duration = provider()
 
     assert len(calls) == 6  # three initial passes plus one correction each
@@ -86,10 +56,10 @@ def test_still_wrong_correction_is_rejected(monkeypatch):
 
     def transport(prompt, backend, key, timeout_s, **kwargs):
         calls.append(prompt)
-        return _envelope(BAD), {"prompt_tokens": 1, "completion_tokens": 1}
+        return literal_envelope(BAD), {"prompt_tokens": 1, "completion_tokens": 1}
 
     monkeypatch.setattr(invoke, "_invoke_openai", transport)
-    provider = _provider(_backend(monkeypatch))
+    provider = literal_provider(literal_backend(monkeypatch))
     _findings, excerpts, _usage, _duration = provider()
 
     assert len(calls) == 6  # one correction attempt, never recursive
@@ -110,10 +80,10 @@ def test_valid_reply_sends_no_correction(monkeypatch):
 
     def transport(prompt, backend, key, timeout_s, **kwargs):
         calls.append(prompt)
-        return _envelope(GOOD), {"prompt_tokens": 2, "completion_tokens": 2}
+        return literal_envelope(GOOD), {"prompt_tokens": 2, "completion_tokens": 2}
 
     monkeypatch.setattr(invoke, "_invoke_openai", transport)
-    provider = _provider(_backend(monkeypatch))
+    provider = literal_provider(literal_backend(monkeypatch))
     _findings, excerpts, _usage, _duration = provider()
 
     assert len(calls) == 3
@@ -135,12 +105,15 @@ def test_replacement_dropping_finding_is_rejected(monkeypatch):
     def transport(prompt, backend, key, timeout_s, **kwargs):
         calls.append(prompt)
         if len(calls) % 2:
-            return (_envelope(BAD, findings=[finding]), {"prompt_tokens": 1, "completion_tokens": 1})
+            return (
+                literal_envelope(BAD, findings=[finding]),
+                {"prompt_tokens": 1, "completion_tokens": 1},
+            )
         # Correct quote, but the finding vanished.
-        return _envelope(GOOD), {"prompt_tokens": 1, "completion_tokens": 1}
+        return literal_envelope(GOOD), {"prompt_tokens": 1, "completion_tokens": 1}
 
     monkeypatch.setattr(invoke, "_invoke_openai", transport)
-    provider = _provider(_backend(monkeypatch))
+    provider = literal_provider(literal_backend(monkeypatch))
     _findings, _excerpts, _usage, _duration = provider()
 
     diagnostics = provider.correction_observations
@@ -190,7 +163,7 @@ def test_nineteen_excerpts_keep_finding_and_unaffected_entries(monkeypatch):
         )
 
     monkeypatch.setattr(invoke, "_invoke_openai", transport)
-    backend = _backend(monkeypatch)
+    backend = literal_backend(monkeypatch)
     provider = build_l1_provider(
         "auto",
         ResolvedReview([Path("b.py")], None, diff, "git"),
@@ -219,10 +192,13 @@ def test_fenced_raw_reply_never_corrects(monkeypatch):
 
     def transport(prompt, backend, key, timeout_s, **kwargs):
         calls.append(prompt)
-        return ("```json\n" + _envelope(BAD) + "\n```", {"prompt_tokens": 1, "completion_tokens": 1})
+        return (
+            "```json\n" + literal_envelope(BAD) + "\n```",
+            {"prompt_tokens": 1, "completion_tokens": 1},
+        )
 
     monkeypatch.setattr(invoke, "_invoke_openai", transport)
-    provider = _provider(_backend(monkeypatch))
+    provider = literal_provider(literal_backend(monkeypatch))
     _findings, _excerpts, _usage, _duration = provider()
 
     assert len(calls) == 3
@@ -266,13 +242,13 @@ def test_correction_failure_keeps_original_reply(monkeypatch):
     def transport(prompt, backend, key, timeout_s, **kwargs):
         calls.append(prompt)
         if len(calls) % 2:
-            return _envelope(BAD), {"prompt_tokens": 1, "completion_tokens": 1}
+            return literal_envelope(BAD), {"prompt_tokens": 1, "completion_tokens": 1}
         raise invoke.LLMInvokeError(
             "correction transport failed", retryable=False, usage=invoke.Usage(7, 8, 0)
         )
 
     monkeypatch.setattr(invoke, "_invoke_openai", transport)
-    provider = _provider(_backend(monkeypatch))
+    provider = literal_provider(literal_backend(monkeypatch))
     _findings, excerpts, usage, _duration = provider()
 
     assert len(calls) == 6
@@ -390,11 +366,11 @@ def test_cli_backend_has_no_evidence_binding(monkeypatch):
     """A13: the CLI branch has no bound reader, so it is never offered a diff."""
     from code_forge.factories import _evidence_only_diff
 
-    backend = _backend(monkeypatch, kind="cli")
+    backend = literal_backend(monkeypatch, kind="cli")
     resolved = ResolvedReview([Path("a.py")], None, DIFF, "git")
     assert _evidence_only_diff(resolved, None, backend) is None
     # The api path over the same input does bind one.
-    assert _evidence_only_diff(resolved, None, _backend(monkeypatch)) == DIFF
+    assert _evidence_only_diff(resolved, None, literal_backend(monkeypatch)) == DIFF
 
 
 def test_llm_invoke_accepts_the_host_audit_scope():
@@ -470,7 +446,6 @@ def test_correction_flags_reach_the_api_layer(monkeypatch):
     proves `llm_invoke` forwards them instead of overwriting the cause with its
     own default.
     """
-    from code_forge.backend import BackendConfig
     from code_forge.reviewer_json import REVIEW_REPLY_KEYS
 
     seen = {}
@@ -493,15 +468,7 @@ def test_correction_flags_reach_the_api_layer(monkeypatch):
         )
 
     monkeypatch.setattr(invoke, "_invoke_api", fake_api)
-    backend = BackendConfig(
-        name="literal-test",
-        type="api",
-        model="fixture",
-        format="openai",
-        base_url="https://example.invalid",
-        api_key_env="EXCERPT_TEST_KEY",
-        timeout_s=10,
-    )
+    backend = literal_backend(monkeypatch)
     result = invoke.LLMResult(
         content=content,
         raw_response=json.dumps(content, indent=2),

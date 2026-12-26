@@ -23,6 +23,76 @@ import time
 from dataclasses import dataclass
 from pathlib import Path
 
+_POPEN_TYPE = subprocess.Popen
+
+
+_PIDFD_SIGNAL_PROCESS_GROUP = 1 << 2
+# Group signals travel through the pinned helper pidfd. Kernels without the
+# group flag fall back to leader-only signaling on that same descriptor.
+
+
+def _kill_owned_process_group(helper: subprocess.Popen) -> None:
+    if type(helper) is not _POPEN_TYPE:
+        return
+    fd = getattr(helper, "_mutation_pidfd", None)
+    if fd is None:
+        return
+    try:
+        signal.pidfd_send_signal(fd, signal.SIGKILL, None, _PIDFD_SIGNAL_PROCESS_GROUP)
+    except ProcessLookupError:
+        return
+    except OSError as exc:
+        if exc.errno not in (errno.EINVAL, errno.ENOSYS, errno.EOPNOTSUPP):
+            raise
+        try:
+            signal.pidfd_send_signal(fd, signal.SIGKILL)
+        except ProcessLookupError:
+            return
+
+
+def _reap_bounded(helper: subprocess.Popen, *, pending: bool) -> None:
+    if type(helper) is not _POPEN_TYPE:
+        return
+    try:
+        helper.wait(timeout=2.0)
+    except BaseException as exc:
+        if isinstance(exc, Exception) or not pending:
+            raise
+        try:
+            helper.poll()
+        except BaseException as poll_exc:
+            if isinstance(poll_exc, Exception) or not pending:
+                raise
+
+
+def _best_effort_kill_owned_group(
+    helper: subprocess.Popen, *, reap: bool = False, pending: bool = False
+) -> None:
+    try:
+        _kill_owned_process_group(helper)
+    except BaseException as exc:
+        if isinstance(exc, Exception) or not pending:
+            raise
+    if reap:
+        _reap_bounded(helper, pending=pending)
+
+
+def _abandon_unbound_helper(helper: subprocess.Popen) -> None:
+    actions = [
+        stream.close for stream in (helper.stdin, helper.stdout, helper.stderr) if stream is not None
+    ]
+    actions.append(lambda: helper.wait(timeout=2.0))
+    errors: list[BaseException] = []
+    for action in actions:
+        try:
+            action()
+        except BaseException as exc:  # noqa: BLE001 - collect cleanup errors before raising
+            errors.append(exc)
+    if errors:
+        primary = next((exc for exc in errors if not isinstance(exc, Exception)), errors[0])
+        raise primary
+
+
 _CLEANUP_SECONDS = 5.0
 # #121: each cleanup poll walks the whole tree, so a fixed 5s can run out on
 # thousands of test descendants and turn a plain timeout into a cleanup
@@ -437,9 +507,26 @@ def run_owned_command(
         stderr=subprocess.PIPE,
         start_new_session=True,
     )
+    helper_pidfd = None
     interruption = None
     report = {}
     try:
+        if type(helper) is _POPEN_TYPE:
+            try:
+                helper_pidfd = os.pidfd_open(helper.pid)
+                helper._mutation_pidfd = helper_pidfd
+            except BaseException as exc:
+                try:
+                    _abandon_unbound_helper(helper)
+                except BaseException as cleanup_exc:
+                    interruption = exc
+                    raise cleanup_exc
+                if not isinstance(exc, Exception):
+                    raise
+                raise MutationProcessError(
+                    f"mutation owner {helper.pid} pidfd binding failed: {exc}",
+                    cleanup_complete=False,
+                ) from exc
         try:
             raw, diagnostic = helper.communicate(
                 json.dumps({"request": request, "authority": authority}).encode("utf-8"),
@@ -447,17 +534,33 @@ def run_owned_command(
             )
         except BaseException as exc:  # noqa: BLE001 - every interruption drains the private owner
             interruption = exc
+            pending = not isinstance(exc, Exception)
             try:
                 helper.send_signal(signal.SIGTERM)
             except ProcessLookupError:
-                pass
+                _best_effort_kill_owned_group(helper, pending=pending)
+            except OSError:
+                _best_effort_kill_owned_group(helper, reap=True, pending=pending)
+                raise
             try:
                 raw, diagnostic = helper.communicate(timeout=_INTERRUPT_DRAIN_SECONDS)
-            except Exception as cleanup_exc:  # noqa: BLE001 - ordinary drain failures need cleanup evidence
+            except BaseException as cleanup_exc:  # noqa: BLE001 - every drain failure needs cleanup evidence
+                pending = pending or not isinstance(cleanup_exc, Exception)
+                _best_effort_kill_owned_group(helper, reap=True, pending=pending)
+                if not isinstance(cleanup_exc, Exception):
+                    raise cleanup_exc
                 raise MutationProcessError(
                     f"mutation owner {helper.pid} did not finish cleanup",
                     cleanup_complete=False,
                 ) from cleanup_exc
+        pending = interruption is not None and not isinstance(interruption, Exception)
+        try:
+            _best_effort_kill_owned_group(helper, pending=pending)
+        except OSError as exc:
+            raise MutationProcessError(
+                f"mutation owner {helper.pid} descendant cleanup failed: {exc}",
+                cleanup_complete=False,
+            ) from exc
         try:
             report = json.loads(raw)
             if not isinstance(report, dict) or type(report.get("cleanup_complete")) is not bool:
@@ -531,6 +634,24 @@ def run_owned_command(
             failure.cleanup_error = cleanup_exc
             raise failure from interruption
         raise
+    finally:
+        if helper_pidfd is not None:
+            pending = sys.exc_info()[0] is not None
+            try:
+                if getattr(helper, "_mutation_pidfd", None) == helper_pidfd:
+                    del helper._mutation_pidfd
+            except (AttributeError, OSError):
+                pass
+            except BaseException:
+                if not pending:
+                    raise
+            try:
+                os.close(helper_pidfd)
+            except OSError:
+                pass
+            except BaseException:
+                if not pending:
+                    raise
     if interruption is not None:
         if not isinstance(interruption, Exception):
             raise interruption

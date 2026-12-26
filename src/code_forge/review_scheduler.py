@@ -10,6 +10,7 @@ admitted work is fenced by the caller's cancellation gate, not joined here.
 
 from __future__ import annotations
 
+import contextvars
 import queue
 import threading
 from collections.abc import Callable
@@ -40,6 +41,7 @@ def run_ordered_window(
     """
     if count < 1 or limit < 1:
         raise ValueError("ordered window needs positive count and limit")
+    caller_context = contextvars.copy_context()
     work_q: queue.SimpleQueue[int | None] = queue.SimpleQueue()
     done_q: queue.SimpleQueue[tuple[int, str, object]] = queue.SimpleQueue()
     cancel_flag = threading.Event()
@@ -50,7 +52,7 @@ def run_ordered_window(
             if index is None or cancel_flag.is_set():
                 return
             try:
-                result = execute(index)
+                result = caller_context.copy().run(execute, index)
                 done_q.put((index, "ok", result))
             except BaseException as exc:  # noqa: BLE001 - preserve identity for coordinator
                 done_q.put((index, "err", exc))

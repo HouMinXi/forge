@@ -1912,3 +1912,102 @@ def test_excerpt_rejection_accessors_are_read_only_views_of_the_invocation():
     call()
     assert call.excerpt_invocation is seen["token"] is not first
     assert call.excerpt_rejections[0].owner_token is seen["token"]
+
+
+def test_parallel_l1_passes_inherit_contextvars(monkeypatch):
+    import contextvars
+    import threading
+
+    from code_forge.backend import BackendConfig
+    from code_forge.factories import build_l1_provider
+    from code_forge.llm_invoke import LLMResult, Usage
+
+    marker = contextvars.ContextVar("forge-l1-context-marker", default=None)
+    seen = []
+    threads = []
+
+    def fake_llm_invoke(prompt, **kwargs):
+        seen.append(marker.get())
+        threads.append(threading.current_thread())
+        return LLMResult(
+            content={"findings": [], "code_excerpts": []},
+            usage=Usage(),
+            duration_s=0.1,
+        )
+
+    monkeypatch.setattr("code_forge.factories._serial_passes_requested", lambda: False)
+    monkeypatch.setattr("code_forge.llm_invoke.llm_invoke", fake_llm_invoke)
+    backend = BackendConfig(
+        name="test-api", type="api", model="test", format="openai", base_url="http://test"
+    )
+    token = marker.set("propagated")
+    try:
+        provider = build_l1_provider(
+            "auto",
+            _make_resolved("git"),
+            backend=backend,
+            max_attempts=1,
+        )
+        provider()
+    finally:
+        marker.reset(token)
+    assert len(seen) == 3 and all(value == "propagated" for value in seen)
+    assert any(thread is not threading.main_thread() for thread in threads)
+
+
+def test_parallel_l1_binding_branch_inherits_contextvars(monkeypatch):
+    import contextvars
+    import threading
+
+    from code_forge.backend import BackendConfig
+    from code_forge.factories import build_l1_provider
+    from code_forge.llm_invoke import LLMResult, Usage
+    from code_forge.review_send_admission import (
+        ReviewSendLimits,
+        capture_admission,
+        review_send_admission,
+    )
+
+    marker = contextvars.ContextVar("forge-l1-binding-context-marker", default=None)
+    seen = []
+    threads = []
+    bindings = []
+
+    def fake_llm_invoke(prompt, **kwargs):
+        seen.append(marker.get())
+        threads.append(threading.current_thread())
+        bindings.append(capture_admission())
+        return LLMResult(
+            content={"findings": [], "code_excerpts": []},
+            usage=Usage(),
+            duration_s=0.1,
+        )
+
+    monkeypatch.setattr("code_forge.factories._serial_passes_requested", lambda: False)
+    monkeypatch.setattr("code_forge.llm_invoke.llm_invoke", fake_llm_invoke)
+    backend = BackendConfig(
+        name="test-api", type="api", model="test", format="openai", base_url="http://test"
+    )
+    limits = ReviewSendLimits(
+        max_inflight=3,
+        max_sends=3,
+        max_output_tokens=1000,
+        max_request_bytes=1000,
+        deadline_s=30,
+    )
+    token = marker.set("propagated")
+    try:
+        with review_send_admission(limits) as controller:
+            provider = build_l1_provider(
+                "auto",
+                _make_resolved("git"),
+                backend=backend,
+                max_attempts=1,
+            )
+            provider()
+    finally:
+        marker.reset(token)
+    assert len(seen) == 3 and all(value == "propagated" for value in seen)
+    assert len(threads) == 3 and all(thread is not threading.main_thread() for thread in threads)
+    assert all(binding is not None for binding in bindings)
+    assert all(binding.controller is controller for binding in bindings)
