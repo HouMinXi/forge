@@ -266,6 +266,39 @@ class ReviewInput:
                     raise ValueError("missing patch fragment witness")
 
 
+def _excerpt_candidates(values):
+    candidates = [values]
+    if values and all(isinstance(value, str) and value.startswith("+") for value in values):
+        candidates.append([value[1:] for value in values])
+    return candidates
+
+
+def _find_line_sequence(lines, values, start, stop):
+    """Return the first line index in [start, stop] matching values, or None."""
+    count = len(values)
+    if not count or start > stop:
+        return None
+    prefix = [0] * count
+    matched = 0
+    for index in range(1, count):
+        while matched and values[index] != values[matched]:
+            matched = prefix[matched - 1]
+        if values[index] == values[matched]:
+            matched += 1
+        prefix[index] = matched
+    matched = 0
+    limit = min(len(lines), stop + count)
+    for index in range(start, limit):
+        line = lines[index]
+        while matched and line != values[matched]:
+            matched = prefix[matched - 1]
+        if line == values[matched]:
+            matched += 1
+            if matched == count:
+                return index - count + 1
+    return None
+
+
 def _literal_values(content):
     return excerpt_lines(content) if isinstance(content, str) else content
 
@@ -341,9 +374,7 @@ def normalize_patch_excerpts(reply, patches):
             values = _literal_values(content)
             if not isinstance(values, list):
                 continue
-            candidates = [values]
-            if values and all(isinstance(v, str) and v.startswith("+") for v in values):
-                candidates.append([v[1:] for v in values])
+            candidates = _excerpt_candidates(values)
             start, end = exc.get("start_line"), exc.get("end_line")
             ranges = [(start, end)]
             if type(start) is int and type(end) is int:
@@ -380,36 +411,34 @@ def normalize_patch_excerpts(reply, patches):
             if not isinstance(excerpt, str) or type(line) is not int or line < 0:
                 continue
             values = excerpt_lines(excerpt)
-            candidates = [values]
-            if values and all(value.startswith("+") for value in values):
-                candidates.append([value[1:] for value in values])
-            if line == 0 or line >= base:
-                line_candidates = [line]
-            elif 1 <= line <= len(lines):
-                line_candidates = [line + base - 1]
+            candidates = _excerpt_candidates(values)
+            if line == 0:
+                targets = [0]
             else:
-                line_candidates = []
-            matched = False
-            for candidate_line in line_candidates:
-                if matched:
-                    break
-                starts = (
-                    range(0, len(lines) - len(values) + 1)
-                    if candidate_line == 0
-                    else [candidate_line - base - len(values) + 1]
-                )
-                for start in starts:
-                    if start < 0 or start + len(values) > len(lines):
+                targets = []
+                if base <= line < base + len(lines):
+                    targets.append(line)
+                relative = line + base - 1
+                if 1 <= line <= len(lines) and relative not in targets:
+                    targets.append(relative)
+            for candidate_line in targets:
+                if candidate_line == 0:
+                    low, high = 0, len(lines) - len(values)
+                else:
+                    target_index = candidate_line - base
+                    low = max(0, target_index - len(values) + 1)
+                    high = min(target_index, len(lines) - len(values))
+                if low > high:
+                    continue
+                for candidate in candidates:
+                    if _find_line_sequence(lines, candidate, low, high) is None:
                         continue
-                    for candidate in candidates:
-                        if candidate != lines[start : start + len(values)]:
-                            continue
-                        item["line"] = candidate_line
-                        item["excerpt"] = "\n".join(candidate) + ("\n" if excerpt.endswith("\n") else "")
-                        matched = True
-                        break
-                    if matched:
-                        break
+                    item["line"] = candidate_line
+                    item["excerpt"] = "\n".join(candidate) + ("\n" if excerpt.endswith("\n") else "")
+                    break
+                else:
+                    continue
+                break
 
 
 def review_input(request):
