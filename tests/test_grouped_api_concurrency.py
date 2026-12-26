@@ -687,6 +687,42 @@ class TestGroupedApiConcurrencyAcceptance:
         timeout_lease.record("record_timeout")
         assert truncation.count == truncation_lease.count == timeout.count == 1
 
+    def test_lease_reads_and_check_are_ordered_against_seal_and_record(self):
+        class CheckedTruncationBreaker(TruncationBreaker):
+            def record_truncation(self):
+                assert truncation_lease._lock.locked()
+                super().record_truncation()
+
+            @property
+            def count(self):
+                assert truncation_lease._lock.locked()
+                return super().count
+
+            @property
+            def tripped(self):
+                assert truncation_lease._lock.locked()
+                return super().tripped
+
+            def check_tripped(self):
+                assert truncation_lease._lock.locked()
+                super().check_tripped()
+
+        truncation = CheckedTruncationBreaker(threshold=2)
+        truncation_lease = factories._InvocationTruncationLease(truncation)
+
+        assert truncation_lease.count == 0
+        assert truncation_lease.tripped is False
+        truncation_lease.check_tripped()
+        truncation_lease.record_truncation()
+        assert truncation_lease.count == 1
+        assert truncation_lease.tripped is False
+        truncation_lease.seal()
+        assert truncation_lease.count == 1
+        assert truncation_lease.tripped is False
+        truncation_lease.check_tripped()
+        truncation_lease.record_truncation()
+        assert truncation_lease.count == 1
+
     def test_default_on_with_serial_opt_out_and_cli_fallback(self, tmp_path, monkeypatch):
         tpe_creations = 0
         orig_tpe = concurrent.futures.ThreadPoolExecutor
@@ -1834,6 +1870,46 @@ def test_extracted_ordered_window_folds_only_committed_prefix(monkeypatch):
     )
     assert folded == [0, 1, 2, 3]
     assert sealed == [True]
+
+
+def test_extracted_ordered_window_propagates_caller_context_to_callbacks():
+    import contextvars
+
+    from code_forge.review_scheduler import run_ordered_window
+
+    marker = contextvars.ContextVar("forge-window-context-marker", default=None)
+    seen_execute = []
+    seen_fold = []
+    worker_threads = []
+    cancelled = threading.Event()
+
+    def execute(index):
+        seen_execute.append(marker.get())
+        worker_threads.append(threading.current_thread())
+        return index
+
+    def fold(index, result):
+        assert index == result
+        seen_fold.append(marker.get())
+
+    token = marker.set("caller-context")
+    try:
+        run_ordered_window(
+            3,
+            2,
+            execute,
+            fold,
+            stop_admission=lambda: False,
+            gate_cancelled=cancelled.is_set,
+            cancel_admissions=cancelled.set,
+            seal=lambda: None,
+            thread_name_prefix="forge-window-context",
+        )
+    finally:
+        marker.reset(token)
+    assert seen_execute == ["caller-context"] * 3
+    assert seen_fold == ["caller-context"] * 3
+    assert worker_threads and all(thread is not threading.main_thread() for thread in worker_threads)
 
 
 def test_extracted_ordered_window_late_fatal_preserves_prefix_and_escape(monkeypatch):

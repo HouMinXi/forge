@@ -24,6 +24,7 @@ from pathlib import Path
 from typing import Callable
 
 from . import _env_flags
+from ._duration import _observed_duration, _failure_duration
 from .autofix import AutoFixer, FixOutcome, NoChangeAutoFixer
 from .baseline import ResolvedReview
 from .disposition import Disposition
@@ -629,23 +630,20 @@ class _InvocationTruncationLease:
         with self._lock:
             if self._sealed or self._target is None:
                 return self._frozen_count
-            target = self._target
-        return target.count
+            return self._target.count
 
     @property
     def tripped(self) -> bool:
         with self._lock:
             if self._sealed or self._target is None:
                 return self._frozen_tripped
-            target = self._target
-        return target.tripped
+            return self._target.tripped
 
     def check_tripped(self) -> None:
         with self._lock:
             if self._sealed or self._target is None:
                 return
-            target = self._target
-        target.check_tripped()
+            self._target.check_tripped()
 
     def seal(self) -> None:
         with self._lock:
@@ -1045,9 +1043,15 @@ def build_l1_provider(
             ) as pool:
                 binding = capture_admission()
                 futures = [
-                    pool.submit(run_with_admission, binding, _run_pass, i)
+                    pool.submit(
+                        copy_context().run,
+                        run_with_admission,
+                        binding,
+                        _run_pass,
+                        i,
+                    )
                     if binding is not None
-                    else pool.submit(_run_pass, i)
+                    else pool.submit(copy_context().run, _run_pass, i)
                     for i in range(len(pass_configs))
                 ]
                 for i, f in enumerate(futures):
@@ -1111,6 +1115,11 @@ def build_l1_provider(
                 ),
             )
             available = {"input_tokens", "output_tokens", "cached_input_tokens"} <= known_fields
+            observed_duration = (
+                _failure_duration(pr)
+                if isinstance(pr, Exception)
+                else _observed_duration(getattr(pr, "duration_s", None))
+            )
             call.pass_usage.append(
                 {
                     "pass_name": pass_name,
@@ -1119,9 +1128,7 @@ def build_l1_provider(
                     "cached": observed_usage.cached_input_tokens
                     if "cached_input_tokens" in known_fields
                     else None,
-                    "duration_s": pr.duration_s
-                    if not isinstance(pr, Exception) or known_fields
-                    else None,
+                    "duration_s": observed_duration,
                     "available": available,
                 }
             )
@@ -1195,7 +1202,7 @@ def build_l1_provider(
                         breaker.record_timeout()
                     else:
                         breaker.record_other_error()
-                total_duration += pr.duration_s
+                total_duration += observed_duration or 0.0
                 continue
 
             if isinstance(pr, Exception):
@@ -1239,11 +1246,12 @@ def build_l1_provider(
                 )
                 if breaker is not None:
                     breaker.record_other_error()
+                total_duration += observed_duration or 0.0
                 continue
 
             result = pr
             response = result.content
-            total_duration += result.duration_s
+            total_duration += observed_duration or 0.0
 
             original_exact_dict = type(response) is dict
             raw_snapshot = _snapshot_raw_response(response)

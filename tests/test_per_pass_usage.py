@@ -15,7 +15,15 @@ from code_forge.autofix import StubAutoFixer
 from code_forge.baseline import ResolvedReview
 from code_forge.factories import build_grouped_l1_provider, build_l1_provider
 from code_forge.falsify import StubFalsifier
-from code_forge.llm_invoke import InvalidJSONResponseError, LLMInvokeError, LLMResult, Usage
+from code_forge.llm_invoke import (
+    AuditPersistenceError,
+    InvalidJSONResponseError,
+    InvocationCancelledError,
+    LLMInvokeError,
+    LLMResult,
+    SendDeadlineError,
+    Usage,
+)
 from code_forge.machine import StateMachine
 from code_forge.state import Mode, load_state
 
@@ -153,25 +161,46 @@ def test_factory_rejected_validation_retains_observed_usage(monkeypatch):
     assert provider.pass_usage == expected_rows((MEASUREMENTS[0],) * 3)
 
 
+def _runtime_error_with_duration(value):
+    error = RuntimeError("unavailable with explicit duration")
+    error.duration_s = value
+    return error
+
+
 @pytest.mark.parametrize(
-    "error", [LLMInvokeError("unavailable", duration_s=3.0), RuntimeError("unavailable")]
+    ("error", "expected_duration"),
+    [
+        (LLMInvokeError("unavailable", duration_s=3.0), 3.0),
+        (RuntimeError("unavailable"), None),
+        (_runtime_error_with_duration(2.0), 2.0),
+        (_runtime_error_with_duration("2.0"), None),
+        (_runtime_error_with_duration(float("nan")), None),
+        (LLMInvokeError("unavailable"), None),
+        (LLMInvokeError("unavailable", usage=Usage(known_fields=frozenset())), None),
+        (LLMInvokeError("unavailable", duration_s=0.0), 0.0),
+        (SendDeadlineError(), None),
+        (InvocationCancelledError(), None),
+        (AuditPersistenceError(), None),
+        (SendDeadlineError(duration_s=3.0), 3.0),
+    ],
 )
-def test_factory_failure_has_unavailable_numbers(monkeypatch, tmp_path, error):
+def test_factory_failure_has_unavailable_numbers(monkeypatch, tmp_path, error, expected_duration):
     def invoke(*args, **kwargs):
         raise error
 
     monkeypatch.setattr("code_forge.llm_invoke.llm_invoke", invoke)
     provider = build_l1_provider("real", resolved())
-    findings, _, usage, _ = provider()
+    findings, _, usage, duration = provider()
     assert len(findings) == 3
     assert usage == Usage()
+    assert duration == (expected_duration or 0.0) * len(ROLES)
     assert provider.pass_usage == [
         {
             "pass_name": role,
             "input": None,
             "output": None,
             "cached": None,
-            "duration_s": None,
+            "duration_s": expected_duration,
             "available": False,
         }
         for role in ROLES
@@ -180,12 +209,13 @@ def test_factory_failure_has_unavailable_numbers(monkeypatch, tmp_path, error):
     machine._execute_round(0)
     cost = json.loads((tmp_path / ".code-forge/state.json").read_text())["cost"]
     assert cost["per_pass"] == persisted_rows(provider.pass_usage, 0)
+    assert cost["total_duration_s"] == (expected_duration or 0.0) * len(ROLES)
     assert all(
         row["available"] is False
         and row["input"] is None
         and row["output"] is None
         and row["cached"] is None
-        and row["duration_s"] is None
+        and row["duration_s"] == expected_duration
         for row in cost["per_pass"]
     )
 
@@ -424,6 +454,36 @@ def test_factory_acquired_error_usage_persists(
         assert 0 < cost["total_duration_s"] < 7.875
 
 
+def test_factory_keeps_cancelled_duration_without_known_usage(monkeypatch):
+    error = InvocationCancelledError()
+    error.duration_s = 2.5
+
+    def invoke(prompt, **kwargs):
+        if "structural code reviewer" in prompt:
+            raise error
+        return response(MEASUREMENTS[1])
+
+    monkeypatch.setattr("code_forge.llm_invoke.llm_invoke", invoke)
+    provider = build_l1_provider(
+        "real",
+        resolved(),
+        backend=SimpleNamespace(type="cli", name="controlled"),
+    )
+
+    _, _, usage, duration = provider()
+
+    assert provider.pass_usage[0] == {
+        "pass_name": "qodo",
+        "input": None,
+        "output": None,
+        "cached": None,
+        "duration_s": 2.5,
+        "available": False,
+    }
+    assert usage == Usage(46, 26, 34)
+    assert duration == 2.5 + MEASUREMENTS[1][3] + MEASUREMENTS[1][3]
+
+
 def test_factory_default_usage_is_unavailable(monkeypatch, tmp_path):
     monkeypatch.setattr(
         "code_forge.llm_invoke.llm_invoke",
@@ -441,6 +501,18 @@ def test_factory_default_usage_is_unavailable(monkeypatch, tmp_path):
         and row["cached"] is None
         for row in cost["per_pass"]
     )
+
+
+def test_factory_ignores_invalid_success_duration(monkeypatch):
+    result = replace(response(MEASUREMENTS[0]), duration_s=float("nan"))
+    monkeypatch.setattr("code_forge.llm_invoke.llm_invoke", lambda *a, **k: result)
+    provider = build_l1_provider("real", resolved())
+
+    _, _, usage, duration = provider()
+
+    assert usage == Usage(33, 15, 21)
+    assert duration == 0.0
+    assert [row["duration_s"] for row in provider.pass_usage] == [None, None, None]
 
 
 @pytest.mark.parametrize("kind", ["stub", "empty", "nonempty", "grouped"])

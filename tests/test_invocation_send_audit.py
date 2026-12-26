@@ -24,6 +24,15 @@ GOOD = '{"findings":[],"code_excerpts":[]}'
 PARTIAL = '{"findings":['
 BROKEN = '{"findings":[{"ok":true},,{"ok":false}]}'
 FINDING = {"file": "a.py", "line": 1, "severity": "LOW", "description": "inspect"}
+SHARED_DEADLINE_BY_CASE = {
+    "audit": None,
+    "shared": 103.0,
+    "shared_tie": 105.0,
+    "shared_policy_tie": 102.0,
+    "shared_binding_tie": 101.0,
+    "policy": 103.0,
+    "binding": 103.0,
+}
 
 
 class Response(io.BytesIO):
@@ -1246,3 +1255,573 @@ def test_an_elapsed_budget_stops_before_a_ticket_is_created():
     with pytest.raises(invocation_send_audit.SendDeadlineBeforeNetwork):
         invocation_send_audit._SendOpener(parent).open(object(), timeout=5.0)
     assert starts == [], "an expired budget must not create an audit ticket"
+
+
+def test_shared_deadline_correction_preserves_normalized_audit_deadline(
+    monkeypatch, host_factory, backend
+):
+    from code_forge import invocation_redirect
+
+    host = host_factory()
+    responses, _ = scenario("correction")
+    transport = scripted(monkeypatch, responses + [reply()] * 4)
+    skew = [0.0]
+    real_monotonic = time.monotonic
+    fake_time = SimpleNamespace(monotonic=lambda: real_monotonic() + skew[0], sleep=lambda _: None)
+    for module in (invoke, invocation_send_audit, invocation_redirect):
+        monkeypatch.setattr(module, "time", fake_time)
+
+    def late_admission():
+        if len(host.requests) == 2:
+            skew[0] = 4.0
+
+    host.start_hook = late_admission
+    normalized = []
+    original_dispatch = invoke._invoke_openai
+
+    def observe_dispatch(*args, **kwargs):
+        try:
+            return original_dispatch(*args, **kwargs)
+        except LLMInvokeError as error:
+            if isinstance(error.__cause__, invocation_send_audit.SendDeadlineBeforeNetwork):
+                normalized.append((error, dict(vars(error)), error.args, error.__cause__))
+            raise
+
+    monkeypatch.setattr(invoke, "_invoke_openai", observe_dispatch)
+    with pytest.raises(LLMInvokeError) as caught:
+        invoke.llm_invoke(
+            "p",
+            backend,
+            timeout_s=3,
+            max_attempts=3,
+            retry_timeout=True,
+            initial_delay_s=0,
+            host_audit=host,
+            shared_deadline_s=10,
+        )
+    assert type(caught.value) is getattr(invoke, "SendDeadlineError", None)
+    assert caught.value.observed_usage is None and caught.value.usage is None
+    assert 4.0 <= caught.value.duration_s < 5.0
+    assert invoke._is_normalized_audit_deadline(caught.value)
+    assert not invoke._is_shared_deadline_error(caught.value)
+    cause = caught.value.__cause__
+    assert isinstance(cause, invocation_send_audit.SendDeadlineBeforeNetwork)
+    assert not hasattr(cause, "_forge_deadline_source")
+    assert not hasattr(cause, "_forge_non_audit_deadline")
+    assert invoke._INVOKE_SHARED_DEADLINE.get() is None
+    assert invoke._IN_EXCERPT_REPAIR.get() is False
+    assert len(normalized) == 1
+    stop, stop_fields, stop_args, stop_cause = normalized[0]
+    assert caught.value is stop
+    assert vars(stop) == stop_fields and stop.args == stop_args and stop.__cause__ is stop_cause
+    assert len(host.requests) == 2 and len(transport.requests) == 1
+    assert host.attempts[-1].finished and not host.attempts[-1].entered
+    assert host.events[-1][2]["error_class"] == "SendDeadlineBeforeNetwork"
+
+
+def test_syntax_correction_audit_error_without_usage_keeps_initial_known_fields_once(
+    monkeypatch, backend
+):
+    calls = []
+    raised = []
+
+    def dispatch(*_, **__):
+        calls.append(1)
+        if len(calls) == 1:
+            return BROKEN, {"prompt_tokens": 2, "completion_tokens": 3}
+        error = AuditPersistenceError()
+        # Own usage is absent (None), not an unknown zero-count Usage.
+        assert error.observed_usage is None and error.usage is None
+        raised.append(error)
+        raise error
+
+    monkeypatch.setattr(invoke, "_invoke_openai", dispatch)
+    with pytest.raises(AuditPersistenceError) as caught:
+        invoke._invoke_api("p", backend, 3, max_attempts=3, initial_delay_s=0)
+    assert len(calls) == 2 and caught.value is raised[0]
+    error = caught.value
+    assert error.observed_usage == invoke.Usage(2, 3, 0)
+    assert error.observed_usage.known_fields == frozenset({"input_tokens", "output_tokens"})
+    assert error.usage == error.observed_usage
+    assert error.usage.known_fields == error.observed_usage.known_fields
+
+
+def test_shared_deadline_context_covers_excerpt_repair(monkeypatch, host_factory, backend):
+    host = host_factory()
+    responses, _ = scenario("excerpt_repair")
+    scripted(monkeypatch, responses + [reply()] * 4)
+    observed, repair_idle, dispatch_idle = [], [], []
+    original = invoke._repair_missing_excerpts
+    original_openai = invoke._invoke_openai
+
+    def observe_openai(*args, **kwargs):
+        dispatch_idle.append(invoke._effective_idle_read_timeout_s())
+        return original_openai(*args, **kwargs)
+
+    def observe(*args, **kwargs):
+        observed.append(invoke._INVOKE_SHARED_DEADLINE.get())
+        repair_idle.append(invoke._IDLE_READ_TIMEOUT_OVERRIDE.get())
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(invoke, "_invoke_openai", observe_openai)
+    monkeypatch.setattr(invoke, "_repair_missing_excerpts", observe)
+    invoke.llm_invoke(
+        "p",
+        backend,
+        timeout_s=3,
+        max_attempts=3,
+        host_audit=host,
+        idle_timeout_s=7,
+        shared_deadline_s=10,
+    )
+    assert dispatch_idle == [7, invoke._IDLE_READ_TIMEOUT_S]
+    assert observed and observed[0] is not None
+    assert repair_idle == [None]
+    assert invoke._IDLE_READ_TIMEOUT_OVERRIDE.get() is None
+    assert invoke._INVOKE_SHARED_DEADLINE.get() is None
+
+
+def test_shared_deadline_context_covers_literal_correction(monkeypatch, host_factory, backend):
+    host = host_factory()
+    content = json.dumps({"findings": [FINDING], "code_excerpts": [{"file": "a.py", "content": "x"}]})
+    scripted(monkeypatch, [reply(content)] + [reply()] * 4)
+    observed, dispatch_idle = [], []
+    original_openai = invoke._invoke_openai
+
+    def observe_openai(*args, **kwargs):
+        dispatch_idle.append(invoke._effective_idle_read_timeout_s())
+        return original_openai(*args, **kwargs)
+
+    def observe(result, *args, **kwargs):
+        observed.append((invoke._INVOKE_SHARED_DEADLINE.get(), invoke._IDLE_READ_TIMEOUT_OVERRIDE.get()))
+        return result
+
+    monkeypatch.setattr(invoke, "_invoke_openai", observe_openai)
+    monkeypatch.setattr(invoke, "_maybe_correct_literal_excerpts", observe)
+    invoke.llm_invoke(
+        "p",
+        backend,
+        timeout_s=3,
+        max_attempts=3,
+        host_audit=host,
+        idle_timeout_s=7,
+        review_diff="diff --git a/a.py b/a.py\n--- a/a.py\n+++ b/a.py\n@@ -1 +1 @@\n-x\n+y\n",
+        shared_deadline_s=10,
+    )
+    assert dispatch_idle == [7]
+    assert observed and observed[0][0] is not None and observed[0][1] is None
+    assert invoke._IDLE_READ_TIMEOUT_OVERRIDE.get() is None
+    assert invoke._INVOKE_SHARED_DEADLINE.get() is None
+
+
+def test_shared_deadline_expiry_through_host_audit_attaches_usage(monkeypatch, host_factory, backend):
+    from code_forge import invocation_redirect
+
+    host = host_factory()
+    responses, _ = scenario("correction")
+    scripted(monkeypatch, responses + [reply()] * 4)
+    skew = [0.0]
+    real_monotonic = time.monotonic
+    fake_time = SimpleNamespace(monotonic=lambda: real_monotonic() + skew[0], sleep=lambda _: None)
+    for module in (invoke, invocation_send_audit, invocation_redirect):
+        monkeypatch.setattr(module, "time", fake_time)
+
+    def late_admission():
+        if len(host.requests) == 2:
+            skew[0] = 2.0
+
+    host.start_hook = late_admission
+    with pytest.raises(LLMInvokeError) as caught:
+        invoke.llm_invoke(
+            "p",
+            backend,
+            timeout_s=10,
+            max_attempts=3,
+            retry_timeout=True,
+            initial_delay_s=0,
+            host_audit=host,
+            shared_deadline_s=1,
+        )
+    assert type(caught.value) is invoke.SendDeadlineError
+    assert caught.value.observed_usage == invoke.Usage(1, 1, 0)
+    assert caught.value.observed_usage.known_fields == frozenset({"input_tokens", "output_tokens"})
+    assert caught.value.usage == caught.value.observed_usage
+    assert caught.value.usage.known_fields == caught.value.observed_usage.known_fields
+    assert 2.0 <= caught.value.duration_s < 3.0
+    assert invoke._is_shared_deadline_error(caught.value)
+    assert not invoke._is_normalized_audit_deadline(caught.value)
+    cause = caught.value.__cause__
+    assert isinstance(cause, invocation_send_audit.SendDeadlineBeforeNetwork)
+    assert cause._forge_deadline_source == "shared"
+    assert cause._forge_non_audit_deadline is True
+    assert invoke._INVOKE_SHARED_DEADLINE.get() is None
+    assert invoke._IN_EXCERPT_REPAIR.get() is False
+    assert host.attempts[-1].finished and not host.attempts[-1].entered
+    assert host.events[-1][2]["error_class"] == "SendDeadlineBeforeNetwork"
+
+
+@pytest.mark.parametrize(
+    "case,expected_source,expected_offset",
+    [
+        ("audit", "audit", 5.0),
+        ("shared", "shared", 3.0),
+        ("shared_tie", "shared", 5.0),
+        ("shared_policy_tie", "shared", 2.0),
+        ("shared_binding_tie", "shared", 1.0),
+        ("policy", "policy", 2.0),
+        ("binding", "binding", 1.0),
+    ],
+)
+def test_correction_transport_deadline_records_binding_source(
+    monkeypatch, case, expected_source, expected_offset
+):
+    from code_forge import review_send_admission
+
+    clock = [100.0]
+    monkeypatch.setattr(invoke.time, "monotonic", lambda: clock[0])
+    shared_tok = policy_tok = None
+    prior_source = invoke._TRANSPORT_DEADLINE_SOURCE.get()
+    sentinel_tok = invoke._TRANSPORT_DEADLINE_SOURCE.set("sentinel")
+    try:
+        shared_deadline = SHARED_DEADLINE_BY_CASE[case]
+        if shared_deadline is not None:
+            shared_tok = invoke._INVOKE_SHARED_DEADLINE.set(shared_deadline)
+        if case in ("policy", "binding", "shared_policy_tie", "shared_binding_tie"):
+            policy_tok = invoke._CORRECTION_READ_POLICY.set(invoke._CorrectionReadPolicy(deadline=102.0))
+        if case in ("binding", "shared_binding_tie"):
+            limits = review_send_admission.ReviewSendLimits(
+                max_inflight=1,
+                max_sends=1,
+                max_output_tokens=1000,
+                max_request_bytes=1_000_000,
+                deadline_s=1.0,
+            )
+            with review_send_admission.review_send_admission(limits) as controller:
+                controller.deadline = 101.0
+                deadline = invoke._correction_transport_deadline(5.0, record_source=True)
+                source = invoke._TRANSPORT_DEADLINE_SOURCE.get()
+        else:
+            deadline = invoke._correction_transport_deadline(5.0, record_source=True)
+            source = invoke._TRANSPORT_DEADLINE_SOURCE.get()
+    finally:
+        if policy_tok is not None:
+            invoke._CORRECTION_READ_POLICY.reset(policy_tok)
+        if shared_tok is not None:
+            invoke._INVOKE_SHARED_DEADLINE.reset(shared_tok)
+        invoke._TRANSPORT_DEADLINE_SOURCE.reset(sentinel_tok)
+    assert invoke._TRANSPORT_DEADLINE_SOURCE.get() == prior_source
+    assert deadline == 100.0 + expected_offset
+    assert source == expected_source
+
+
+@pytest.mark.parametrize(
+    "case,expected_source,expected_shared,expected_audit",
+    [
+        ("audit", "audit", False, True),
+        ("shared", "shared", True, False),
+        ("shared_tie", "shared", True, False),
+        ("shared_policy_tie", "shared", True, False),
+        ("shared_binding_tie", "shared", True, False),
+        ("policy", "policy", False, False),
+        ("binding", "binding", False, False),
+    ],
+)
+def test_invoke_openai_records_non_audit_deadline_source(
+    monkeypatch, host_factory, backend, case, expected_source, expected_shared, expected_audit
+):
+    from code_forge import invocation_redirect, review_send_admission
+
+    host = host_factory()
+    scripted(monkeypatch, [reply()], host=host)
+    clock = [100.0]
+    fake_time = SimpleNamespace(monotonic=lambda: clock[0], sleep=lambda _: None)
+    for module in (
+        invoke,
+        invocation_send_audit,
+        invocation_redirect,
+        review_send_admission,
+    ):
+        monkeypatch.setattr(module, "time", fake_time)
+    host.start_hook = lambda: clock.__setitem__(0, 110.0)
+    shared_tok = policy_tok = None
+    sentinel_tok = invoke._TRANSPORT_DEADLINE_SOURCE.set("sentinel")
+    restored = None
+    try:
+        shared_deadline = SHARED_DEADLINE_BY_CASE[case]
+        if shared_deadline is not None:
+            shared_tok = invoke._INVOKE_SHARED_DEADLINE.set(shared_deadline)
+        if case in ("policy", "binding", "shared_policy_tie", "shared_binding_tie"):
+            policy_tok = invoke._CORRECTION_READ_POLICY.set(invoke._CorrectionReadPolicy(deadline=102.0))
+        scope = invocation_send_audit.SendAuditScope(host)
+        if case in ("binding", "shared_binding_tie"):
+            limits = review_send_admission.ReviewSendLimits(
+                max_inflight=1,
+                max_sends=1,
+                max_output_tokens=1000,
+                max_request_bytes=1_000_000,
+                deadline_s=1.0,
+            )
+            with review_send_admission.review_send_admission(limits) as controller:
+                controller.deadline = 101.0
+                with pytest.raises(invoke.SendDeadlineError) as caught:
+                    invoke._invoke_openai("p", backend, "key", 5, _audit_scope=scope)
+        else:
+            with pytest.raises(invoke.SendDeadlineError) as caught:
+                invoke._invoke_openai("p", backend, "key", 5, _audit_scope=scope)
+        restored = invoke._TRANSPORT_DEADLINE_SOURCE.get()
+    finally:
+        invoke._TRANSPORT_DEADLINE_SOURCE.reset(sentinel_tok)
+        if policy_tok is not None:
+            invoke._CORRECTION_READ_POLICY.reset(policy_tok)
+        if shared_tok is not None:
+            invoke._INVOKE_SHARED_DEADLINE.reset(shared_tok)
+    error = caught.value
+    cause = error.__cause__
+    assert isinstance(cause, invocation_send_audit.SendDeadlineBeforeNetwork)
+    assert error.duration_s == 10.0
+    assert restored == "sentinel"
+    assert invoke._is_normalized_audit_deadline(error) is expected_audit
+    assert invoke._is_shared_deadline_error(error) is expected_shared
+    if expected_source == "audit":
+        assert not hasattr(cause, "_forge_deadline_source")
+        assert not hasattr(cause, "_forge_non_audit_deadline")
+        assert not hasattr(error, "_forge_deadline_source")
+    else:
+        assert cause._forge_deadline_source == expected_source
+        assert cause._forge_non_audit_deadline is True
+        assert error._forge_deadline_source == expected_source
+    assert len(host.requests) == 1 and len(host.attempts) == 1
+    assert host.attempts[0].finished and not host.attempts[0].entered
+    assert host.events[-1][2]["error_class"] == "SendDeadlineBeforeNetwork"
+
+
+def test_audited_invoke_openai_restores_transport_source_sentinel_on_success(
+    monkeypatch, host_factory, backend
+):
+    host = host_factory()
+    scripted(monkeypatch, [reply()], host=host)
+    scope = invocation_send_audit.SendAuditScope(host)
+    sentinel_tok = invoke._TRANSPORT_DEADLINE_SOURCE.set("sentinel")
+    restored = None
+    try:
+        content, usage = invoke._invoke_openai("p", backend, "key", 5, _audit_scope=scope)
+        restored = invoke._TRANSPORT_DEADLINE_SOURCE.get()
+    finally:
+        invoke._TRANSPORT_DEADLINE_SOURCE.reset(sentinel_tok)
+    assert restored == "sentinel"
+    assert content == GOOD and usage["prompt_tokens"] == 1
+    assert len(host.requests) == 1 and host.requests[0].cause == "initial"
+
+
+def test_direct_invoke_openai_impl_without_audit_transport_leaves_source_context_alone(
+    monkeypatch, backend
+):
+    monkeypatch.setattr(invoke.urllib.request, "urlopen", lambda request, timeout: reply())
+    sentinel_tok = invoke._TRANSPORT_DEADLINE_SOURCE.set("sentinel")
+    shared_tok = invoke._INVOKE_SHARED_DEADLINE.set(time.monotonic() + 2)
+    policy_tok = None
+    try:
+        content, usage = invoke._invoke_openai_impl("p", backend, "key", 5)
+        assert invoke._TRANSPORT_DEADLINE_SOURCE.get() == "sentinel"
+        assert content == GOOD and usage["prompt_tokens"] == 1
+        invoke._INVOKE_SHARED_DEADLINE.reset(shared_tok)
+        shared_tok = invoke._INVOKE_SHARED_DEADLINE.set(time.monotonic() + 2)
+        policy_tok = invoke._CORRECTION_READ_POLICY.set(
+            invoke._CorrectionReadPolicy(deadline=time.monotonic() + 1)
+        )
+        transport = SimpleNamespace(
+            open=lambda request, *, deadline: reply(),
+            response_capture=lambda response: None,
+        )
+        content, usage = invoke._invoke_openai_impl("p", backend, "key", 5, _audit_transport=transport)
+        assert invoke._TRANSPORT_DEADLINE_SOURCE.get() == "sentinel"
+        assert content == GOOD and usage["prompt_tokens"] == 1
+    finally:
+        if policy_tok is not None:
+            invoke._CORRECTION_READ_POLICY.reset(policy_tok)
+        invoke._INVOKE_SHARED_DEADLINE.reset(shared_tok)
+        invoke._TRANSPORT_DEADLINE_SOURCE.reset(sentinel_tok)
+
+
+def test_transport_deadline_source_not_leaked_outside_openai_audit(monkeypatch):
+    clock = [100.0]
+    monkeypatch.setattr(invoke.time, "monotonic", lambda: clock[0])
+    token = invoke._TRANSPORT_DEADLINE_SOURCE.set("sentinel")
+    shared_token = invoke._INVOKE_SHARED_DEADLINE.set(103.0)
+    try:
+        invoke._correction_transport_deadline(5.0)
+        assert invoke._TRANSPORT_DEADLINE_SOURCE.get() == "sentinel"
+    finally:
+        invoke._INVOKE_SHARED_DEADLINE.reset(shared_token)
+        invoke._TRANSPORT_DEADLINE_SOURCE.reset(token)
+
+
+def test_deadline_classifiers_prefer_explicit_source_over_context():
+    from code_forge.invocation_send_audit import SendDeadlineBeforeNetwork
+
+    shared = invoke.SendDeadlineError()
+    shared._forge_deadline_source = "shared"
+    assert invoke._is_shared_deadline_error(shared)
+    assert not invoke._is_normalized_audit_deadline(shared)
+    for source in ("policy", "binding"):
+        error = invoke.SendDeadlineError()
+        error._forge_deadline_source = source
+        assert not invoke._is_shared_deadline_error(error)
+        assert not invoke._is_normalized_audit_deadline(error)
+    audit = invoke.SendDeadlineError()
+    audit.__cause__ = SendDeadlineBeforeNetwork()
+    assert invoke._is_normalized_audit_deadline(audit)
+    assert not invoke._is_shared_deadline_error(audit)
+    non_audit_cause = SendDeadlineBeforeNetwork()
+    non_audit_cause._forge_deadline_source = "shared"
+    shared_cause = invoke.SendDeadlineError()
+    shared_cause.__cause__ = non_audit_cause
+    assert not invoke._is_normalized_audit_deadline(shared_cause)
+    assert invoke._is_shared_deadline_error(shared_cause)
+    token = invoke._INVOKE_SHARED_DEADLINE.set(1.0)
+    try:
+        assert invoke._is_shared_deadline_error(invoke.SendDeadlineError())
+    finally:
+        invoke._INVOKE_SHARED_DEADLINE.reset(token)
+    assert not invoke._is_shared_deadline_error(invoke.SendDeadlineError())
+
+
+def _run_excerpt_repair_control_error(
+    monkeypatch, host_factory, backend, error, *, blocking, shared_deadline_s=None
+):
+    from code_forge import invocation_redirect
+
+    host = host_factory(strict=blocking)
+    scope = invocation_send_audit.SendAuditScope(host)
+    real_monotonic = time.monotonic
+    clock = [real_monotonic()]
+    fake_time = SimpleNamespace(monotonic=lambda: clock[0], sleep=lambda _: None)
+    for module in (invoke, invocation_send_audit, invocation_redirect):
+        monkeypatch.setattr(module, "time", fake_time)
+    host.start_hook = lambda: clock.__setitem__(0, clock[0] + 1.5)
+    initial = reply(json.dumps({"findings": [FINDING]}), tokens=3)
+    transport = scripted(monkeypatch, [initial, reply()], host=host)
+    original_repair = invoke._repair_missing_excerpts
+    if blocking:
+
+        def repair(*args, **kwargs):
+            scope.disabled = True
+            return original_repair(*args, **kwargs)
+
+        monkeypatch.setattr(invoke, "_repair_missing_excerpts", repair)
+    original_openai = invoke._invoke_openai
+    dispatch_states = []
+
+    def openai(*args, **kwargs):
+        dispatch_states.append(invoke._IN_EXCERPT_REPAIR.get())
+        if len(dispatch_states) == 1:
+            return original_openai(*args, **kwargs)
+        clock[0] += 0.25
+        raise error
+
+    monkeypatch.setattr(invoke, "_invoke_openai", openai)
+    kwargs = {"shared_deadline_s": shared_deadline_s} if shared_deadline_s is not None else {}
+    with pytest.raises(type(error)) as caught:
+        invoke.llm_invoke(
+            "p",
+            backend,
+            timeout_s=10,
+            max_attempts=3,
+            initial_delay_s=0,
+            _audit_scope=scope,
+            **kwargs,
+        )
+    return caught, dispatch_states, host, transport, scope
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "review_pre_network_deadline",
+        "review_pre_network_generic",
+        "cancelled",
+        "shared_deadline",
+        "normalized_audit_deadline",
+        "review_pre_network_normalized_deadline",
+    ],
+)
+def test_strict_audit_excerpt_repair_control_error_aggregates_or_preserves(
+    monkeypatch, host_factory, backend, case
+):
+    from code_forge.invocation_send_audit import SendDeadlineBeforeNetwork
+
+    shared_deadline_s = None
+    if case == "review_pre_network_deadline":
+        error = invoke.SendDeadlineError()
+        error.review_pre_network = True
+    elif case == "review_pre_network_generic":
+        error = LLMInvokeError("review pre-network generic")
+        error.review_pre_network = True
+    elif case == "cancelled":
+        error = invoke.InvocationCancelledError()
+    elif case == "shared_deadline":
+        error = invoke.SendDeadlineError()
+        error._forge_deadline_source = "shared"
+        shared_deadline_s = 10
+    elif case == "review_pre_network_normalized_deadline":
+        error = invoke.SendDeadlineError(duration_s=0.1)
+        error.review_pre_network = True
+        error.__cause__ = SendDeadlineBeforeNetwork()
+        shared_deadline_s = 10
+    else:
+        error = invoke.SendDeadlineError(duration_s=0.1)
+        error.__cause__ = SendDeadlineBeforeNetwork()
+        shared_deadline_s = 10
+    caught, states, host, transport, scope = _run_excerpt_repair_control_error(
+        monkeypatch, host_factory, backend, error, blocking=True, shared_deadline_s=shared_deadline_s
+    )
+    assert caught.value is error and states == [False, True]
+    assert scope.strict is True and scope.disabled is True
+    assert invoke._IN_EXCERPT_REPAIR.get() is False
+    assert invoke._INVOKE_SHARED_DEADLINE.get() is None
+    assert len(host.requests) == len(transport.requests) == 1
+    assert host.attempts[0].finished
+    if case in ("normalized_audit_deadline", "review_pre_network_normalized_deadline"):
+        assert error.observed_usage is None and error.usage is None
+        assert error.duration_s == 0.1
+        assert invoke._is_normalized_audit_deadline(error)
+        assert not invoke._is_shared_deadline_error(error)
+    else:
+        assert error.observed_usage == invoke.Usage(3, 3, 0)
+        assert error.observed_usage.known_fields == frozenset({"input_tokens", "output_tokens"})
+        assert error.usage == error.observed_usage
+        assert error.usage.known_fields == error.observed_usage.known_fields
+        assert error.duration_s == 1.75
+        if case == "shared_deadline":
+            assert invoke._is_shared_deadline_error(error)
+            assert not invoke._is_normalized_audit_deadline(error)
+
+
+@pytest.mark.parametrize("case", ["normalized_audit_deadline", "shared_deadline"])
+def test_excerpt_repair_scoped_deadline_aggregation_depends_on_normalized_source(
+    monkeypatch, host_factory, backend, case
+):
+    from code_forge.invocation_send_audit import SendDeadlineBeforeNetwork
+
+    if case == "normalized_audit_deadline":
+        error = invoke.SendDeadlineError(duration_s=0.1)
+        error.__cause__ = SendDeadlineBeforeNetwork()
+    else:
+        error = invoke.SendDeadlineError()
+        error._forge_deadline_source = "shared"
+    caught, states, host, transport, scope = _run_excerpt_repair_control_error(
+        monkeypatch, host_factory, backend, error, blocking=False, shared_deadline_s=10
+    )
+    assert caught.value is error and states == [False, True]
+    assert scope.strict is False and scope.disabled is False
+    assert invoke._IN_EXCERPT_REPAIR.get() is False
+    assert invoke._INVOKE_SHARED_DEADLINE.get() is None
+    assert len(host.requests) == len(transport.requests) == 1
+    if case == "normalized_audit_deadline":
+        assert error.observed_usage is None and error.usage is None
+        assert error.duration_s == 0.1
+    else:
+        assert error.observed_usage == invoke.Usage(3, 3, 0)
+        assert error.observed_usage.known_fields == frozenset({"input_tokens", "output_tokens"})
+        assert error.usage == error.observed_usage
+        assert error.duration_s == 1.75

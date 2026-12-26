@@ -15,7 +15,7 @@ from code_forge.factories import build_grouped_l1_provider, build_l1_provider
 from code_forge.reviewer_json import REVIEW_REPLY_KEYS
 from code_forge.verify import ExcerptStatus, _diff_validation_context, assess_excerpt_evidence
 from tests import test_review_pass_evidence_contract as contract
-from tests.test_literal_excerpt_factory import _backend, _provider
+from tests._literal_excerpt_fixtures import literal_backend, literal_provider
 
 isolated_execution = contract.isolated_execution
 
@@ -89,7 +89,7 @@ def test_complete_count_regeneration_changes_only_two_contents(monkeypatch):
         is ExcerptStatus.VALID
     )
     calls = install_transport(monkeypatch, original, candidate)
-    provider = _provider(_backend(monkeypatch), diff)
+    provider = literal_provider(literal_backend(monkeypatch), diff)
     findings, excerpts, usage, _ = provider()
     assert len(calls) == 6 and sum(call["correction"] for call in calls) == 3
     assert original == snapshot
@@ -148,7 +148,7 @@ def test_invalid_replacement_keeps_whole_original_and_never_stacks(monkeypatch, 
     else:
         candidate["code_excerpts"][1]["content"] = candidate["code_excerpts"][1]["content"][:-1]
     calls = install_transport(monkeypatch, original, candidate)
-    provider = _provider(_backend(monkeypatch), source_diff())
+    provider = literal_provider(literal_backend(monkeypatch), source_diff())
     findings, excerpts, usage, _ = provider()
     assert len(calls) == 6 and excerpts == []
     assert findings and all(f.source == "UNTRUSTED" for f in findings)
@@ -210,7 +210,7 @@ def test_ineligible_count_reply_has_zero_added_requests(monkeypatch, damage):
     elif damage == "no-source":
         diff = "diff --git a/a.py b/a.py\nold mode 100644\nnew mode 100755\n"
     calls = install_transport(monkeypatch, original, corrected_reply(), fenced=damage == "fenced")
-    provider = _provider(_backend(monkeypatch), diff)
+    provider = literal_provider(literal_backend(monkeypatch), diff)
     _, excerpts, usage, _ = provider()
     assert len(calls) == 3 and not any(call["correction"] for call in calls)
     assert provider.correction_observations == [] and excerpts == []
@@ -223,7 +223,7 @@ def test_failed_count_request_keeps_original_and_observed_cost(monkeypatch):
         "controlled correction failure", retryable=False, observed_usage=invoke.Usage(5, 7, 0)
     )
     calls = install_transport(monkeypatch, original, error=error)
-    provider = _provider(_backend(monkeypatch), source_diff())
+    provider = literal_provider(literal_backend(monkeypatch), source_diff())
     _, excerpts, usage, _ = provider()
     assert len(calls) == 6 and excerpts == []
     assert (usage.input_tokens, usage.output_tokens) == (21, 30)
@@ -238,7 +238,7 @@ def test_failed_count_request_keeps_original_and_observed_cost(monkeypatch):
 def test_passes_share_existing_allowance_without_extra_credit(monkeypatch, slots, expected_corrections):
     original = count_reply()
     calls = install_transport(monkeypatch, original, corrected_reply(original))
-    backend = _backend(monkeypatch)
+    backend = literal_backend(monkeypatch)
     provider = build_l1_provider(
         "real",
         ResolvedReview([Path("a.py")], None, source_diff(), "git"),
@@ -261,7 +261,7 @@ def test_passes_share_existing_allowance_without_extra_credit(monkeypatch, slots
 def test_grouped_correction_cap_and_existing_owner_lifetime_are_unchanged(monkeypatch):
     original = count_reply()
     calls = install_transport(monkeypatch, original, corrected_reply(original))
-    backend = _backend(monkeypatch)
+    backend = literal_backend(monkeypatch)
     groups = [
         {
             "name": f"group-{index}",
@@ -302,7 +302,7 @@ def test_missing_repair_cannot_stack_a_count_request(monkeypatch):
         }
 
     monkeypatch.setattr(invoke, "_invoke_openai", transport)
-    provider = _provider(_backend(monkeypatch), source_diff())
+    provider = literal_provider(literal_backend(monkeypatch), source_diff())
     _, excerpts, usage, _ = provider()
     assert len(calls) == 6 and calls.count(True) == 3 and excerpts == []
     assert provider.correction_observations == [] and len(provider.attempted_excerpts) == 3
@@ -312,9 +312,9 @@ def test_missing_repair_cannot_stack_a_count_request(monkeypatch):
 @pytest.mark.parametrize("kind", ["count", "literal"])
 def test_expired_prompt_preparation_spends_no_slot_or_request(monkeypatch, kind):
     from code_forge import excerpt_count_recovery
-    from tests.test_literal_excerpt_factory import BAD, DIFF, _envelope
+    from tests._literal_excerpt_fixtures import BAD, DIFF, literal_envelope
 
-    previous = count_reply() if kind == "count" else json.loads(_envelope(BAD))
+    previous = count_reply() if kind == "count" else json.loads(literal_envelope(BAD))
     diff = source_diff() if kind == "count" else DIFF
     result = invoke.LLMResult(previous, invoke.Usage(2, 3, 0), 0.0, raw_response=json.dumps(previous))
     clock = [100.0]
@@ -335,7 +335,7 @@ def test_expired_prompt_preparation_spends_no_slot_or_request(monkeypatch, kind)
     output = invoke._maybe_correct_literal_excerpts(
         result,
         prompt="controlled original",
-        backend=_backend(monkeypatch),
+        backend=literal_backend(monkeypatch),
         reply_keys=REVIEW_REPLY_KEYS,
         review_diff=diff,
         allowance=allowance,
@@ -346,6 +346,57 @@ def test_expired_prompt_preparation_spends_no_slot_or_request(monkeypatch, kind)
     )
     assert output is result and allowance.reserve() is True
     assert output.excerpt_diagnostics == ()
+
+
+@pytest.mark.parametrize("kind", ["count", "literal"])
+@pytest.mark.parametrize("gate", ["before_prompt", "after_prompt"])
+def test_shared_deadline_expired_at_pre_reserve_gate_spends_no_slot_or_request(monkeypatch, kind, gate):
+    from code_forge import excerpt_count_recovery
+    from tests._literal_excerpt_fixtures import BAD, DIFF, literal_envelope
+
+    previous = count_reply() if kind == "count" else json.loads(literal_envelope(BAD))
+    diff = source_diff() if kind == "count" else DIFF
+    result = invoke.LLMResult(previous, invoke.Usage(2, 3, 0), 0.0, raw_response=json.dumps(previous))
+    clock = [100.0]
+    monkeypatch.setattr(invoke.time, "monotonic", lambda: clock[0])
+    prepared = []
+
+    def prepare(*args):
+        prepared.append(True)
+        if gate == "after_prompt":
+            clock[0] = 105.5
+        return "controlled prompt that completed after shared expiry"
+
+    if kind == "count":
+        monkeypatch.setattr(excerpt_count_recovery, "count_correction_prompt", prepare)
+    else:
+        monkeypatch.setattr(invoke, "_correction_prompt", prepare)
+    monkeypatch.setattr(
+        invoke, "llm_invoke", lambda *a, **k: pytest.fail("expired shared deadline sent a request")
+    )
+    allowance = invoke._ExcerptCorrectionAllowance(1)
+    token = invoke._INVOKE_SHARED_DEADLINE.set(100.0 if gate == "before_prompt" else 105.0)
+    try:
+        output = invoke._maybe_correct_literal_excerpts(
+            result,
+            prompt="controlled original",
+            backend=literal_backend(monkeypatch),
+            reply_keys=REVIEW_REPLY_KEYS,
+            review_diff=diff,
+            allowance=allowance,
+            entry_started_at=100.0,
+            entry_deadline=110.0,
+            audit_scope=None,
+            timeout_s=10,
+        )
+    finally:
+        invoke._INVOKE_SHARED_DEADLINE.reset(token)
+    # The pre-reserve shared-deadline gate skips the optional correction and
+    # returns the original result; it does not raise SendDeadlineError.
+    assert output is result
+    assert allowance.reserve() is True
+    assert output.excerpt_diagnostics == ()
+    assert prepared == ([] if gate == "before_prompt" else [True])
 
 
 def test_original_window_expired_during_initial_acquisition_has_no_added_cost(monkeypatch):
@@ -363,7 +414,7 @@ def test_original_window_expired_during_initial_acquisition_has_no_added_cost(mo
     allowance = invoke._ExcerptCorrectionAllowance(1)
     result = invoke.llm_invoke(
         "controlled review",
-        backend=_backend(monkeypatch),
+        backend=literal_backend(monkeypatch),
         max_attempts=1,
         initial_delay_s=0,
         reply_keys=REVIEW_REPLY_KEYS,
@@ -407,7 +458,7 @@ def test_correction_retains_entry_deadline_and_does_not_mutate_backend(monkeypat
 
     clock = [100.0]
     monkeypatch.setattr(invoke.time, "monotonic", lambda: clock[0])
-    backend = _backend(monkeypatch)
+    backend = literal_backend(monkeypatch)
     before = dataclasses.asdict(backend)
     calls = []
 
@@ -506,9 +557,9 @@ def test_strict_audit_failure_keeps_original_primary_identity(monkeypatch, kind)
     if kind == "count":
         payload, diff = count_reply(), source_diff()
     else:
-        from tests.test_literal_excerpt_factory import BAD, DIFF, _envelope
+        from tests._literal_excerpt_fixtures import BAD, DIFF, literal_envelope
 
-        payload, diff = json.loads(_envelope(BAD)), DIFF
+        payload, diff = json.loads(literal_envelope(BAD)), DIFF
     primary = invoke.LLMInvokeError("synthetic private audit failure", retryable=False)
 
     def fail(*args, **kwargs):
@@ -520,7 +571,7 @@ def test_strict_audit_failure_keeps_original_primary_identity(monkeypatch, kind)
         invoke._maybe_correct_literal_excerpts(
             invoke.LLMResult(payload, raw_response=json.dumps(payload)),
             prompt="synthetic review",
-            backend=_backend(monkeypatch),
+            backend=literal_backend(monkeypatch),
             reply_keys=REVIEW_REPLY_KEYS,
             review_diff=diff,
             allowance=invoke._ExcerptCorrectionAllowance(1),
@@ -551,6 +602,28 @@ def test_expired_opener_construction_never_enters_transport(monkeypatch):
     assert opened == []
 
 
+def test_shared_deadline_expiry_during_opener_construction_never_enters_transport(monkeypatch):
+    clock = [0.0]
+    opened = []
+
+    def build(*args):
+        clock[0] = 2.0
+        return SimpleNamespace(open=lambda *args, **kwargs: opened.append(True))
+
+    monkeypatch.setattr(invoke.time, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(invoke.urllib.request, "build_opener", build)
+    shared = invoke._INVOKE_SHARED_DEADLINE.set(1.0)
+    policy = invoke._CORRECTION_READ_POLICY.set(invoke._CorrectionReadPolicy(deadline=10.0))
+    try:
+        with pytest.raises(invoke.SendDeadlineError) as caught:
+            invoke._open_url(object(), 100)
+    finally:
+        invoke._CORRECTION_READ_POLICY.reset(policy)
+        invoke._INVOKE_SHARED_DEADLINE.reset(shared)
+    assert opened == []
+    assert caught.value._forge_deadline_source == "shared"
+
+
 def test_truncated_count_request_retains_already_observed_usage_without_continuation(monkeypatch):
     error = invoke._TruncatedResponse(
         "controlled correction truncation",
@@ -561,7 +634,7 @@ def test_truncated_count_request_retains_already_observed_usage_without_continua
         retryable=False,
     )
     calls = install_transport(monkeypatch, count_reply(), error=error)
-    provider = _provider(_backend(monkeypatch), source_diff())
+    provider = literal_provider(literal_backend(monkeypatch), source_diff())
     _, excerpts, usage, _ = provider()
     assert len(calls) == 6 and sum(call["correction"] for call in calls) == 3
     assert excerpts == [] and len(provider.attempted_excerpts) == 3
@@ -594,7 +667,7 @@ def test_escaping_control_failure_retains_initial_and_failed_observed_cost(monke
                 payload, usage=invoke.Usage(2, 3, 0), duration_s=0.5, raw_response=json.dumps(payload)
             ),
             prompt="synthetic review",
-            backend=_backend(monkeypatch),
+            backend=literal_backend(monkeypatch),
             reply_keys=REVIEW_REPLY_KEYS,
             review_diff=source_diff(),
             allowance=invoke._ExcerptCorrectionAllowance(1),
@@ -642,7 +715,7 @@ def test_real_audit_wrapper_keeps_successful_followup_cost_when_finish_fails(mon
         invoke._maybe_correct_literal_excerpts(
             invoke.LLMResult(payload, usage=invoke.Usage(2, 3, 0), raw_response=json.dumps(payload)),
             prompt="synthetic review",
-            backend=_backend(monkeypatch),
+            backend=literal_backend(monkeypatch),
             reply_keys=REVIEW_REPLY_KEYS,
             review_diff=source_diff(),
             allowance=invoke._ExcerptCorrectionAllowance(1),
@@ -681,7 +754,7 @@ def test_parallel_count_calls_compete_for_one_existing_eight_slot_allowance(monk
         )
 
     monkeypatch.setattr(invoke, "_invoke_openai", transport)
-    backend = _backend(monkeypatch)
+    backend = literal_backend(monkeypatch)
     allowance = invoke._ExcerptCorrectionAllowance(8)
 
     def acquire(_):
@@ -712,8 +785,90 @@ def test_replacement_cannot_extend_target_evidence_past_its_declared_span(monkey
     # but this regeneration was granted only the original 60-99 source range.
     candidate["code_excerpts"][1]["content"] = "\n".join(LINES[59:100])
     calls = install_transport(monkeypatch, original, candidate)
-    provider = _provider(_backend(monkeypatch), source_diff())
+    provider = literal_provider(literal_backend(monkeypatch), source_diff())
     _, excerpts, _, _ = provider()
     assert len(calls) == 6 and excerpts == []
     assert len(provider.attempted_excerpts) == 3
     assert all(record["selected"] is False for record in provider.correction_observations)
+
+
+@pytest.mark.parametrize("kind", ["count", "literal"])
+def test_normalized_audit_deadline_escapes_correction_with_exact_fields(monkeypatch, kind):
+    import time
+
+    from code_forge.invocation_send_audit import SendDeadlineBeforeNetwork
+
+    if kind == "count":
+        payload, diff = count_reply(), source_diff()
+    else:
+        from tests._literal_excerpt_fixtures import BAD, DIFF, literal_envelope
+
+        payload, diff = json.loads(literal_envelope(BAD)), DIFF
+    cause = SendDeadlineBeforeNetwork()
+    primary = invoke.SendDeadlineError(duration_s=0.25)
+    primary.__cause__ = cause
+    fields = dict(vars(primary))
+    args = primary.args
+    calls = []
+
+    def fail(*args_, **kwargs):
+        calls.append(True)
+        raise primary
+
+    monkeypatch.setattr(invoke, "llm_invoke", fail)
+    started = time.monotonic()
+    with pytest.raises(invoke.SendDeadlineError) as caught:
+        invoke._maybe_correct_literal_excerpts(
+            invoke.LLMResult(
+                payload, usage=invoke.Usage(2, 3, 0), duration_s=0.5, raw_response=json.dumps(payload)
+            ),
+            prompt="synthetic review",
+            backend=literal_backend(monkeypatch),
+            reply_keys=REVIEW_REPLY_KEYS,
+            review_diff=diff,
+            allowance=invoke._ExcerptCorrectionAllowance(1),
+            entry_started_at=started,
+            entry_deadline=started + 10,
+            audit_scope=SimpleNamespace(strict=True, disabled=False),
+            timeout_s=10,
+        )
+    assert len(calls) == 1
+    assert caught.value is primary
+    assert caught.value.__cause__ is cause
+    assert invoke._is_normalized_audit_deadline(caught.value)
+    assert vars(primary) == fields and primary.args == args
+    assert primary.duration_s == 0.25
+    assert primary.observed_usage is None and primary.usage is None
+
+
+@pytest.mark.parametrize(
+    "shared_deadline,policy_deadline,expected_source",
+    [(1.0, 0.5, "policy"), (1.0, 1.0, "shared")],
+)
+def test_opener_construction_both_expired_earlier_policy_and_tie_shared(
+    monkeypatch, shared_deadline, policy_deadline, expected_source
+):
+    clock = [0.0]
+    opened = []
+
+    def build(*args):
+        clock[0] = 2.0
+        return SimpleNamespace(open=lambda *args, **kwargs: opened.append(True))
+
+    monkeypatch.setattr(invoke.time, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(invoke.urllib.request, "build_opener", build)
+    monkeypatch.setattr(
+        invoke.urllib.request,
+        "urlopen",
+        lambda *a, **k: pytest.fail("opener construction reached network"),
+    )
+    shared = invoke._INVOKE_SHARED_DEADLINE.set(shared_deadline)
+    policy = invoke._CORRECTION_READ_POLICY.set(invoke._CorrectionReadPolicy(deadline=policy_deadline))
+    try:
+        with pytest.raises(invoke.SendDeadlineError) as caught:
+            invoke._open_url(object(), 100)
+    finally:
+        invoke._CORRECTION_READ_POLICY.reset(policy)
+        invoke._INVOKE_SHARED_DEADLINE.reset(shared)
+    assert opened == []
+    assert caught.value._forge_deadline_source == expected_source
