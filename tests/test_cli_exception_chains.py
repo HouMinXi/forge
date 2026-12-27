@@ -9,11 +9,12 @@ import pytest
 import yaml
 
 from code_forge import cli
-from code_forge.cli import _run_hold_loop as run_hold_loop
 from code_forge.backend import BackendConfig
 from code_forge.baseline import BaselineResolutionError, ResolvedReview
+from code_forge.cli import _run_hold_loop as run_hold_loop
 from code_forge.errors import CliError, CoverageConfigError
 from code_forge.state import Verdict
+from tests.mcp_sdk_helpers import client_timeout, connected_session, wire_field
 
 
 @pytest.fixture
@@ -1194,13 +1195,11 @@ def test_ci_change_analysis_review_and_evidence_ignore_git_replacements(
 async def test_mcp_local_summary_from_cli_state(pipeline, monkeypatch, queued, stale):
     import asyncio
     from contextlib import redirect_stderr, redirect_stdout
-    from datetime import timedelta
     from pathlib import Path
     from unittest.mock import AsyncMock
 
-    from mcp.shared.memory import create_connected_server_and_client_session
-
-    from code_forge import mcp_jobs as jobs, mcp_server as server
+    from code_forge import mcp_jobs as jobs
+    from code_forge import mcp_server as server
     from code_forge.review_recovery import RecordedL1Receipts
     from code_forge.state import FindingDiagnosticKind, Mode, save_state
     from tests.test_host_attributed_view import _interrupt, _product, _state
@@ -1264,26 +1263,24 @@ async def test_mcp_local_summary_from_cli_state(pipeline, monkeypatch, queued, s
     monkeypatch.setattr(server, "_check_backend", lambda _: None)
     monkeypatch.setattr(server, "_backend_names_for", lambda _: [])
     monkeypatch.setattr(server, "_run_cli_budgeted", invoke)
-    async with create_connected_server_and_client_session(
-        server.mcp, read_timeout_seconds=timedelta(seconds=10)
-    ) as session:
+    async with connected_session(server.mcp, 10) as session:
         response = await session.call_tool(
             "forge_review", {"report_version": "local-summary-v1", "timeout_s": 30, "backend": "test"}
         )
-        assert not response.isError, response.content
-        result = response.structuredContent
+        assert not wire_field(response, "isError"), response.content
+        result = wire_field(response, "structuredContent")
         if queued:
             job_id = result["job_id"]
             try:
                 pending = await session.call_tool("forge_job_status", {"job_id": job_id})
-                assert pending.structuredContent["result"] is None
+                assert wire_field(pending, "structuredContent")["result"] is None
                 assert paths[0].exists()
                 ready.set()
                 await asyncio.wait_for(asyncio.shield(jobs.get_job(job_id)["wait_task"]), timeout=5)
                 done = await session.call_tool("forge_job_status", {"job_id": job_id})
-                result = done.structuredContent["result"]
+                result = wire_field(done, "structuredContent")["result"]
                 again = await session.call_tool("forge_job_status", {"job_id": job_id})
-                assert again.structuredContent["result"] == result
+                assert wire_field(again, "structuredContent")["result"] == result
             finally:
                 await jobs.cleanup_all()
         assert (result["verdict"], result["exit_code"]) == ("FAIL", 1)
@@ -1323,7 +1320,6 @@ async def test_mcp_local_summary_with_issued_origin(tmp_path, queued):
     import sqlite3
     import threading
     from contextlib import closing
-    from datetime import timedelta
     from http.server import ThreadingHTTPServer
     from pathlib import Path
 
@@ -1365,7 +1361,7 @@ async def test_mcp_local_summary_with_issued_origin(tmp_path, queued):
             )
             async with (
                 stdio_client(params, errlog=sys.stderr) as (reader, writer),
-                ClientSession(reader, writer, read_timeout_seconds=timedelta(seconds=30)) as session,
+                ClientSession(reader, writer, read_timeout_seconds=client_timeout(30)) as session,
             ):
                 await session.initialize()
                 response = await session.call_tool(
@@ -1379,16 +1375,16 @@ async def test_mcp_local_summary_with_issued_origin(tmp_path, queued):
                         "timeout_s": 25,
                     },
                 )
-                assert not response.isError, response.content
-                result = response.structuredContent
+                assert not wire_field(response, "isError"), response.content
+                result = wire_field(response, "structuredContent")
                 if queued:
                     job_id = result["job_id"]
                     async with asyncio.timeout(25):
                         while True:
                             response = await session.call_tool("forge_job_status", {"job_id": job_id})
-                            assert not response.isError, response.content
-                            if response.structuredContent["result"] is not None:
-                                result = response.structuredContent["result"]
+                            assert not wire_field(response, "isError"), response.content
+                            if wire_field(response, "structuredContent")["result"] is not None:
+                                result = wire_field(response, "structuredContent")["result"]
                                 break
                             await asyncio.sleep(0.05)
                 else:

@@ -6,8 +6,11 @@ from types import SimpleNamespace
 
 import pytest
 
-from code_forge import mcp_jobs as jobs, mcp_server as server, runtime_identity
+from code_forge import mcp_jobs as jobs
+from code_forge import mcp_server as server
+from code_forge import runtime_identity
 from code_forge.runtime_identity import ReviewIdentityCapture, publish_launch_identity
+from tests.mcp_sdk_helpers import wire_field
 
 IDENTITY = {
     "version": "2.9.0",
@@ -103,16 +106,16 @@ async def test_opt_in_identity_follows_review_result(tmp_path, monkeypatch, queu
 
     monkeypatch.setattr(server, "_run_cli_budgeted", run)
     baseline = await server._dispatch_cli(["review"], tmp_path, None)
-    assert "runtime_identity" not in baseline.structuredContent
+    assert "runtime_identity" not in wire_field(baseline, "structuredContent")
     reply = await server._dispatch_cli(["review"], tmp_path, None, include_runtime_identity=True)
-    result = reply.structuredContent
+    result = wire_field(reply, "structuredContent")
     if queued:
         job_id = result["job_id"]
         try:
             assert result["result"] is None
             release.set()
             await jobs.get_job(job_id)["wait_task"]
-            result = (await server.forge_job_status(job_id)).structuredContent["result"]
+            result = wire_field((await server.forge_job_status(job_id)), "structuredContent")["result"]
         finally:
             jobs._jobs.pop(job_id, None)
     assert result.pop("runtime_identity") == {
@@ -120,7 +123,7 @@ async def test_opt_in_identity_follows_review_result(tmp_path, monkeypatch, queu
         "review_child": IDENTITY if capture_kind == "observed" else None,
     }
     assert {k: v for k, v in result.items() if k != "duration_s"} == {
-        k: v for k, v in baseline.structuredContent.items() if k != "duration_s"
+        k: v for k, v in wire_field(baseline, "structuredContent").items() if k != "duration_s"
     }
     assert len(paths) == 1 and not paths[0].exists()
 
@@ -136,8 +139,8 @@ async def test_identity_allocation_failure_does_not_change_review(tmp_path, monk
     monkeypatch.setattr(server, "ReviewIdentityCapture", no_directory)
     monkeypatch.setattr(server, "_run_cli_budgeted", run)
     result = await server._dispatch_cli(["review"], tmp_path, None, include_runtime_identity=True)
-    assert result.structuredContent["runtime_identity"]["review_child"] is None
-    assert result.structuredContent["exit_code"] == 0
+    assert wire_field(result, "structuredContent")["runtime_identity"]["review_child"] is None
+    assert wire_field(result, "structuredContent")["exit_code"] == 0
 
 
 @pytest.mark.asyncio
@@ -193,13 +196,13 @@ async def test_queued_observations_stay_with_their_jobs(tmp_path, monkeypatch):
             result = await server._dispatch_cli(
                 ["review"], tmp_path / name, None, include_runtime_identity=True
             )
-            ids[name] = result.structuredContent["job_id"]
+            ids[name] = wire_field(result, "structuredContent")["job_id"]
         assert paths["first"] != paths["second"]
         for name in ("second", "first"):
             releases[name].set()
             job_id = ids[name]
             await jobs.get_job(job_id)["wait_task"]
-            result = (await server.forge_job_status(job_id)).structuredContent["result"]
+            result = wire_field((await server.forge_job_status(job_id)), "structuredContent")["result"]
             assert result["runtime_identity"]["review_child"] == identities[name]
     finally:
         for name, job_id in ids.items():
@@ -227,7 +230,7 @@ async def test_job_deadline_preserves_observed_child_without_claiming_pass():
     )
     try:
         await jobs.get_job(job_id)["wait_task"]
-        result = (await server.forge_job_status(job_id)).structuredContent["result"]
+        result = wire_field((await server.forge_job_status(job_id)), "structuredContent")["result"]
         assert result["runtime_identity"]["review_child"] == IDENTITY
         assert result["verdict"] == "UNRELIABLE"
         assert not capture.directory.exists()

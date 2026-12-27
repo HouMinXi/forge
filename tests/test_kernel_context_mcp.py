@@ -5,9 +5,9 @@ from unittest.mock import AsyncMock
 
 import pytest
 import yaml
-from mcp.server.fastmcp.exceptions import ToolError
 
 from code_forge import mcp_server, trust
+from code_forge.mcp_server import ToolError
 
 
 @pytest.fixture

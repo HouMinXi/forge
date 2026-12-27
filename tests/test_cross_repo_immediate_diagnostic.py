@@ -2,17 +2,17 @@
 # Copyright (c) 2026, Minxi Hou <houminxi@gmail.com>
 """Immediate no-target output, not the persistent diagnostic contract in #441."""
 
-from contextlib import closing
-from copy import deepcopy
 import json
 import sqlite3
 import sys
 import types
+from contextlib import closing
+from copy import deepcopy
 
 import pytest
 
 from code_forge import cross_repo_impact as impact
-
+from tests.mcp_sdk_helpers import wire_field
 
 MESSAGE = "cross-repo-impact: no named changed symbols resolved; direct-caller impact not evaluated"
 QUERY_SUMMARY = (
@@ -352,10 +352,10 @@ async def test_existing_mcp_outputs_preserve_primary_cli_diagnostic(
     assert stdout.count(MESSAGE) == 1
     immediate = mcp_server._make_result(stdout, exit_code, 0.1)
     assert immediate.content[0].text == stdout
-    assert immediate.structuredContent["output"] == stdout
-    assert immediate.structuredContent["verdict"] == verdict_name
-    assert immediate.structuredContent["findings"] is None
-    assert immediate.structuredContent["findings_count"] is None
+    assert wire_field(immediate, "structuredContent")["output"] == stdout
+    assert wire_field(immediate, "structuredContent")["verdict"] == verdict_name
+    assert wire_field(immediate, "structuredContent")["findings"] is None
+    assert wire_field(immediate, "structuredContent")["findings_count"] is None
     monkeypatch.setattr(
         mcp_server,
         "get_job",
@@ -365,13 +365,13 @@ async def test_existing_mcp_outputs_preserve_primary_cli_diagnostic(
         },
     )
     background = await mcp_server.forge_job_status("fixture-job")
-    result = background.structuredContent["result"]
+    result = wire_field(background, "structuredContent")["result"]
     assert result["output"] == stdout
     assert stdout in background.content[0].text
     assert result["verdict"] == verdict_name
     assert result["findings"] is None
     assert result["findings_count"] is None
-    assert set(result) == set(immediate.structuredContent)
+    assert set(result) == set(wire_field(immediate, "structuredContent"))
 
 
 @pytest.fixture

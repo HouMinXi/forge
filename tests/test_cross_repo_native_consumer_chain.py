@@ -12,9 +12,9 @@ import asyncio
 import hashlib
 import json
 import os
-from pathlib import Path
 import sys
 import types
+from pathlib import Path
 
 import pytest
 
@@ -22,6 +22,7 @@ from code_forge import _advisory_diagnostics as storage
 from code_forge.cross_repo import get_sibling_diff
 from code_forge.source import compute_source_hash
 from code_forge.trust import record_trust
+from tests.mcp_sdk_helpers import wire_field
 from tests.test_cross_repo_diagnostic_gate import native_ci_input as native_ci_input
 
 pytestmark = pytest.mark.skipif(
@@ -239,7 +240,7 @@ async def _assert_chain(fixture, monkeypatch, background, verdict, read_loss):
             ),
             timeout=45,
         )
-        job_id = response.structuredContent.get("job_id")
+        job_id = wire_field(response, "structuredContent").get("job_id")
         if job_id is not None:
             job = mcp_jobs.get_job(job_id)
         assert (job is not None) is background
@@ -253,12 +254,14 @@ async def _assert_chain(fixture, monkeypatch, background, verdict, read_loss):
                 await asyncio.sleep(0.01)
             (fixture.control / "release").touch()
             await asyncio.wait_for(asyncio.shield(job["wait_task"]), timeout=15)
-            response = await mcp_server.forge_job_status(response.structuredContent["job_id"])
-            result = response.structuredContent["result"]
+            response = await mcp_server.forge_job_status(
+                wire_field(response, "structuredContent")["job_id"]
+            )
+            result = wire_field(response, "structuredContent")["result"]
             assert job["comm_task"].done() and job["wait_task"].done()
             assert communication_tasks == [job["comm_task"]]
         else:
-            result = response.structuredContent
+            result = wire_field(response, "structuredContent")
         assert len(processes) == len(communication_tasks) == 1
         assert communication_tasks[0].done()
         assert processes[0].returncode == (0 if verdict == "PASS" else 1), result

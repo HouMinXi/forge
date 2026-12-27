@@ -1,19 +1,21 @@
 """Explicit startup authority, private historical projection and owned read lifetime."""
 
 import asyncio
-from dataclasses import replace
 import json
 import os
-from pathlib import Path
 import sys
 import threading
+from dataclasses import replace
+from pathlib import Path
 from uuid import uuid4
 
 import pytest
+
 from code_forge import _advisory_diagnostics as storage
+from code_forge import _mcp_scope_history as bridge
 from code_forge import _query_scope_receipt as scope
 from code_forge import _scope_history as history
-from code_forge import _mcp_scope_history as bridge
+from tests.mcp_sdk_helpers import manager_call, wire_field
 
 _SOURCE = str(Path(__file__).resolve().parents[1] / "src")
 
@@ -157,11 +159,11 @@ async def test_sdk_tool_projection_and_schema(sample, monkeypatch):
     monkeypatch.setattr(srv, "_scope_history_access", bridge.configure(sample[-1]))
     monkeypatch.setattr(srv, "_simple_calls_closing", False)
     monkeypatch.setattr(srv, "_shutting_down", False)
-    result = await srv.mcp._tool_manager.call_tool("forge_scope_history", {"ticket": sample[-2].name})
-    assert result.structuredContent["current_run_credit"] is False
+    result = await manager_call(srv.mcp, "forge_scope_history", {"ticket": sample[-2].name})
+    assert wire_field(result, "structuredContent")["current_run_credit"] is False
     tool = srv.mcp._tool_manager._tools["forge_scope_history"]
     assert set(tool.parameters["properties"]) == {"ticket"}
-    assert tool.annotations.readOnlyHint is True
+    assert wire_field(tool.annotations, "readOnlyHint") is True
 
 
 @pytest.mark.asyncio
@@ -221,11 +223,11 @@ async def test_real_stdio_restart_and_job_independence(sample):
         ):
             await session.initialize()
             result = await session.call_tool("forge_scope_history", {"ticket": sample[-2].name})
-            assert not result.isError
-            assert result.structuredContent["snapshot"]["registered"] == 2
-            assert result.structuredContent["current_run_credit"] is False
+            assert not wire_field(result, "isError")
+            assert wire_field(result, "structuredContent")["snapshot"]["registered"] == 2
+            assert wire_field(result, "structuredContent")["current_run_credit"] is False
             rejected = await session.call_tool("forge_scope_history", {"ticket": str(sample[-2])})
-            assert rejected.isError
+            assert wire_field(rejected, "isError")
             text = str(rejected)
             assert str(sample[0]) not in text and str(sample[1]) not in text
 
@@ -234,6 +236,7 @@ async def test_real_stdio_restart_and_job_independence(sample):
 @pytest.mark.parametrize("corrupt", [False, True])
 async def test_anyio_cancel_scope_cannot_deliver_success(sample, monkeypatch, corrupt):
     import anyio
+
     from code_forge import mcp_server as srv
 
     monkeypatch.setattr(srv, "_scope_history_access", bridge.configure(sample[-1]))
@@ -329,7 +332,7 @@ async def test_real_stdio_default_off(sample):
     ):
         await session.initialize()
         result = await session.call_tool("forge_scope_history", {"ticket": sample[-2].name})
-        assert result.isError
+        assert wire_field(result, "isError")
         assert "historical query scope unavailable" in str(result)
         assert str(sample[0]) not in str(result)
 

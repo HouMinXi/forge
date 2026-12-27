@@ -814,6 +814,7 @@ def build_l1_provider(
     change_analysis_text: str = "",
     *,
     strict_raw_json: bool = False,
+    normalize_reply: Callable[[dict], None] | None = None,
 ) -> "_L1Call":
     """Build l1_provider. Returns (findings, excerpts, Usage, duration_s) 4-tuple.
 
@@ -1289,7 +1290,7 @@ def build_l1_provider(
                             line_range=[0, 0],
                             description=(
                                 "schema validation failed: invalid reviewer response"
-                                if audit_round is not None
+                                if audit_round is not None or strict_raw_json
                                 else f"schema validation failed: {exc}"
                             ),
                         )
@@ -1318,7 +1319,7 @@ def build_l1_provider(
                         else "schema"
                     )
                     detail = "invalid reviewer response"
-                    if audit_round is None:
+                    if audit_round is None and not strict_raw_json:
                         raw_detail = str(exc)
                         detail = ascii(raw_detail[:500])[1:-1]
                         if len(raw_detail) > 500 or len(detail) > 500:
@@ -1361,6 +1362,8 @@ def build_l1_provider(
                     breaker.record_other_error()
                 continue
 
+            if normalize_reply is not None:
+                normalize_reply(validated)
             if breaker is not None:
                 breaker.record_success()
             # The truncation breaker is monotonic by design: the fold

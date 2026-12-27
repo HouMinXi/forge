@@ -39,6 +39,27 @@ REQUEST = {
 }
 
 
+def _write_config(root, port):
+    cfg = root / "config.yaml"
+    cfg.write_text(
+        json.dumps(
+            {
+                "backends": {
+                    "fixture": {
+                        "type": "api",
+                        "format": "openai",
+                        "model": "local-test",
+                        "timeout_s": 5,
+                        "base_url": f"http://127.0.0.1:{port}/v1",
+                        "api_key_env": "FIXTURE_KEY",
+                    }
+                }
+            }
+        )
+    )
+    cfg.chmod(0o600)
+
+
 @pytest.fixture
 def backend(tmp_path):
     class Handler(BaseHTTPRequestHandler):
@@ -75,24 +96,7 @@ def backend(tmp_path):
                 {"file": "board.dts", "start_line": 1, "end_line": 1, "content": "/ { value = <2>; };"}
             ],
         }
-        cfg = tmp_path / "config.yaml"
-        cfg.write_text(
-            json.dumps(
-                {
-                    "backends": {
-                        "fixture": {
-                            "type": "api",
-                            "format": "openai",
-                            "model": "local-test",
-                            "timeout_s": 5,
-                            "base_url": f"http://127.0.0.1:{server.server_port}/v1",
-                            "api_key_env": "FIXTURE_KEY",
-                        }
-                    }
-                }
-            )
-        )
-        cfg.chmod(0o600)
+        _write_config(tmp_path, server.server_port)
         thread = threading.Thread(target=server.serve_forever, daemon=True)
         thread.start()
         try:
@@ -102,7 +106,7 @@ def backend(tmp_path):
             thread.join(timeout=3)
 
 
-def invoke(root, request=REQUEST, *, digest=None):
+def invoke(root, request=REQUEST, *, digest=None, language=None):
     path = root / "request.json"
     data = request if isinstance(request, bytes) else json.dumps(request).encode()
     path.write_bytes(data)
@@ -133,8 +137,39 @@ def invoke(root, request=REQUEST, *, digest=None):
             "FIXTURE_KEY": "synthetic-test-only",
             "NO_PROXY": "*",
             "FORGE_L1_SERIAL": "1",
+            **({"FORGE_DAILY_LANGUAGE": language} if language else {}),
         },
     )
+
+
+def _assert_daily_failure(result, root, reason):
+    assert result.returncode == 7, result.stderr
+    lines = result.stderr.decode("utf-8", "replace").splitlines()
+    assert lines and lines[-1] == f"code-forge: incomplete daily evidence [reason={reason}]"
+    out = root / "out"
+    assert not (out / "report.json").exists()
+    assert not out.exists() or not list(out.iterdir())
+    assert not (root / ".code-forge").exists()
+
+
+def _run_with_acquire_error(tmp_path, monkeypatch, capsys, error):
+    from code_forge import daily_evidence
+
+    _write_config(tmp_path, 1)
+    monkeypatch.setenv("FORGE_CONFIG_DIR", str(tmp_path))
+    monkeypatch.setenv("FIXTURE_KEY", "synthetic-test-only")
+    raw = json.dumps(REQUEST).encode()
+    path = tmp_path / "request.json"
+    path.write_bytes(raw)
+    path.chmod(0o600)
+
+    def fail(*args, **kwargs):
+        raise error
+
+    monkeypatch.setattr(daily_evidence, "_acquire", fail)
+    capsys.readouterr()
+    code = daily_evidence.run(path, hashlib.sha256(raw).hexdigest(), tmp_path / "out")
+    return code, capsys.readouterr()
 
 
 @pytest.mark.parametrize("skip", [False, True])
@@ -153,10 +188,11 @@ def test_each_review_acknowledges_linked_context(tmp_path, backend, skip):
     assert len(backend.prompts) == 3 and all("int sample = 2;" in p for p in backend.prompts)
     assert (result.returncode == 0) == (not skip)
     assert (tmp_path / "out/report.json").exists() == (not skip)
+    if skip:
+        _assert_daily_failure(result, tmp_path, "cross-group-missing")
 
 
-@pytest.mark.parametrize("piece", [0, 1])
-def test_fragment_boundaries_reach_review_and_falsification(tmp_path, backend, piece):
+def _fragment_request(piece):
     prefix = (
         "diff --git a/new b/new\nnew file mode 100644\nindex 0000000..1234567\n"
         "--- /dev/null\n+++ b/new\n@@ -0,0 +1,2 @@\n+FIRST = 1\n"
@@ -188,21 +224,25 @@ def test_fragment_boundaries_reach_review_and_falsification(tmp_path, backend, p
     request = REQUEST | dict(
         kind="daily-request-v2", parts=[part], files=["new"], diff=text, number=piece + 1
     )
+    return request, text, first, left, right, len(patch)
+
+
+def _fragment_answer(text, first, line, excerpt):
+    last = first + len(text.splitlines()) - 1
 
     def answer(prompt):
         if prompt.startswith("You are a code review verifier"):
             return {"verdict": "UNCERTAIN", "reasoning": "The configuration contract is not known."}
         file = "daily-patch/2.patch"
-        last = first + len(text.splitlines()) - 1
         findings = []
         if "senior engineer:" in prompt:
             findings.append(
                 {
                     "file": file,
-                    "line": last,
+                    "line": line,
                     "severity": "P2",
                     "description": "Value out of range",
-                    "excerpt": text.splitlines()[-1],
+                    "excerpt": excerpt,
                 }
             )
         return {
@@ -213,15 +253,175 @@ def test_fragment_boundaries_reach_review_and_falsification(tmp_path, backend, p
             ],
         }
 
+    return answer
+
+
+def _invoke_variant(tmp_path, backend, name, request, answer):
+    root = tmp_path / name
+    root.mkdir(mode=0o700)
+    config = root / "config.yaml"
+    config.write_bytes((tmp_path / "config.yaml").read_bytes())
+    config.chmod(0o600)
+    backend.prompts.clear()
     backend.answer = answer
+    return root, invoke(root, request)
+
+
+@pytest.mark.parametrize("piece", [0, 1])
+def test_fragment_boundaries_reach_review_and_falsification(tmp_path, backend, piece):
+    request, text, first, left, right, patch_bytes = _fragment_request(piece)
+    last = first + len(text.splitlines()) - 1
+    backend.answer = _fragment_answer(text, first, last, text.splitlines()[-1])
     result = invoke(tmp_path, request)
     assert result.returncode == 0 and len(backend.prompts) == 4, result.stderr
-    marker = f"daily-patch/2.patch: partial [{left},{right}) of {len(patch)} bytes"
+    marker = f"daily-patch/2.patch: partial [{left},{right}) of {patch_bytes} bytes"
     assert all(marker in p and "not a truncated change" in p for p in backend.prompts)
+
+
+@pytest.mark.parametrize(
+    "piece, variant, ok",
+    [
+        (0, "outer-plus", True),
+        (1, "outer-plus", True),
+        (1, "relative", True),
+        (1, "combined", True),
+        (0, "wrong", False),
+        (1, "wrong", False),
+    ],
+    ids=["outer-plus-0", "outer-plus-1", "relative-1", "combined-1", "wrong-0", "wrong-1"],
+)
+def test_fragment_boundary_finding_variants_reach_falsification_and_replay(
+    tmp_path, backend, piece, variant, ok
+):
+    from code_forge.daily_evidence import verify_report
+
+    request, text, first, left, right, patch_bytes = _fragment_request(piece)
+    last = first + len(text.splitlines()) - 1
+    literal = text.splitlines()[-1]
+    line = last
+    excerpt = literal
+    if variant == "outer-plus":
+        excerpt = "+" + literal
+    elif variant == "relative":
+        line = last - first + 1
+    elif variant == "combined":
+        line = last - first + 1
+        excerpt = "+" + literal
+    elif variant == "wrong":
+        line = last if piece == 0 else last - first + 1
+        excerpt = "++WRONG = 3"
+    root, result = _invoke_variant(
+        tmp_path,
+        backend,
+        f"{piece}-{variant}",
+        request,
+        _fragment_answer(text, first, line, excerpt),
+    )
+    if not ok:
+        _assert_daily_failure(result, root, "finding-binding-consistency")
+        return
+    assert result.returncode == 0 and len(backend.prompts) == 4, result.stderr
+    marker = f"daily-patch/2.patch: partial [{left},{right}) of {patch_bytes} bytes"
+    assert all(marker in p and "not a truncated change" in p for p in backend.prompts)
+    verifier = [p for p in backend.prompts if p.startswith("You are a code review verifier")]
+    assert len(verifier) == 1 and f"Lines: [{last}, {last}]" in verifier[0]
+    report_path = root / "out/report.json"
+    report_bytes = report_path.read_bytes()
+    record = json.loads(report_bytes)
+    raw_finding = json.loads(record["responses"]["expert"])["findings"][0]
+    assert raw_finding["line"] == line and raw_finding["excerpt"] == excerpt
+    finding = record["findings"][0]
+    assert finding["line_range"] == [last, last]
+    assert finding["excerpt"] == literal
+    assert finding["disposition"] == "UNCERTAIN"
+    assert json.loads(record["falsifications"][finding["id"]]) == {
+        "verdict": "UNCERTAIN",
+        "reasoning": "The configuration contract is not known.",
+    }
+    assert verify_report((root / "request.json").read_bytes(), report_bytes) == record
+
+
+@pytest.mark.parametrize(
+    "anchor, expected",
+    [
+        ("start", 15),
+        ("middle", 15),
+        ("end", 15),
+        ("absolute", 8),
+        ("zero", None),
+        ("outside", None),
+        ("wrong", None),
+    ],
+)
+def test_fragment_finding_relative_line_at_or_above_patch_line(tmp_path, backend, anchor, expected):
+    request, _, first, *_ = _fragment_request(1)
+    old = _fragment_request(0)[1]
+    prefix = old.replace("+1,2 @@", "+1,11 @@")
+    body = "".join(f"+VALUE_{i} = {i}\n" for i in range(1, 11))
+    patch = prefix + body
+    request["diff"] = body
+    part = request["parts"][0]
+    part.update(
+        start=len(prefix),
+        end=len(patch),
+        patch_offset=len(prefix),
+        patch_bytes=len(patch),
+        patch_sha256=hashlib.sha256(patch.encode()).hexdigest(),
+    )
+    assert first == 8
+    quote = {
+        "start": (8, 9),
+        "middle": (7, 9),
+        "end": (7, 8),
+        "absolute": (1, 1),
+        "zero": (1, 1),
+        "outside": (1, 1),
+        "wrong": (1, 1),
+    }[anchor]
+    left, right = quote
+    line = 0 if anchor == "zero" else 99 if anchor == "outside" else 8
+    excerpt = "\n".join("+" + value for value in body.splitlines()[left - 1 : right])
+    if anchor == "wrong":
+        excerpt = "+WRONG = 99"
+    backend.answer = _fragment_answer(body, first, line, excerpt)
+    result = invoke(tmp_path, request)
+    if expected is None:
+        _assert_daily_failure(result, tmp_path, "finding-binding-consistency")
+        return
+    assert result.returncode == 0, result.stderr
+    report = json.loads((tmp_path / "out/report.json").read_bytes())
+    assert report["findings"][0]["line_range"] == [expected, expected]
+    assert f"Lines: [{expected}, {expected}]" in backend.prompts[-1]
+
+
+def test_daily_chinese_descriptions_keep_verbatim_evidence(tmp_path, backend):
+    labels = (
+        "\u3010\u6807\u9898\u3011",
+        "\u3010\u89e6\u53d1\u6761\u4ef6\u3011",
+        "\u3010\u4ee3\u7801\u4f9d\u636e\u3011",
+        "\u3010\u5f71\u54cd\u3011",
+        "\u3010\u4fee\u590d\u5efa\u8bae\u3011",
+        "\u3010\u9a8c\u8bc1\u65b9\u6cd5\u3011",
+    )
+    result = invoke(tmp_path, language="zh-CN")
+    assert result.returncode == 0, result.stderr
+    assert len(backend.prompts) == 3
+    for prompt in backend.prompts:
+        assert "complete Simplified Chinese" in prompt and "technical review" in prompt
+        assert "verbatim" in prompt and "board.dts" in prompt
+        positions = [prompt.index(label) for label in labels]
+        assert positions == sorted(positions)
+        assert "source identifiers" in prompt and "verbatim excerpts" in prompt
+        assert "accurate" in prompt
+        assert "Separate inferred" in prompt and "observed or reproduced" in prompt
+        assert "three-sentence or character limit" in prompt
+        assert "Do not invent" in prompt
+        assert "family member" not in prompt
 
 
 def test_cli_collects_three_raw_replies_but_no_commit_receipt(tmp_path, backend):
     result = invoke(tmp_path)
+    assert all("Simplified Chinese" not in prompt for prompt in backend.prompts)
     assert result.returncode == 0, result.stderr
     assert not result.stdout and not (tmp_path / ".code-forge").exists()
     assert len(backend.prompts) == 3 and all("board.dts" in p for p in backend.prompts)
@@ -665,6 +865,96 @@ def test_patch_finding_excerpt_normalization_keeps_literal_plus_and_maps_relativ
     assert reply["findings"][1]["line"] == 9 and reply["findings"][1]["excerpt"] == "+a"
 
 
+def test_patch_finding_normalization_prefers_absolute_and_maps_relative_multiline():
+    from code_forge.daily_evidence import parse_request
+    from code_forge.daily_patch import normalize_patch_excerpts, review_input
+
+    prefix = _header("f") + "@@ -1 +1 @@\n-old\n+new\n"
+    body = "".join(f"+VALUE_{i} = {i}\n" for i in range(1, 11))
+    request = REQUEST | dict(
+        kind="daily-request-v2",
+        parts=[
+            _modified("f", 1, len(prefix.encode()), body, prefix=prefix)
+            | {"base_line": 10, "target_line": 10}
+        ],
+        files=["f"],
+        diff=body,
+    )
+    review = review_input(parse_request(json.dumps(request).encode()))
+    reply = dict(
+        findings=[
+            dict(
+                file="daily-patch/1.patch",
+                line=8,
+                severity="P3",
+                description="head",
+                excerpt="+VALUE_8 = 8\n+VALUE_9 = 9",
+            ),
+            dict(
+                file="daily-patch/1.patch",
+                line=8,
+                severity="P3",
+                description="middle",
+                excerpt="+VALUE_7 = 7\n+VALUE_8 = 8\n+VALUE_9 = 9",
+            ),
+            dict(
+                file="daily-patch/1.patch",
+                line=8,
+                severity="P3",
+                description="tail",
+                excerpt="+VALUE_7 = 7\n+VALUE_8 = 8",
+            ),
+            dict(
+                file="daily-patch/1.patch",
+                line=8,
+                severity="P3",
+                description="absolute",
+                excerpt="+VALUE_1 = 1",
+            ),
+            dict(
+                file="daily-patch/1.patch",
+                line=8,
+                severity="P3",
+                description="combined",
+                excerpt="++VALUE_8 = 8\n++VALUE_9 = 9",
+            ),
+            dict(
+                file="daily-patch/1.patch",
+                line=0,
+                severity="P3",
+                description="zero",
+                excerpt="+VALUE_1 = 1",
+            ),
+            dict(
+                file="daily-patch/1.patch",
+                line=99,
+                severity="P3",
+                description="outside",
+                excerpt="+VALUE_1 = 1",
+            ),
+            dict(
+                file="daily-patch/1.patch",
+                line=8,
+                severity="P3",
+                description="wrong",
+                excerpt="+WRONG = 99",
+            ),
+        ]
+    )
+    normalize_patch_excerpts(reply, review.patches)
+    findings = reply["findings"]
+    assert [(item["line"], item["excerpt"]) for item in findings[:5]] == [
+        (15, "+VALUE_8 = 8\n+VALUE_9 = 9"),
+        (15, "+VALUE_7 = 7\n+VALUE_8 = 8\n+VALUE_9 = 9"),
+        (15, "+VALUE_7 = 7\n+VALUE_8 = 8"),
+        (8, "+VALUE_1 = 1"),
+        (15, "+VALUE_8 = 8\n+VALUE_9 = 9"),
+    ]
+    assert findings[5]["line"] == 0 and findings[5]["excerpt"] == "+VALUE_1 = 1"
+    assert findings[6]["line"] == 99 and findings[6]["excerpt"] == "+VALUE_1 = 1"
+    assert findings[7]["line"] == 8 and findings[7]["excerpt"] == "+WRONG = 99"
+
+
 def test_patch_no_newline_marker_witness_and_leading_fragment_hunk():
     from code_forge.daily_evidence import parse_request
     from code_forge.daily_patch import review_input
@@ -829,6 +1119,7 @@ def test_cannot_omit_a_deletion_hunk_on_one_pass(tmp_path, backend):
     assert result.returncode == 7, result.stderr
     assert len(backend.prompts) == 3 and not (tmp_path / "out/report.json").exists()
     assert all('"board.dts":[[1,1],[8,8]]' in prompt for prompt in backend.prompts)
+    _assert_daily_failure(result, tmp_path, "excerpt-operation-incomplete")
 
 
 @pytest.mark.parametrize("side", ["both", "removed", "added"])
@@ -871,6 +1162,8 @@ def test_mixed_fragment_requires_both_sides(tmp_path, backend, side):
         REQUEST | dict(kind="daily-request-v2", parts=[item], files=["file"], diff=text, number=2),
     )
     assert len(backend.prompts) == 3 and result.returncode == (0 if side == "both" else 7), result.stderr
+    if side != "both":
+        _assert_daily_failure(result, tmp_path, "excerpt-operation-incomplete")
 
 
 def test_no_clobber_or_redirection(tmp_path, backend):
@@ -932,6 +1225,8 @@ def test_rename_requires_three_literal_operation_witnesses(tmp_path, backend, fa
         "rename from old" in p and "operations" in p for p in backend.prompts
     )
     assert (tmp_path / "out/report.json").exists() == (fault == "none")
+    if fault != "none":
+        _assert_daily_failure(result, tmp_path, "excerpt-operation-incomplete")
 
 
 @pytest.mark.parametrize(
@@ -1058,9 +1353,65 @@ def test_refuses_incomplete_pass_without_repair(tmp_path, backend, fault):
     backend.answer = answer
     result = invoke(tmp_path)
     assert result.returncode == 7, result.stderr
-    assert 1 <= len(backend.prompts) <= 3
+    if fault in ("missing", "truncated"):
+        assert len(backend.prompts) == 2 and "senior engineer:" in backend.prompts[1]
+    else:
+        assert len(backend.prompts) == 3
     assert len(set(backend.prompts)) == len(backend.prompts)
     assert not list((tmp_path / "out").iterdir())
+    _assert_daily_failure(
+        result,
+        tmp_path,
+        "acquisition" if fault in ("missing", "truncated") else "excerpt-operation-incomplete",
+    )
+
+
+def test_schema_invalid_reply_is_acquisition_without_echoing_fields(tmp_path, backend):
+    good = backend.answer
+    marker = "private-schema-marker"
+
+    def answer(prompt):
+        if prompt.startswith("You are a code review verifier"):
+            return {"verdict": "UNCERTAIN", "reasoning": "No proof."}
+        data = good(prompt)
+        if "senior engineer:" in prompt:
+            data["findings"] = [
+                {
+                    "file": "board.dts",
+                    "severity": marker,
+                    "description": "wrong",
+                    "line": 1,
+                    "excerpt": "/ { value = <2>; };",
+                }
+            ]
+        return data
+
+    backend.answer = answer
+    result = invoke(tmp_path, REQUEST)
+    _assert_daily_failure(result, tmp_path, "acquisition")
+    assert marker.encode() not in result.stderr
+    assert marker.encode() not in result.stdout
+
+
+def test_daily_malformed_excerpt_rejection_is_excerpt_operation_incomplete(tmp_path, backend):
+    good = backend.answer
+
+    def answer(prompt):
+        data = good(prompt)
+        if "senior engineer:" in prompt:
+            data["code_excerpts"] = [
+                {
+                    "file": "board.dts",
+                    "start_line": 1,
+                    "end_line": 2,
+                    "content": "/ { value = <2>; };",
+                }
+            ]
+        return data
+
+    backend.answer = answer
+    result = invoke(tmp_path, REQUEST)
+    _assert_daily_failure(result, tmp_path, "excerpt-operation-incomplete")
 
 
 @pytest.mark.parametrize("fenced", [False, True])
@@ -1183,7 +1534,7 @@ def test_daily_raw_replies_precede_falsification_and_preserve_role_identity(
             verify_report(raw, json.dumps(doc | change).encode())
 
 
-def test_daily_transport_failure_keeps_the_original_exception(tmp_path, monkeypatch):
+def test_daily_transport_failure_keeps_the_original_exception(tmp_path, monkeypatch, capsys):
     from code_forge.backend import BackendConfig
     from code_forge.daily_evidence import _acquire, _parse
 
@@ -1202,6 +1553,34 @@ def test_daily_transport_failure_keeps_the_original_exception(tmp_path, monkeypa
         _acquire(_parse(raw), raw, backend, tmp_path)
     assert exc.value is failure
     assert len(calls) == 1
+
+    secret = "SYNTHETIC-PRIVATE-9f3a"
+    code, captured = _run_with_acquire_error(
+        tmp_path, monkeypatch, capsys, RuntimeError(f"provider payload {secret}")
+    )
+    assert code == 7
+    assert captured.err.splitlines()[-1] == "code-forge: incomplete daily evidence [reason=system-error]"
+    assert secret not in captured.err and secret not in captured.out
+    assert "provider payload" not in captured.err
+    out = tmp_path / "out"
+    assert not (out / "report.json").exists()
+    assert not list(out.iterdir())
+    assert not (tmp_path / ".code-forge").exists()
+
+
+def test_daily_run_classifies_llm_invoke_error_as_acquisition(tmp_path, monkeypatch, capsys):
+    from code_forge.llm_invoke import LLMInvokeError
+
+    secret = "SYNTHETIC-PROVIDER-7b2c"
+    code, captured = _run_with_acquire_error(
+        tmp_path, monkeypatch, capsys, LLMInvokeError(f"provider said {secret}")
+    )
+    assert code == 7
+    assert captured.err.splitlines()[-1] == "code-forge: incomplete daily evidence [reason=acquisition]"
+    assert secret not in captured.err and secret not in captured.out
+    out = tmp_path / "out"
+    assert not (out / "report.json").exists()
+    assert not list(out.iterdir())
 
 
 @pytest.mark.parametrize(
@@ -1283,3 +1662,79 @@ def test_real_falsifier_is_mandatory_for_a_finding(tmp_path, backend, verdict):
             verify_report(request, json.dumps(doc).encode())
     else:
         assert result.returncode == 7 and not report.exists()
+        _assert_daily_failure(result, tmp_path, "falsification")
+
+
+def test_daily_confirmed_finding_with_unbound_excerpt_is_finding_consistency(tmp_path, backend):
+    good = backend.answer
+
+    def answer(prompt):
+        if prompt.startswith("You are a code review verifier"):
+            return {"verdict": "CONFIRMED", "reasoning": "The value changed from one to two."}
+        reply = good(prompt)
+        if "senior engineer:" in prompt:
+            reply["findings"] = [
+                {
+                    "file": "board.dts",
+                    "line": 1,
+                    "severity": "P2",
+                    "description": "Value out of range",
+                    "excerpt": "not the reviewed source",
+                }
+            ]
+        return reply
+
+    backend.answer = answer
+    result = invoke(tmp_path)
+    _assert_daily_failure(result, tmp_path, "finding-binding-consistency")
+
+
+def test_daily_mixed_falsification_and_excerpt_rejection_prefers_falsification(tmp_path, backend):
+    good = backend.answer
+
+    def answer(prompt):
+        if prompt.startswith("You are a code review verifier"):
+            return {"verdict": "UNKNOWN", "reasoning": "No proof."}
+        if "senior engineer:" in prompt:
+            return {
+                "findings": [],
+                "code_excerpts": [
+                    {
+                        "file": "board.dts",
+                        "start_line": 1,
+                        "end_line": 2,
+                        "content": "/ { value = <2>; };",
+                    }
+                ],
+            }
+        reply = good(prompt)
+        if "structural code reviewer:" in prompt:
+            reply["findings"] = [
+                {
+                    "file": "board.dts",
+                    "line": 1,
+                    "severity": "P2",
+                    "description": "Value out of range",
+                    "excerpt": "/ { value = <2>; };",
+                }
+            ]
+        return reply
+
+    backend.answer = answer
+    result = invoke(tmp_path)
+    _assert_daily_failure(result, tmp_path, "falsification")
+
+
+def test_daily_failure_reason_priority_is_stable():
+    from code_forge.daily_evidence import _failure_reason
+
+    assert _failure_reason(falsification=True, excerpt=True, finding=True) == "falsification"
+    assert (
+        _failure_reason(falsification=False, excerpt=True, finding=True)
+        == "excerpt-operation-incomplete"
+    )
+    assert (
+        _failure_reason(falsification=False, excerpt=False, finding=True)
+        == "finding-binding-consistency"
+    )
+    assert _failure_reason(falsification=False, excerpt=False, finding=False) == "acquisition"
