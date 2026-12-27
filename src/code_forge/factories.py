@@ -404,10 +404,26 @@ class _L1Call:
         self.is_stub_l1 = False
         self._excerpt_invocation = object()
         self._excerpt_rejections: tuple[_ExcerptRejection, ...] = ()
+        self._ordered_group_backend = None
+        self._ordered_group_plain_prefix_body = None
         # C3 rule 2a: received reviewer responses per pass in this
         # invocation, counted at the producer before validation (any
         # outcome). None means the producer recorded nothing.
         self.reviewer_responses: dict[str, int] | None = None
+
+    @property
+    def ordered_group_backend(self):
+        """Backend advertised for ordered grouped prefix admission, if any."""
+        return self._ordered_group_backend
+
+    @property
+    def ordered_group_plain_prefix_body(self):
+        """Exact native body that commits only ordinary deduplicated candidates."""
+        return self._ordered_group_plain_prefix_body
+
+    def _set_ordered_group_capability(self, backend, plain_prefix_body):
+        self._ordered_group_backend = backend
+        self._ordered_group_plain_prefix_body = plain_prefix_body
 
     def record_reviewer_response(self, pass_name: str) -> None:
         """Count one received reviewer response for `pass_name`."""
@@ -1044,15 +1060,7 @@ def build_l1_provider(
             ) as pool:
                 binding = capture_admission()
                 futures = [
-                    pool.submit(
-                        copy_context().run,
-                        run_with_admission,
-                        binding,
-                        _run_pass,
-                        i,
-                    )
-                    if binding is not None
-                    else pool.submit(copy_context().run, _run_pass, i)
+                    pool.submit(copy_context().run, run_with_admission, binding, _run_pass, i)
                     for i in range(len(pass_configs))
                 ]
                 for i, f in enumerate(futures):
@@ -1741,9 +1749,11 @@ def build_grouped_l1_provider(
 
     composite = _L1Call(_composite)
     composite.is_stub_l1 = engine == "stub"
-    composite._ordered_group_backend = backend if engine != "stub" else None
     # This exact native body commits only ordinary, deduplicated candidates.
     # Evidence-aware variants or wrappers must opt out until their prefix has
     # a host-owned proof of eligibility for sending.
-    composite._ordered_group_plain_prefix_body = _composite if engine != "stub" else None
+    composite._set_ordered_group_capability(
+        backend if engine != "stub" else None,
+        _composite if engine != "stub" else None,
+    )
     return composite

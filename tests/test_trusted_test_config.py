@@ -1399,3 +1399,38 @@ def test_ci_untracked_in_tree_gate_data_is_not_a_refusal_failure(tmp_path):
     machine = _machine(repo, base, mode=Mode.CI)
     assert machine._resolve_trusted_gate_data() == {}
     assert machine._trusted_config_refusal is None
+
+
+def test_trusted_test_config_ignores_hook_only_keys_but_validates_mutation_keys(tmp_path):
+    from code_forge.gate_check import load_trusted_gate_data
+
+    repo, _ = _repo(tmp_path, gate_at_base=True)
+    (repo / GATE).write_text(
+        yaml.safe_dump(
+            {
+                "test": {"command": BASE_CMD, "timeout_seconds": 111},
+                "review_policy": "bogus",
+                "non_ascii": "unicode",
+                "presubmit": {},
+            }
+        ),
+        encoding="utf-8",
+    )
+    _git(repo, "add", str(GATE))
+    _git(repo, "commit", "-qm", "hook-only keys are not review policy")
+    base = _git(repo, "rev-parse", "HEAD")
+    config = load_trusted_gate_config(config_root=repo, source_root=repo, base_sha=base)
+    assert config["test"]["command"] == BASE_CMD
+    assert config["review_policy"] == "bogus"
+    raw = load_trusted_gate_data(config_root=repo, source_root=repo, base_sha=base)
+    assert raw["review_policy"] == "bogus"
+
+    (repo / GATE).write_text(
+        yaml.safe_dump({"test": {"command": BASE_CMD, "mutation_command": ["echo", "ok"]}}),
+        encoding="utf-8",
+    )
+    _git(repo, "add", str(GATE))
+    _git(repo, "commit", "-qm", "invalid mutation key stays fail-closed")
+    base = _git(repo, "rev-parse", "HEAD")
+    with pytest.raises(ValueError, match="mutation_command"):
+        load_trusted_gate_config(config_root=repo, source_root=repo, base_sha=base)

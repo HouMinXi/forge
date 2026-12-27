@@ -2081,3 +2081,21 @@ def test_ordered_window_cleanup_preserves_first_failure_and_wakes_worker(monkeyp
             work_queue.put(None)
         for thread in worker_thread:
             thread.join(timeout=5)
+
+
+@pytest.mark.parametrize("count,limit", [(0, 1), (-1, 1), (1, 0), (1, -1)])
+def test_ordered_window_rejects_non_positive_count_or_limit(count, limit):
+    from code_forge.review_scheduler import run_ordered_window
+
+    with pytest.raises(ValueError, match="positive count and limit"):
+        run_ordered_window(
+            count,
+            limit,
+            lambda index: index,
+            lambda *_: None,
+            stop_admission=lambda: False,
+            gate_cancelled=lambda: False,
+            cancel_admissions=lambda: None,
+            seal=lambda: None,
+            thread_name_prefix="forge-window-boundary",
+        )

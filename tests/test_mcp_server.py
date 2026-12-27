@@ -2971,53 +2971,49 @@ def test_baseline_guard_runs_at_most_baseline_max_runs(monkeypatch):
 
 
 def test_mutation_step_timeouts_validates_each_component() -> None:
-    from code_forge.mcp_server import _mutation_step_timeouts
+    from code_forge.mutation_config import mutation_step_timeouts
 
     with (
         patch("code_forge.mutation_config.DEFAULT_TEST_TIMEOUT", 7),
         patch("code_forge.mutation_config.DEFAULT_MUTATION_TIMEOUT", 11),
     ):
+        assert mutation_step_timeouts({"command": ["pytest"]}) == [7, 7, 11]
+        assert mutation_step_timeouts(
+            {
+                "command": ["pytest"],
+                "timeout_seconds": 1,
+                "mutation_baseline_timeout_seconds": 2,
+                "mutation_timeout_seconds": 3,
+            }
+        ) == [1, 2, 3]
         for invalid in (True, False, 0, -1, "bad", 1.5, None):
-            assert _mutation_step_timeouts(
-                {
-                    "command": ["pytest"],
-                    "timeout_seconds": invalid,
-                    "mutation_baseline_timeout_seconds": 1,
-                    "mutation_timeout_seconds": 1,
-                }
-            ) == [7, 1, 1]
-            assert _mutation_step_timeouts(
-                {
-                    "command": ["pytest"],
-                    "timeout_seconds": 1,
-                    "mutation_baseline_timeout_seconds": 1,
-                    "mutation_timeout_seconds": invalid,
-                }
-            ) == [1, 1, 11]
-            assert _mutation_step_timeouts(
-                {
-                    "command": ["pytest"],
-                    "timeout_seconds": 7,
-                    "mutation_baseline_timeout_seconds": invalid,
-                    "mutation_timeout_seconds": 1,
-                }
-            ) == [7, 7, 1]
-            assert _mutation_step_timeouts(
-                {
-                    "command": ["pytest"],
-                    "timeout_seconds": invalid,
-                    "mutation_baseline_timeout_seconds": "bad",
-                    "mutation_timeout_seconds": 1,
-                }
-            ) == [7, 7, 1]
-            assert _mutation_step_timeouts(
-                {
-                    "command": ["pytest"],
-                    "timeout_seconds": 5,
-                    "mutation_baseline_timeout_seconds": "bad",
-                    "mutation_timeout_seconds": 1,
-                }
-            ) == [5, 5, 1]
+            with pytest.raises(ValueError, match="timeout_seconds"):
+                mutation_step_timeouts(
+                    {
+                        "command": ["pytest"],
+                        "timeout_seconds": invalid,
+                        "mutation_baseline_timeout_seconds": 1,
+                        "mutation_timeout_seconds": 1,
+                    }
+                )
+            with pytest.raises(ValueError, match="mutation_timeout_seconds"):
+                mutation_step_timeouts(
+                    {
+                        "command": ["pytest"],
+                        "timeout_seconds": 1,
+                        "mutation_baseline_timeout_seconds": 1,
+                        "mutation_timeout_seconds": invalid,
+                    }
+                )
+            with pytest.raises(ValueError, match="mutation_baseline_timeout_seconds"):
+                mutation_step_timeouts(
+                    {
+                        "command": ["pytest"],
+                        "timeout_seconds": 7,
+                        "mutation_baseline_timeout_seconds": invalid,
+                        "mutation_timeout_seconds": 1,
+                    }
+                )
 
 
 def test_silent_step_is_zero_without_a_test_command():
@@ -3041,26 +3037,32 @@ def test_silent_step_is_zero_without_a_test_command():
         },
     ):
         assert _silent_step_s(Path("/tmp")) == 1200
-    with patch(
-        "code_forge.mcp_server._trusted_test_block",
-        return_value={
-            "command": ["pytest"],
-            "timeout_seconds": True,
-            "mutation_baseline_timeout_seconds": False,
-            "mutation_timeout_seconds": 300,
-        },
+    with (
+        patch(
+            "code_forge.mcp_server._trusted_test_block",
+            return_value={
+                "command": ["pytest"],
+                "timeout_seconds": True,
+                "mutation_baseline_timeout_seconds": False,
+                "mutation_timeout_seconds": 300,
+            },
+        ),
+        pytest.raises(ValueError, match="timeout_seconds"),
     ):
-        assert _silent_step_s(Path("/tmp")) == 300
-    with patch(
-        "code_forge.mcp_server._trusted_test_block",
-        return_value={
-            "command": ["pytest"],
-            "timeout_seconds": 7,
-            "mutation_baseline_timeout_seconds": "bad",
-            "mutation_timeout_seconds": 1,
-        },
+        _silent_step_s(Path("/tmp"))
+    with (
+        patch(
+            "code_forge.mcp_server._trusted_test_block",
+            return_value={
+                "command": ["pytest"],
+                "timeout_seconds": 7,
+                "mutation_baseline_timeout_seconds": "bad",
+                "mutation_timeout_seconds": 1,
+            },
+        ),
+        pytest.raises(ValueError, match="mutation_baseline_timeout_seconds"),
     ):
-        assert _silent_step_s(Path("/tmp")) == 7
+        _silent_step_s(Path("/tmp"))
     from code_forge.mutation_config import DEFAULT_TEST_TIMEOUT
 
     with patch(

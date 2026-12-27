@@ -333,3 +333,28 @@ def test_bound_confirmed_credit_with_missing_root_still_contradicted():
     assert result.consistency == "inconsistent"
     assert "new clean credit unsupported by recorded evidence" in result.issues
     assert result.indeterminate_indices == (0,)
+
+
+def test_malformed_root_fields_are_reported_not_raised():
+    env, batch, record = fixture([])
+    broken = replace(env, original_root_fields=b"{not-json")
+    result = audit_round(
+        broken,
+        batch,
+        replace(record, root_fields_sha256=sha(broken.original_root_fields)),
+    )
+    assert "root coverage input is not valid JSON" in result.issues
+    assert result.consistency == "inconsistent"
+
+    non_bytes = replace(env, original_root_fields=None)
+    result = audit_round(non_bytes, batch, record)
+    assert "root coverage input differs from original fields" in result.issues
+    assert "root coverage input is not valid JSON" in result.issues
+    assert result.consistency == "inconsistent"
+
+
+def test_missing_envelope_with_recorded_slots_is_reported():
+    _, _, record = fixture([finding(["r1:a"])])
+    result = audit_round(None, None, replace(record, incomplete=True))
+    assert "recorded slots without decoded envelope" in result.issues
+    assert result.consistency == "inconsistent"

@@ -112,7 +112,12 @@ class ContextBlockedFinding:
 
 
 class L1EvidenceBatch(NamedTuple):
-    """Explicit host evidence gaps travel with the original provider result."""
+    """Explicit host evidence gaps travel with the original provider result.
+
+    Top-level ``l1_provider`` contract only. Grouped sub-providers still
+    return the legacy 4-tuple in factories, so a nested batch is rejected
+    rather than silently unpacked as four fields.
+    """
 
     candidates: list[StateFinding]
     excerpts: list[dict]
@@ -278,8 +283,8 @@ def _default_l0_runner(
     return state_findings, infra_errors
 
 
-def _falsify_workers(total: int, falsifier=None) -> int:
-    """Pool size for the falsify loop.
+def _falsify_worker_limit(falsifier=None) -> int:
+    """Configured falsify worker ceiling, without a candidate-count cap.
 
     Serial (1) when the falsifier's backend is a CLI subprocess:
     llm_invoke keeps the running child in a module-global _active_proc
@@ -287,11 +292,13 @@ def _falsify_workers(total: int, falsifier=None) -> int:
     (the same reason build_l1_provider runs CLI passes one at a time,
     factories.py:329). API backends carry no such state.
 
-    Otherwise FORGE_FALSIFY_WORKERS, default 4, never more than the
-    number of candidates. Non-numeric or <1 values fall back to 1 so a
-    typo degrades to the old serial behaviour rather than crashing.
+    Otherwise FORGE_FALSIFY_WORKERS, default 4, capped at the speculative
+    pipeline's explicit worker ceiling. Non-numeric or <1 values fall back
+    to 1 so a typo degrades to the old serial behaviour rather than crashing.
     """
     import os
+
+    from .review_pipeline import MAX_SPECULATIVE_WORKERS
 
     backend = getattr(falsifier, "_backend", None)
     if backend is None or getattr(backend, "type", "cli") == "cli":
@@ -301,7 +308,16 @@ def _falsify_workers(total: int, falsifier=None) -> int:
         n = int(raw) if raw else 4
     except ValueError:
         n = 1
-    return max(1, min(n, max(total, 1)))
+    return min(MAX_SPECULATIVE_WORKERS, max(1, n))
+
+
+def _falsify_workers(total: int, falsifier=None) -> int:
+    """Pool size for the ordinary falsify loop, capped by candidate count.
+
+    The speculative pipeline has no candidate list yet when it is created,
+    so it uses ``_falsify_worker_limit`` directly instead of a sentinel total.
+    """
+    return max(1, min(_falsify_worker_limit(falsifier), max(total, 1)))
 
 
 class _FixpointResult(str, Enum):
@@ -660,6 +676,8 @@ def _tree_entry(root, tree: str, rel: str) -> tuple[int, bytes] | None:
     import subprocess
     from pathlib import Path
 
+    from .git import _git_subprocess_env
+
     root_path = Path(root)
     try:
         out = subprocess.run(
@@ -668,6 +686,7 @@ def _tree_entry(root, tree: str, rel: str) -> tuple[int, bytes] | None:
             capture_output=True,
             timeout=10,
             check=False,
+            env=_git_subprocess_env(),
         )
         rows = [row for row in out.stdout.split(b"\0") if row.strip()]
         if out.returncode != 0 or len(rows) != 1:
@@ -683,6 +702,7 @@ def _tree_entry(root, tree: str, rel: str) -> tuple[int, bytes] | None:
             capture_output=True,
             timeout=10,
             check=False,
+            env=_git_subprocess_env(),
         )
     except (OSError, ValueError, subprocess.TimeoutExpired):
         return None
@@ -696,6 +716,8 @@ def _tree_has_path(root, tree: str, rel: str) -> bool:
     import subprocess
     from pathlib import Path
 
+    from .git import _git_subprocess_env
+
     try:
         out = subprocess.run(
             ["git", "ls-tree", "-z", tree, "--", f":(literal){rel}"],
@@ -703,6 +725,7 @@ def _tree_has_path(root, tree: str, rel: str) -> bool:
             capture_output=True,
             timeout=10,
             check=False,
+            env=_git_subprocess_env(),
         )
     except (OSError, subprocess.TimeoutExpired):
         return True
@@ -1260,12 +1283,13 @@ class StateMachine:
             self._persist_state()
             progress.emit(admission_error)
             return Verdict.FAIL
-        if self.mode == Mode.LOCAL and (
-            self._state.l1_evidence_gaps or self._state.l1_evidence_record_incomplete
-        ):
+        if self._state.l1_evidence_gaps or self._state.l1_evidence_record_incomplete:
             # The current persisted gap format lacks the original response and
             # manifest needed to resume its settlement. A fresh provider result
             # must not silently replace that evidence or earn recovery credit.
+            # CI fresh-start still ignores ordinary prior findings, but an
+            # unresolved host evidence gap is carried here and refused in both
+            # modes rather than cleared by the next round.
             error = (
                 "host evidence gap recovery is unsupported; retain the original "
                 "state and receipts before starting a separate review"
@@ -1325,11 +1349,13 @@ class StateMachine:
     def _maybe_load_prior_state(self) -> None:
         """Load .code-forge/state.json if LOCAL mode; skip if CI (STATE-09).
 
-        CI mode never loads state.json, to avoid inheriting human-
-        DISMISSED findings into shared CI runs. LOCAL mode loads a
-        file only when its source_hash matches this review. A missing
-        or different hash is left on disk and the run starts empty
-        (CorruptedStateError still propagates per 02-01).
+        CI mode never loads state.json findings/dispositions, to avoid
+        inheriting human-DISMISSED findings into shared CI runs; only
+        unresolved host evidence gap fields are carried so a mode switch
+        cannot silently drop them. LOCAL mode loads a file only when its
+        source_hash matches this review. A missing or different hash is left
+        on disk and the run starts empty (CorruptedStateError still propagates
+        per 02-01).
 
         P7-1 (W2-9 for CI): a run first drops the State the previous run()
         on this instance used, so without a matching file (and always in CI)
@@ -1349,11 +1375,12 @@ class StateMachine:
                     "report the same findings; run LOCAL mode for "
                     "iterative multi-round review"
                 )
+                self._adopt_ci_prior_l1_evidence_gaps(state_path)
             return
         if state_path.exists():
             loaded = load_state(state_path)
             if loaded is not None:
-                if not loaded.source_hash or loaded.source_hash != self.source_hash:
+                if not self._prior_state_matches_source(loaded):
                     # state.json is per workspace, not per diff. Two
                     # reviews of different ranges in the same worktree
                     # land on this one file, so carrying findings,
@@ -1361,14 +1388,57 @@ class StateMachine:
                     # would assemble one diff's verdict out of another
                     # diff's evidence. A missing hash on either side
                     # cannot prove the file belongs here.
+                    prior, current = self._source_labels(loaded)
                     logging.getLogger("code_forge").warning(
                         "discarding prior state.json: it was written for diff %s, this review is %s",
-                        loaded.source_hash[:12] if loaded.source_hash else "none",
-                        self.source_hash[:12] if self.source_hash else "none",
+                        prior,
+                        current,
                     )
                     self._other_source_state = loaded
                     return
                 self._state = loaded
+
+    def _prior_state_matches_source(self, loaded) -> bool:
+        return bool(loaded.source_hash) and loaded.source_hash == self.source_hash
+
+    def _source_labels(self, loaded) -> tuple[str, str]:
+        return (
+            loaded.source_hash[:12] if loaded.source_hash else "none",
+            self.source_hash[:12] if self.source_hash else "none",
+        )
+
+    def _adopt_ci_prior_l1_evidence_gaps(self, state_path: Path) -> None:
+        """Carry only unresolved host-gap fields across a CI fresh start.
+
+        CI still ignores findings, dispositions and counters in state.json
+        (STATE-09). A prior LOCAL run may have left unresolved host evidence
+        gaps, though; silently dropping them would let a mode switch lose the
+        refusal record. Copy only those fields, and only when the saved state
+        belongs to this exact diff, so a different diff's gaps cannot be
+        reattached to this review.
+        """
+        if self._state.l1_evidence_gaps or self._state.l1_evidence_record_incomplete:
+            return
+        try:
+            loaded = load_state(state_path)
+        except Exception:  # noqa: BLE001 - CI ignores unreadable or old prior state (STATE-09)
+            return
+        if loaded is None:
+            return
+        if not loaded.l1_evidence_gaps and not loaded.l1_evidence_record_incomplete:
+            return
+        if not self._prior_state_matches_source(loaded):
+            prior, current = self._source_labels(loaded)
+            logging.getLogger("code_forge").warning(
+                "ignoring prior state.json host evidence gaps: it was written for diff %s, this review is %s",
+                prior,
+                current,
+            )
+            return
+        self._state.l1_evidence_gaps = loaded.l1_evidence_gaps
+        self._state.l1_evidence_record_incomplete = loaded.l1_evidence_record_incomplete
+        self._state.verdict = Verdict.FAIL
+        self._state.converged = False
 
     def _run_ci(self) -> Verdict:
         """CI: linear round; unresolved evidence cannot authorize PASS.
@@ -3175,16 +3245,18 @@ class StateMachine:
         binding = capture_admission()
         pipeline = None
         completed = False
+        review_started = False
         try:
             if binding is None:
                 return self._run_l1_phase_body(audit_round)
             binding.controller.begin_review()
+            review_started = True
             from .review_pipeline import make_pipeline, pipeline_context
 
             pipeline = make_pipeline(
                 self.l1_provider,
                 self.falsifier,
-                _falsify_workers(sys.maxsize, self.falsifier),
+                _falsify_worker_limit(self.falsifier),
                 self.invocation_audit,
             )
             with admission_lane("review"), pipeline_context(pipeline):
@@ -3192,7 +3264,7 @@ class StateMachine:
             completed = True
             return result
         except BaseException as primary:  # noqa: BLE001 - main-thread escaping identity
-            if binding is not None:
+            if binding is not None and review_started:
                 binding.controller.cancel()
             if audit_round is not None:
                 audit_round.note_escape(primary)
@@ -3220,89 +3292,14 @@ class StateMachine:
                 return self.l1_provider.call_with_audit(audit_round)
 
         observed = self._observe_phase("l1", operation)
-        context_blocked_ids: set[str] = set()
         if isinstance(observed, L1EvidenceBatch):
-            try:
-                validate_l1_evidence_gaps(observed.gaps)
-            except ValueError:
-                self._state.l1_evidence_record_incomplete = True
-                self._state.verdict = Verdict.FAIL
-                self._state.converged = False
-                self._state.infra_errors.append("invalid host evidence gap collection")
-                self._persist_state()
-                raise
-            self._state.l1_evidence_gaps = observed.gaps
             l1_candidates, l1_excerpts, usage, duration = observed[:4]
-            if observed.gaps:
-                # Checkpoint proof loss before any further work. Existing
-                # valid siblings remain in the ordinary candidate list.
-                self._state.converged = False
-                self._state.verdict = Verdict.PENDING
-            # A missing required context is different from an unbound slot.
-            # Keep the original candidate, but never dispatch it for a normal
-            # falsification result. Host records must match one candidate and
-            # one persisted gap each, so a sibling cannot inherit its status.
-            expected_context_gaps = {
-                gap for gap in observed.gaps if gap.reason == "required_context_incomplete"
-            }
-            blocked = observed.context_blocked
-
-            def reject_context_record(reason: str) -> None:
-                # Preserve the physical gap, never a disputed association.
-                self._state.l1_evidence_gaps = tuple(
-                    replace(gap, finding_id=None) for gap in observed.gaps
-                )
-                self._state.l1_evidence_record_incomplete = True
-                self._state.verdict = Verdict.FAIL
-                self._state.converged = False
-                if reason not in self._state.infra_errors:
-                    self._state.infra_errors.append(reason)
-                self._persist_state()
-                raise ValueError(reason)
-
-            if type(blocked) is not tuple or any(
-                type(item) is not ContextBlockedFinding
-                or type(item.finding_id) is not str
-                or not item.finding_id
-                or type(item.gap) is not L1EvidenceGap
-                for item in blocked
-            ):
-                reject_context_record("invalid host required-context record")
-            if (
-                len(blocked) != len(expected_context_gaps)
-                or {item.gap for item in blocked} != expected_context_gaps
-            ):
-                reject_context_record("unmatched host required-context gap")
-            if blocked and (
-                type(l1_candidates) is not list
-                or any(not isinstance(f, StateFinding) for f in l1_candidates)
-            ):
-                reject_context_record("invalid host candidate collection")
-            associations: dict[L1EvidenceGap, L1EvidenceGap] = {}
-            for item in blocked:
-                matches = [f for f in l1_candidates if f.id == item.finding_id]
-                if (
-                    item.finding_id in context_blocked_ids
-                    or item.gap.finding_id not in (None, item.finding_id)
-                    or len(matches) != 1
-                    or matches[0].source != "L1"
-                ):
-                    reject_context_record("unmatched host context-blocked candidate")
-                try:
-                    associations[item.gap] = replace(item.gap, finding_id=item.finding_id)
-                except ValueError:
-                    reject_context_record("invalid host context-blocked candidate identity")
-                context_blocked_ids.add(item.finding_id)
-                matches[0].disposition = Disposition.UNCERTAIN
-                matches[0].error = "host required context incomplete; falsifier not invoked"
-            if observed.gaps:
-                # Publish the complete validated association in the same
-                # checkpoint as the gap, before any sibling can be dispatched.
-                self._state.l1_evidence_gaps = tuple(associations.get(gap, gap) for gap in observed.gaps)
-                validate_l1_evidence_gaps(self._state.l1_evidence_gaps)
-                self._persist_state()
-        else:
+            context_blocked_ids = self._admit_l1_evidence_batch(observed)
+        elif type(observed) is tuple and len(observed) == 4:
             l1_candidates, l1_excerpts, usage, duration = observed
+            context_blocked_ids = set()
+        else:
+            raise TypeError("l1_provider must return a 4-tuple or L1EvidenceBatch")
         pass_usage = getattr(self.l1_provider, "pass_usage", None)
         self._round_pass_usage = None if pass_usage is None else [dict(row) for row in pass_usage]
         # Accumulate round-level token usage (H3: applied after round ends)
@@ -3323,10 +3320,13 @@ class StateMachine:
                 # candidate-prefix capability. Fail closed on a violation.
                 pipeline.fatal_observed()
                 raise RuntimeError("evidence-aware producer cannot use speculative prefix admission")
+        if pipeline is not None:
             pipeline.finish_acquisition()
         if binding is not None:
             binding.controller.finish_review()
-        use_pipeline = pipeline is not None and pipeline.prepare(l1_candidates)
+        use_pipeline = pipeline is not None and pipeline.prepare(
+            l1_candidates, context_blocked_ids=context_blocked_ids
+        )
         with admission_lane("falsify"):
             batch = adjudicate_candidates(
                 l1_candidates,
@@ -3344,6 +3344,94 @@ class StateMachine:
         self._check_falsify_can_still_converge(batch.infra_failures)
         self._check_evidence_can_still_converge(batch.evidence_incomplete)
         return (batch.findings, l1_excerpts)
+
+    def _reject_l1_context_record(self, observed: L1EvidenceBatch, reason: str) -> None:
+        # Preserve the physical gap, never a disputed association.
+        self._state.l1_evidence_gaps = tuple(replace(gap, finding_id=None) for gap in observed.gaps)
+        self._state.l1_evidence_record_incomplete = True
+        self._state.verdict = Verdict.FAIL
+        self._state.converged = False
+        if reason not in self._state.infra_errors:
+            self._state.infra_errors.append(reason)
+        self._persist_state()
+        raise ValueError(reason)
+
+    def _admit_l1_evidence_batch(self, observed: L1EvidenceBatch) -> set[str]:
+        """Validate a top-level evidence batch and publish its state checkpoint.
+
+        ``L1EvidenceBatch`` is the top-level ``l1_provider`` contract only.
+        Grouped sub-providers still return the legacy 4-tuple until factories
+        adopts the batch shape; a nested batch must not be silently unpacked.
+        """
+        try:
+            validate_l1_evidence_gaps(observed.gaps)
+        except ValueError:
+            self._state.l1_evidence_record_incomplete = True
+            self._state.verdict = Verdict.FAIL
+            self._state.converged = False
+            self._state.infra_errors.append("invalid host evidence gap collection")
+            self._persist_state()
+            raise
+        self._state.l1_evidence_gaps = observed.gaps
+        l1_candidates = observed.candidates
+        if observed.gaps:
+            # Checkpoint proof loss before any further work. Existing
+            # valid siblings remain in the ordinary candidate list.
+            self._state.converged = False
+            self._state.verdict = Verdict.PENDING
+        # A missing required context is different from an unbound slot.
+        # Keep the original candidate, but never dispatch it for a normal
+        # falsification result. Host records must match one candidate and
+        # one persisted gap each, so a sibling cannot inherit its status.
+        expected_context_gaps = {
+            gap for gap in observed.gaps if gap.reason == "required_context_incomplete"
+        }
+        blocked = observed.context_blocked
+        if type(blocked) is not tuple or any(
+            type(item) is not ContextBlockedFinding
+            or type(item.finding_id) is not str
+            or not item.finding_id
+            or type(item.gap) is not L1EvidenceGap
+            for item in blocked
+        ):
+            self._reject_l1_context_record(observed, "invalid host required-context record")
+        if (
+            len(blocked) != len(expected_context_gaps)
+            or {item.gap for item in blocked} != expected_context_gaps
+        ):
+            self._reject_l1_context_record(observed, "unmatched host required-context gap")
+        if blocked and (
+            type(l1_candidates) is not list
+            or any(not isinstance(f, StateFinding) for f in l1_candidates)
+        ):
+            self._reject_l1_context_record(observed, "invalid host candidate collection")
+        context_blocked_ids: set[str] = set()
+        associations: dict[L1EvidenceGap, L1EvidenceGap] = {}
+        for item in blocked:
+            matches = [f for f in l1_candidates if f.id == item.finding_id]
+            if (
+                item.finding_id in context_blocked_ids
+                or item.gap.finding_id not in (None, item.finding_id)
+                or len(matches) != 1
+                or matches[0].source != "L1"
+            ):
+                self._reject_l1_context_record(observed, "unmatched host context-blocked candidate")
+            try:
+                associations[item.gap] = replace(item.gap, finding_id=item.finding_id)
+            except ValueError:
+                self._reject_l1_context_record(
+                    observed, "invalid host context-blocked candidate identity"
+                )
+            context_blocked_ids.add(item.finding_id)
+            matches[0].disposition = Disposition.UNCERTAIN
+            matches[0].error = "host required context incomplete; falsifier not invoked"
+        if observed.gaps:
+            # Publish the complete validated association in the same
+            # checkpoint as the gap, before any sibling can be dispatched.
+            self._state.l1_evidence_gaps = tuple(associations.get(gap, gap) for gap in observed.gaps)
+            validate_l1_evidence_gaps(self._state.l1_evidence_gaps)
+            self._persist_state()
+        return context_blocked_ids
 
     def _check_evidence_can_still_converge(self, downgraded: list[str]) -> None:
         """Stop a run whose reviewers keep omitting bound finding evidence.
@@ -3607,6 +3695,8 @@ class StateMachine:
         if not gate.is_file():
             return None
 
+        from .git import _git_subprocess_env
+
         def git(*args):
             try:
                 return subprocess.run(
@@ -3615,6 +3705,7 @@ class StateMachine:
                     capture_output=True,
                     timeout=10,
                     check=False,
+                    env=_git_subprocess_env(keep_index=True),
                 ).returncode
             except (OSError, subprocess.TimeoutExpired):
                 return None
@@ -5360,6 +5451,8 @@ class StateMachine:
         self._rejection_written_outcomes = ()
         self._state.converged = False
         self._state.round = round_index
+        if self._state.l1_evidence_gaps or self._state.l1_evidence_record_incomplete:
+            raise RuntimeError("unresolved host evidence gaps cannot be discarded by a new round")
         self._state.l1_evidence_gaps = ()
         self._state.l1_evidence_record_incomplete = False
         self._mutation_timeout_emitted = set()
@@ -6033,6 +6126,8 @@ class StateMachine:
             return
 
         # FixvalCandidate: run the gate
+        from .gate_check import GateWithoutTestSection
+
         try:
             config = self._load_trusted_gate_config()
             test_cmd = config["test"]["command"]
@@ -6041,13 +6136,20 @@ class StateMachine:
             fixval_baseline_timeout = config["test"].get(
                 "timeout_seconds", mutation_config.DEFAULT_TEST_TIMEOUT
             )
-        except Exception as exc:  # noqa: BLE001
+        except (FileNotFoundError, GateWithoutTestSection) as exc:
             self._state.infra_errors.append(
                 f"FIXVAL: gate.yaml missing or test.command not configured: {exc}"
             )
             # Cannot run FIXVAL without test command -- proceed to PASS
             self._state.verdict = Verdict.PASS
             self._state.converged = True
+            self._write_ledger_rows()
+            self._persist_state()
+            return
+        except Exception as exc:  # noqa: BLE001
+            self._state.infra_errors.append(f"FIXVAL: gate.yaml configuration invalid: {exc}")
+            self._state.verdict = Verdict.FAIL
+            self._state.converged = False
             self._write_ledger_rows()
             self._persist_state()
             return

@@ -5,7 +5,7 @@
 from __future__ import annotations
 
 from collections import Counter
-from dataclasses import asdict
+from dataclasses import asdict, replace
 from pathlib import Path
 import re
 import threading
@@ -294,7 +294,8 @@ def test_fatal_group_never_publishes_early_verdict_or_dispatches_after_observati
             assert snap["entered_by_lane"]["falsify"] == 0
         else:
             assert 1 <= snap["entered_by_lane"]["falsify"] <= 3
-        assert not sm._state.findings and not sm._falsify_failed_findings
+        assert not sm._state.findings
+        assert not sm._falsify_failed_findings and not sm._falsify_protocol_findings
 
 
 def test_speculation_requires_explicit_protection_and_initial_floor(server, tmp_path):  # noqa: F811
@@ -355,6 +356,7 @@ def test_changed_falsifier_binding_fails_closed_without_replaying_raw_request(se
         assert ctl.snapshot()["speculation_aborted"]
         assert ctl.snapshot()["post_speculation_abort_entries"] == 0
         assert not sm._state.findings
+        assert not sm._falsify_failed_findings and not sm._falsify_protocol_findings
 
 
 @pytest.mark.parametrize("spec", [1, 3])
@@ -486,10 +488,13 @@ def test_early_retry_can_expire_waiting_for_barrier_without_deadline_reset(
                 falsify_timeout_s=1,
             )
             findings, _ = sm._run_l1_phase()
+            entered_before_cancel = ctl.snapshot()["entered"]
+            ctl.cancel()
             snap = ctl.snapshot()
             assert len(findings) == 1 and tail_returned.is_set()
             assert snap["entered_by_lane"] == {"review": 12, "falsify": 1 if early else 2}
             assert snap["reserved"] == snap["settled"] == len(wire)
+            assert snap["entered"] == entered_before_cancel
             assert snap["post_cancel_entries"] == 0
             if early:
                 assert len(f_calls) == 1
@@ -587,6 +592,8 @@ def test_unreserved_early_deadline_returns_to_ordered_barrier_queue(
             assert findings[0].error is None
             if early:
                 assert snap["deferred_before_reservation"] == 1
+            else:
+                assert snap["deferred_before_reservation"] == 0
             return (
                 Counter(wire),
                 [asdict(f) for f in findings],
@@ -653,7 +660,7 @@ def test_zero_reservation_deadline_is_not_replayed_after_round_expiry(server, tm
 
 
 def test_native_group_wrapper_without_plain_prefix_identity_keeps_barrier(server, tmp_path):  # noqa: F811
-    from code_forge.review_pipeline import current_pipeline, make_pipeline
+    from code_forge.review_pipeline import make_pipeline
 
     f_calls = []
 
@@ -670,11 +677,12 @@ def test_native_group_wrapper_without_plain_prefix_identity_keeps_barrier(server
         assert make_pipeline(provider, sm.falsifier, 1, None) is not None
 
         def wrapper(call):
-            assert current_pipeline() is None, "an unproven wrapper must not inherit prefix admission"
             return original(call)
 
         provider._body = wrapper
-        assert sm.l1_provider._ordered_group_backend is be
+        assert provider._ordered_group_backend is be
+        assert provider.ordered_group_backend is be
+        assert make_pipeline(provider, sm.falsifier, 1, None) is None
         findings, _ = sm._run_l1_phase()
         snap = ctl.snapshot()
         assert len(findings) == len(f_calls) == 4
@@ -713,4 +721,467 @@ def test_daily_falsification_does_not_speculate(server, tmp_path, monkeypatch): 
                 assert make_pipeline(sm.l1_provider, sm.falsifier, 1, None) is None
                 with pytest.raises(RuntimeError, match="configuration changed"):
                     pipeline._check_configuration()
+        assert not wire
+
+
+def _finding(key="blocked", *, source="L1"):
+    from code_forge.disposition import Disposition
+    from code_forge.state import StateFinding
+
+    return StateFinding(
+        id=f"l1-qodo-{key}",
+        fingerprint=key,
+        source=source,
+        disposition=Disposition.UNCERTAIN,
+        file="alpha.c",
+        line_range=[2, 2],
+        description=f"synthetic {key}",
+        excerpt="    return x + 1; }",
+    )
+
+
+def test_backend_params_headers_and_provider_body_changes_fail_closed(server, tmp_path):  # noqa: F811
+    from code_forge.review_pipeline import make_pipeline
+
+    with server(lambda *_: (200, VERDICT)) as (be, wire), review_send_admission(_limits()):
+        backend = replace(be, params={"gateway": "one"}, headers={"X-Fixture": "one"})
+        sm, _, _ = _workspace(tmp_path, backend)
+        pipeline = make_pipeline(sm.l1_provider, sm.falsifier, 1, None)
+        assert pipeline is not None
+        pipeline.start_groups(1)
+        pipeline._check_configuration()
+        sm.falsifier._backend.params["gateway"] = "two"
+        with pytest.raises(RuntimeError, match="configuration changed"):
+            pipeline._check_configuration()
+        sm.falsifier._backend.params["gateway"] = "one"
+        sm.falsifier._backend.headers["X-Fixture"] = "two"
+        with pytest.raises(RuntimeError, match="configuration changed"):
+            pipeline._check_configuration()
+        sm.falsifier._backend.headers["X-Fixture"] = "one"
+        provider = sm.l1_provider
+        original = provider._body
+
+        def wrapper(call):
+            return original(call)
+
+        provider._body = wrapper
+        with pytest.raises(RuntimeError, match="provider body changed"):
+            pipeline._check_configuration()
+        with pytest.raises(RuntimeError, match="provider body changed"):
+            pipeline.prepare([], context_blocked_ids=frozenset())
+        with pytest.raises(RuntimeError, match="provider body changed"):
+            pipeline.fold_group(1, [])
+        assert not wire
+        pipeline.close(aborted=True)
+
+
+def test_pipeline_context_blocked_candidates_are_not_submitted_or_replayed(server, tmp_path):  # noqa: F811
+    from code_forge.review_pipeline import make_pipeline
+
+    with server(lambda *_: (200, VERDICT)) as (be, wire), review_send_admission(_limits()):
+        sm, _, _ = _workspace(tmp_path, be)
+        pipeline = make_pipeline(sm.l1_provider, sm.falsifier, 1, None)
+        assert pipeline is not None
+        blocked = _finding("blocked")
+        pipeline.start_groups(1)
+        pipeline.fold_group(1, [blocked], context_blocked_ids={blocked.id})
+        assert not pipeline._jobs
+        assert pipeline.prepare([blocked], context_blocked_ids={blocked.id}) is False
+        assert not pipeline._jobs and not wire
+        pipeline.close(aborted=False)
+
+
+def test_configuration_less_falsifier_snapshot_tracks_all_fields():
+    from types import SimpleNamespace
+
+    from code_forge.review_pipeline import SpeculativePipeline
+
+    fake = SimpleNamespace(
+        _backend=None,
+        _diff_text="one",
+        _context_rows=[],
+        _falsify_timeout_s=1,
+        _falsify_idle_timeout_s=2,
+        _observer=None,
+        _local_fixture_context=None,
+        _strict_single_reply=False,
+        _patch_boundaries={},
+    )
+    before = SpeculativePipeline._configuration(fake)
+    fake._diff_text = "two"
+    assert SpeculativePipeline._configuration(fake) != before
+    clone = SpeculativePipeline._clone_falsifier(fake)
+    assert clone.configuration()["diff_text"] == "two"
+    assert clone.configuration()["falsify_timeout_s"] == 1
+
+
+def test_pipeline_blocked_pending_candidate_is_filtered_before_replenish(server, tmp_path):  # noqa: F811
+    from code_forge.review_pipeline import make_pipeline
+
+    with server(lambda *_: (200, VERDICT)) as (be, wire), review_send_admission(_limits()):
+        sm, _, _ = _workspace(tmp_path, be)
+        pipeline = make_pipeline(sm.l1_provider, sm.falsifier, 2, None)
+        assert pipeline is not None
+        first = _finding("first")
+        second = _finding("second")
+        submitted = []
+        pipeline.start_groups(1)
+        pipeline._pending = [first, second]
+        pipeline._context_blocked_ids = frozenset({second.id})
+        pipeline._submit = lambda finding, *, early: submitted.append(finding.id)
+        pipeline._replenish()
+        assert submitted == [first.id]
+        assert not wire
+        pipeline.close(aborted=True)
+
+
+def test_pipeline_worker_refuses_context_blocked_job_before_send(server, tmp_path):  # noqa: F811
+    from code_forge.review_pipeline import make_pipeline
+
+    with server(lambda *_: (200, VERDICT)) as (be, wire), review_send_admission(_limits()):
+        sm, _, _ = _workspace(tmp_path, be)
+        pipeline = make_pipeline(sm.l1_provider, sm.falsifier, 1, None)
+        assert pipeline is not None
+        blocked = _finding("blocked-worker")
+        calls = []
+        pipeline._raw_falsifier.falsify = lambda finding: calls.append(finding.id)
+        pipeline.start_groups(1)
+        pipeline._context_blocked_ids = frozenset({blocked.id})
+        job = pipeline._submit(blocked, early=True)
+        with pytest.raises(RuntimeError, match="context-blocked candidate cannot be sent"):
+            job.future.result(timeout=5)
+        assert calls == []
+        assert not wire
+        pipeline.close(aborted=True)
+
+
+def test_pipeline_blocked_deferred_attempt_is_not_resent(server, tmp_path):  # noqa: F811
+    from code_forge.review_pipeline import make_pipeline
+    from code_forge.review_send_admission import mark_review_speculation_deferred
+
+    with server(lambda *_: (200, VERDICT)) as (be, wire), review_send_admission(_limits()):
+        sm, _, _ = _workspace(tmp_path, be)
+        pipeline = make_pipeline(sm.l1_provider, sm.falsifier, 1, None)
+        assert pipeline is not None
+        blocked = _finding("blocked")
+
+        def deferred(_finding):
+            raise mark_review_speculation_deferred(
+                invoke.LLMInvokeError("fixture deferred", retryable=False)
+            )
+
+        pipeline._raw_falsifier.falsify = deferred
+        pipeline.start_groups(2)
+        pipeline.fold_group(1, [blocked])
+        job = pipeline._jobs[id(blocked)]
+        with pytest.raises(invoke.LLMInvokeError):
+            job.future.result(timeout=5)
+        assert job.task is not None and job.task.reserved == 0
+        assert pipeline.prepare([blocked], context_blocked_ids={blocked.id}) is True
+        assert pipeline._jobs[id(blocked)] is job
+        assert not wire
+        pipeline.close(aborted=False)
+
+
+def test_pipeline_blocked_candidate_with_reserved_send_fails_closed(server, tmp_path):  # noqa: F811
+    from code_forge.disposition import Disposition
+    from code_forge.review_pipeline import make_pipeline
+
+    with server(lambda *_: (200, VERDICT)) as (be, wire), review_send_admission(_limits()):
+        sm, _, _ = _workspace(tmp_path, be)
+        pipeline = make_pipeline(sm.l1_provider, sm.falsifier, 1, None)
+        assert pipeline is not None
+        blocked = _finding("blocked")
+        pipeline._raw_falsifier.falsify = lambda _finding: Disposition.DISMISSED
+        pipeline.start_groups(2)
+        pipeline.fold_group(1, [blocked])
+        job = pipeline._jobs[id(blocked)]
+        job.future.result(timeout=5)
+        assert job.task is not None
+        job.task.reserved = 1
+        with pytest.raises(RuntimeError, match="context-blocked candidate already reserved"):
+            pipeline.prepare([blocked], context_blocked_ids={blocked.id})
+        assert not wire
+        pipeline.close(aborted=True)
+
+
+@pytest.mark.parametrize("fatal_type", [MemoryError, KeyboardInterrupt])
+def test_early_worker_fatal_exception_fences_speculation(server, tmp_path, monkeypatch, fatal_type):  # noqa: F811
+    fatal = fatal_type("fixture worker fatal")
+    started = threading.Event()
+    original_falsify = RealFalsifier.falsify
+
+    def fatal_falsify(self, finding, *, host_audit=None):
+        binding = capture_admission()
+        if binding is not None and binding.task is not None:
+            started.set()
+            raise fatal
+        return original_falsify(self, finding, host_audit=host_audit)
+
+    monkeypatch.setattr(RealFalsifier, "falsify", fatal_falsify)
+
+    def respond(prompt, _):
+        if _is_falsify(prompt):
+            return 200, VERDICT
+        if _group(prompt) == 3:
+            assert started.wait(5)
+            wait_for(lambda: ctl.snapshot()["speculation_aborted"])
+        return 200, _response(prompt, files, lines)
+
+    with server(respond) as (be, wire), review_send_admission(_limits()) as ctl:
+        sm, files, lines = _workspace(tmp_path, be)
+        with pytest.raises(fatal_type) as exc:
+            sm._run_l1_phase()
+        assert exc.value is fatal
+        wait_for(
+            lambda: ctl.snapshot()["active"] == 0 and not any(ctl.snapshot()["waiting_by_lane"].values())
+        )
+        snap = ctl.snapshot()
+        assert snap["cancelled"] and snap["speculation_aborted"]
+        assert snap["post_cancel_entries"] == snap["post_speculation_abort_entries"] == 0
+        assert snap["entered_by_lane"] == {"review": 12, "falsify": 0}
+        assert snap["reserved"] == snap["settled"] == len(wire) == 12
+
+
+def test_pipeline_close_aborted_cancels_controller(server, tmp_path):  # noqa: F811
+    from code_forge.review_pipeline import make_pipeline
+
+    with server(lambda *_: (200, VERDICT)) as (be, wire), review_send_admission(_limits()) as ctl:
+        sm, _, _ = _workspace(tmp_path, be)
+        pipeline = make_pipeline(sm.l1_provider, sm.falsifier, 1, None)
+        assert pipeline is not None
+        pipeline.close(aborted=True)
+        assert pipeline._closed is True
+        assert ctl.snapshot()["cancelled"] is True
+        assert not wire
+
+
+def test_finish_acquisition_and_prepare_are_idempotent(server, tmp_path):  # noqa: F811
+    from code_forge.review_pipeline import make_pipeline
+
+    with server(lambda *_: (200, VERDICT)) as (be, wire), review_send_admission(_limits()):
+        sm, _, _ = _workspace(tmp_path, be)
+        pipeline = make_pipeline(sm.l1_provider, sm.falsifier, 1, None)
+        assert pipeline is not None
+        pipeline.finish_acquisition()
+        pipeline.finish_acquisition()
+        assert pipeline.prepare([]) is False
+        assert pipeline.prepare([]) is False
+        error = RuntimeError("refill fixture")
+        pipeline._refill_failure = error
+        for _ in range(2):
+            with pytest.raises(RuntimeError) as exc:
+                pipeline.finish_acquisition()
+            assert exc.value is error
+        assert not wire
+        pipeline.close(aborted=False)
+
+
+def test_speculative_pipeline_rejects_invalid_worker_counts(server, tmp_path):  # noqa: F811
+    from code_forge.review_pipeline import SpeculativePipeline
+
+    with server(lambda *_: (200, VERDICT)) as (be, wire), review_send_admission(_limits()) as ctl:
+        sm, _, _ = _workspace(tmp_path, be)
+        for workers in (0, -1, True, 1.5, 10**9):
+            with pytest.raises(ValueError, match="positive bounded integer"):
+                SpeculativePipeline(ctl, sm.falsifier, workers, sm.l1_provider)
+        pipeline = SpeculativePipeline(ctl, sm.falsifier, 1, sm.l1_provider)
+        pipeline.close(aborted=True)
+        assert not wire
+
+
+def test_l1_passes_per_group_constant_drives_group_accounting(server, tmp_path):  # noqa: F811
+    from code_forge.review_pipeline import L1_PASSES_PER_GROUP, make_pipeline
+    from code_forge.state import _PASS_NAMES
+
+    assert L1_PASSES_PER_GROUP == len(_PASS_NAMES) == 3
+    with server(lambda *_: (200, VERDICT)) as (be, wire), review_send_admission(_limits()) as ctl:
+        sm, _, _ = _workspace(tmp_path, be)
+        pipeline = make_pipeline(sm.l1_provider, sm.falsifier, 1, None)
+        assert pipeline is not None
+        pipeline.start_groups(2)
+        assert ctl._review_remaining == 2 * L1_PASSES_PER_GROUP
+        pipeline.close(aborted=True)
+        assert not wire
+
+
+def test_l1_call_ordered_group_capability_properties(server, tmp_path):  # noqa: F811
+    with server(lambda *_: (200, VERDICT)) as (be, wire), review_send_admission(_limits()):
+        sm, _, _ = _workspace(tmp_path, be)
+        provider = sm.l1_provider
+        assert provider.ordered_group_backend is be
+        assert provider.ordered_group_plain_prefix_body is provider._body
+        assert provider._ordered_group_backend is be
+        assert provider._ordered_group_plain_prefix_body is provider._body
+        with pytest.raises(AttributeError):
+            provider.ordered_group_backend = None
+        assert not wire
+
+
+def test_make_pipeline_rejects_ineligible_inputs(tmp_path):
+    from code_forge.backend import BackendConfig
+    from code_forge.review_pipeline import make_pipeline
+
+    be = BackendConfig(
+        "fixture",
+        "api",
+        "model",
+        format="openai",
+        base_url="http://127.0.0.1:9/v1",
+        api_key_env="FIXTURE_KEY",
+        max_tokens=128,
+    )
+    with review_send_admission(_limits()):
+        sm, _, _ = _workspace(tmp_path, be)
+        provider, falsifier = sm.l1_provider, sm.falsifier
+        assert make_pipeline(lambda: None, falsifier, 1, None) is None
+        assert make_pipeline(provider, object(), 1, None) is None
+        assert make_pipeline(provider, falsifier, 1, object()) is None
+        assert (
+            make_pipeline(
+                provider, RealFalsifier(backend=be, diff_text="", observer=lambda *_: None), 1, None
+            )
+            is None
+        )
+        assert (
+            make_pipeline(
+                provider,
+                RealFalsifier(backend=be, diff_text="", local_fixture_context=object()),
+                1,
+                None,
+            )
+            is None
+        )
+        assert (
+            make_pipeline(
+                provider,
+                RealFalsifier(backend=be, diff_text="", strict_single_reply=True),
+                1,
+                None,
+            )
+            is None
+        )
+        assert (
+            make_pipeline(
+                provider,
+                RealFalsifier(backend=be, diff_text="", patch_boundaries={"alpha.c": "part"}),
+                1,
+                None,
+            )
+            is None
+        )
+        assert make_pipeline(provider, RealFalsifier(backend=None, diff_text=""), 1, None) is None
+        assert (
+            make_pipeline(
+                provider,
+                RealFalsifier(backend=BackendConfig("cli", "cli", "model"), diff_text=""),
+                1,
+                None,
+            )
+            is None
+        )
+        assert (
+            make_pipeline(
+                provider,
+                RealFalsifier(backend=replace(be, format="anthropic"), diff_text=""),
+                1,
+                None,
+            )
+            is None
+        )
+        original_backend = provider._ordered_group_backend
+        for review_backend in (
+            None,
+            BackendConfig("cli", "cli", "model"),
+            replace(be, format="anthropic"),
+        ):
+            provider._ordered_group_backend = review_backend
+            assert make_pipeline(provider, falsifier, 1, None) is None
+        provider._ordered_group_backend = original_backend
+        original_body = provider._body
+
+        def wrapper(call):
+            return original_body(call)
+
+        provider._body = wrapper
+        assert make_pipeline(provider, falsifier, 1, None) is None
+        provider._body = original_body
+        assert make_pipeline(provider, falsifier, 1, None) is not None
+    assert make_pipeline(provider, falsifier, 1, None) is None
+    with review_send_admission(_limits(early=False)):
+        assert make_pipeline(provider, falsifier, 1, None) is None
+
+
+@pytest.mark.parametrize("fatal_type", [KeyboardInterrupt, SystemExit])
+def test_group_base_exception_fences_and_cleans_up(server, tmp_path, monkeypatch, fatal_type):  # noqa: F811
+    first = threading.Event()
+    fatal = fatal_type("fixture group fatal")
+    native = factories.build_l1_provider
+
+    def wrap(*args, **kwargs):
+        result = native(*args, **kwargs)
+        if kwargs.get("split_context") == "pipeline-fixture:g3":
+            body = result._body
+
+            def fail(call):
+                body(call)
+                raise fatal
+
+            result._body = fail
+        return result
+
+    monkeypatch.setattr(factories, "build_l1_provider", wrap)
+
+    def respond(prompt, _):
+        if _is_falsify(prompt):
+            first.set()
+            return 200, VERDICT
+        if _group(prompt) == 3:
+            assert first.wait(5)
+        return 200, _response(prompt, files, lines)
+
+    with server(respond) as (be, wire), review_send_admission(_limits()) as ctl:
+        sm, files, lines = _workspace(tmp_path, be)
+        with pytest.raises(fatal_type) as exc:
+            sm._run_l1_phase()
+        assert exc.value is fatal
+        wait_for(
+            lambda: ctl.snapshot()["active"] == 0 and not any(ctl.snapshot()["waiting_by_lane"].values())
+        )
+        snap = ctl.snapshot()
+        assert snap["cancelled"] and snap["speculation_aborted"]
+        assert snap["post_cancel_entries"] == snap["post_speculation_abort_entries"] == 0
+        assert snap["reserved"] == snap["settled"] == len(wire)
+        assert snap["entered_by_lane"]["review"] == 12
+        assert not sm._falsify_failed_findings and not sm._falsify_protocol_findings
+
+
+def test_pipeline_invariants_and_identity_failures(server, tmp_path):  # noqa: F811
+    from code_forge.disposition import Disposition
+    from code_forge.review_pipeline import make_pipeline
+
+    with server(lambda *_: (200, VERDICT)) as (be, wire), review_send_admission(_limits()):
+        sm, _, _ = _workspace(tmp_path, be)
+        pipeline = make_pipeline(sm.l1_provider, sm.falsifier, 1, None)
+        assert pipeline is not None
+        pipeline.start_groups(2)
+        with pytest.raises(RuntimeError, match="already started"):
+            pipeline.start_groups(2)
+        with pytest.raises(RuntimeError, match="non-prefix"):
+            pipeline.fold_group(2, [])
+        with pytest.raises(RuntimeError, match="non-prefix"):
+            pipeline.fold_group(0, [])
+        finding = _finding("one")
+        pipeline._raw_falsifier.falsify = lambda _finding: Disposition.DISMISSED
+        pipeline.fold_group(1, [finding])
+        job = pipeline._jobs[id(finding)]
+        job.future.result(timeout=5)
+        finding.description = "changed after speculative request"
+        with pytest.raises(RuntimeError, match="identity changed before barrier"):
+            pipeline.prepare([finding])
+        with pytest.raises(RuntimeError, match="identity changed before consumption"):
+            pipeline.verdict(finding)
+        pipeline.close(aborted=False)
+        with pytest.raises(RuntimeError, match="pipeline is closed"):
+            pipeline._submit(_finding("closed"), early=False)
         assert not wire

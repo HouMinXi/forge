@@ -109,6 +109,72 @@ def validate_l1_evidence_gaps(gaps: tuple[L1EvidenceGap, ...]) -> None:
         raise ValueError("duplicate host context-blocked finding identity")
 
 
+HOST_EVIDENCE_GAPS_ABSENT = object()
+
+
+@dataclass(frozen=True, slots=True)
+class HostEvidenceValidation:
+    """Shared result of host evidence gap/marker validation."""
+
+    marker_invalid: bool
+    marker_active: bool
+    gaps_malformed: bool
+    gaps_nonempty: bool
+    gaps_missing_source: bool
+    marker_missing_source: bool
+    gaps_attest_pass: bool
+    marker_attest_pass: bool
+
+
+def validate_host_evidence_record(
+    source_hash: object,
+    gaps: object,
+    marker: object,
+    *,
+    converged: bool = False,
+    verdict: Verdict | None = None,
+) -> HostEvidenceValidation:
+    """Validate persisted host evidence gaps and completeness marker once.
+
+    `gaps` is the persisted gap collection or HOST_EVIDENCE_GAPS_ABSENT when
+    the field is absent. State load/save and raw verify share these rules so
+    source identity and PASS-attestation checks cannot drift.
+    """
+    valid_source = valid_evidence_gap_source(source_hash)
+    gaps_present = gaps is not HOST_EVIDENCE_GAPS_ABSENT
+    gaps_malformed = gaps_present and type(gaps) not in (list, tuple)
+    gaps_nonempty = gaps_present and not gaps_malformed and bool(gaps)
+    gaps_requires_source = gaps_malformed or gaps_nonempty
+    marker_invalid = type(marker) is not bool
+    marker_active = marker_invalid or marker is True
+    attest_pass = converged or verdict is Verdict.PASS
+    return HostEvidenceValidation(
+        marker_invalid=marker_invalid,
+        marker_active=marker_active,
+        gaps_malformed=gaps_malformed,
+        gaps_nonempty=gaps_nonempty,
+        gaps_missing_source=gaps_requires_source and not valid_source,
+        marker_missing_source=marker_active and not valid_source,
+        gaps_attest_pass=gaps_requires_source and attest_pass,
+        marker_attest_pass=marker_active and attest_pass,
+    )
+
+
+def _raise_host_evidence_violations(validation: HostEvidenceValidation) -> None:
+    if validation.gaps_missing_source:
+        raise CorruptedStateError("host evidence gaps lack valid source identity")
+    if validation.gaps_attest_pass:
+        raise CorruptedStateError("unresolved host evidence cannot attest PASS")
+    if validation.marker_invalid:
+        raise CorruptedStateError("invalid host evidence record completeness marker")
+    if validation.marker_missing_source:
+        raise CorruptedStateError("host evidence record lacks valid source identity")
+    if validation.marker_attest_pass:
+        raise CorruptedStateError("incomplete host evidence record cannot attest PASS")
+    if validation.gaps_malformed:
+        raise CorruptedStateError("malformed host evidence gaps")
+
+
 class PassOutcome(str, Enum):
     """Per-pass outcome derived from INFRA findings.
 
@@ -1018,21 +1084,18 @@ def load_state_snapshot(path: Path, *, expected_sha256: str | None = None) -> tu
             validate_l1_evidence_gaps(state.l1_evidence_gaps)
         except (TypeError, ValueError) as exc:
             raise CorruptedStateError("invalid persisted host evidence gaps") from exc
-        if state.l1_evidence_gaps:
-            if not valid_evidence_gap_source(state.source_hash):
-                raise CorruptedStateError("host evidence gaps lack valid source identity")
-            if state.converged or state.verdict is Verdict.PASS:
-                raise CorruptedStateError("unresolved host evidence cannot attest PASS")
 
     marker = data.get("l1_evidence_record_incomplete", False)
-    if type(marker) is not bool:
-        raise CorruptedStateError("invalid host evidence record completeness marker")
+    _raise_host_evidence_violations(
+        validate_host_evidence_record(
+            state.source_hash,
+            state.l1_evidence_gaps,
+            marker,
+            converged=state.converged,
+            verdict=state.verdict,
+        )
+    )
     state.l1_evidence_record_incomplete = marker
-    if marker:
-        if not valid_evidence_gap_source(state.source_hash):
-            raise CorruptedStateError("host evidence record lacks valid source identity")
-        if state.converged or state.verdict is Verdict.PASS:
-            raise CorruptedStateError("incomplete host evidence record cannot attest PASS")
 
     # 08-02 additions: backward-compat defaults for pre-08-02 state.json.
     cost_data = data.get("cost", {})
@@ -1155,11 +1218,17 @@ def save_state(state: State, path: Path, *, capture_sha256: bool = False) -> str
     }
     path.parent.mkdir(parents=True, exist_ok=True, mode=0o755)
     validate_l1_evidence_gaps(state.l1_evidence_gaps)
+    marker = state.l1_evidence_record_incomplete
+    _raise_host_evidence_violations(
+        validate_host_evidence_record(
+            state.source_hash,
+            state.l1_evidence_gaps,
+            marker,
+            converged=state.converged,
+            verdict=state.verdict,
+        )
+    )
     if state.l1_evidence_gaps:
-        if not valid_evidence_gap_source(state.source_hash):
-            raise CorruptedStateError("host evidence gaps lack valid source identity")
-        if state.converged or state.verdict is Verdict.PASS:
-            raise CorruptedStateError("unresolved host evidence cannot attest PASS")
         records = []
         for gap in state.l1_evidence_gaps:
             record = asdict(gap)
@@ -1167,14 +1236,7 @@ def save_state(state: State, path: Path, *, capture_sha256: bool = False) -> str
                 record.pop("finding_id")
             records.append(record)
         data["l1_evidence_gaps"] = records
-    marker = state.l1_evidence_record_incomplete
-    if type(marker) is not bool:
-        raise CorruptedStateError("invalid host evidence record completeness marker")
     if marker:
-        if not valid_evidence_gap_source(state.source_hash):
-            raise CorruptedStateError("host evidence record lacks valid source identity")
-        if state.converged or state.verdict is Verdict.PASS:
-            raise CorruptedStateError("incomplete host evidence record cannot attest PASS")
         data["l1_evidence_record_incomplete"] = True
     if state.earned_clean_window is not None or state._earned_window_present:
         data["earned_clean_window"] = state.earned_clean_window

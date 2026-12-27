@@ -6,7 +6,9 @@ verify each L1 candidate.  Maps the verdict to a Disposition value.
 
 from __future__ import annotations
 
+import math
 from collections.abc import Callable, Mapping
+from copy import deepcopy
 from dataclasses import dataclass, replace
 from io import StringIO
 from threading import Lock
@@ -20,7 +22,16 @@ from .disposition import Disposition
 from .falsify import Falsifier, validate_falsify_timeout_seconds
 from .falsify_api_shape import asserts_external_api_shape
 from .falsify_receipt import check_receipt
-from .llm_invoke import FalsifyProtocolError, ReplyKeys, llm_invoke
+from .llm_invoke import (
+    AuditPersistenceError,
+    FalsifyProtocolError,
+    InvocationCancelledError,
+    LLMInvokeError,
+    ReplyKeys,
+    SendDeadlineError,
+    llm_invoke,
+    loads_reply_json,
+)
 from .state import StateFinding
 
 if TYPE_CHECKING:
@@ -290,6 +301,28 @@ class FalsificationObservation:
     disposition: Disposition
 
 
+def _parse_local_fixture_reply(text: object) -> object:
+    """Parse one fixed local fixture reply with strict reply-JSON rules."""
+    if not isinstance(text, str):
+        raise FalsifyProtocolError("invalid explicit local fixture verdict", raw=None)
+    try:
+        response = loads_reply_json(text)
+    except ValueError as exc:
+        raise FalsifyProtocolError("invalid explicit local fixture verdict", raw=None) from exc
+    # loads_reply_json bounds nesting and refuses duplicate keys. Reject the
+    # non-finite constants Python's json module accepts by default.
+    pending = [response]
+    while pending:
+        item = pending.pop()
+        if isinstance(item, float) and not math.isfinite(item):
+            raise FalsifyProtocolError("invalid explicit local fixture verdict", raw=None)
+        if isinstance(item, dict):
+            pending.extend(item.values())
+        elif isinstance(item, list):
+            pending.extend(item)
+    return response
+
+
 class RealFalsifier(Falsifier):
     def __init__(
         self,
@@ -338,6 +371,38 @@ class RealFalsifier(Falsifier):
         # source, anchor, rendered prompt or verdict is shared.
         self._changed_file_context = (
             _ChangedFileContext(diff_text) if type(diff_text) is str and diff_text else None
+        )
+
+    def configuration(self) -> dict:
+        """Return a named snapshot of the configuration that defines this falsifier.
+
+        Speculative callers compare snapshots to detect configuration changes
+        and clone the same settings without reaching into private fields.
+        """
+        return {
+            "backend": self._backend,
+            "diff_text": self._diff_text,
+            "context_rows": tuple(self._context_rows),
+            "falsify_timeout_s": self._falsify_timeout_s,
+            "falsify_idle_timeout_s": self._falsify_idle_timeout_s,
+            "observer": self._observer,
+            "local_fixture_context": self._local_fixture_context,
+            "strict_single_reply": self._strict_single_reply,
+            "patch_boundaries": dict(self._patch_boundaries),
+        }
+
+    def clone(self) -> RealFalsifier:
+        """Return a fresh falsifier carrying an isolated copy of the configuration."""
+        return RealFalsifier(
+            backend=deepcopy(self._backend),
+            diff_text=self._diff_text,
+            context_rows=deepcopy(self._context_rows),
+            observer=self._observer,
+            falsify_timeout_s=self._falsify_timeout_s,
+            falsify_idle_timeout_s=self._falsify_idle_timeout_s,
+            local_fixture_context=self._local_fixture_context,
+            strict_single_reply=self._strict_single_reply,
+            patch_boundaries=deepcopy(self._patch_boundaries),
         )
 
     def _effective_backend(self) -> Optional[BackendConfig]:
@@ -437,10 +502,7 @@ class RealFalsifier(Falsifier):
         else:
             # The explicit context path is confined to a local, fixed-reply
             # test. It never resolves credentials or enters model routing.
-            import json
-
             from .llm_invoke import _invoke_openai
-            from .numbered_response import _reject_constant, _unique_object
             from .visible_evidence import LocalReviewContext, VisibilityError
 
             if (
@@ -466,18 +528,26 @@ class RealFalsifier(Falsifier):
                     "explicit local required context incomplete", raw=None
                 ) from exc
             # Use the same physical send scope without entering model routing.
-            text, _ = _invoke_openai(
-                prepared,
-                effective_be,
-                "fixture-not-a-secret",
-                min(5, self._falsify_timeout_s or 5),
-            )
             try:
-                response = json.loads(
-                    text, object_pairs_hook=_unique_object, parse_constant=_reject_constant
+                text, _ = _invoke_openai(
+                    prepared,
+                    effective_be,
+                    "fixture-not-a-secret",
+                    min(5, self._falsify_timeout_s or 5),
                 )
-            except (ValueError, RecursionError) as exc:
-                raise FalsifyProtocolError("invalid explicit local fixture verdict", raw=None) from exc
+            except TimeoutError as exc:
+                raise FalsifyProtocolError(
+                    "explicit local fixture transport timed out", raw=None
+                ) from exc
+            except FalsifyProtocolError:
+                raise
+            except (InvocationCancelledError, SendDeadlineError, AuditPersistenceError):
+                raise
+            except LLMInvokeError as exc:
+                if getattr(exc, "kind", None) == "send_budget":
+                    raise
+                raise FalsifyProtocolError("explicit local fixture transport failed", raw=None) from exc
+            response = _parse_local_fixture_reply(text)
 
         return self._decision(finding, response)
 

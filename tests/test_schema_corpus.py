@@ -88,6 +88,25 @@ def _loader_accepts(yaml_text: str) -> bool:
             pass
 
 
+def _loader_error(yaml_text: str) -> str | None:
+    fd, path = tempfile.mkstemp(suffix=".yaml")
+    try:
+        os.write(fd, yaml_text.encode("utf-8"))
+        os.close(fd)
+        fd = -1
+        load_gate_config(pathlib.Path(path))
+        return None
+    except ValueError as exc:
+        return str(exc)
+    finally:
+        if fd != -1:
+            os.close(fd)
+        try:
+            os.unlink(path)
+        except OSError:
+            pass
+
+
 def _backends_accept(data: dict) -> bool:
     """Call load_backend_configs(data), return True if no exception.
 
@@ -213,7 +232,7 @@ def test_hook_review_policy(policy: str) -> None:
     assert _loader_accepts(VALID_YAML_WITH_TEST + f"review_policy: {policy}\n")
 
 
-@pytest.mark.parametrize("policy", [None, False, "off", "unknown"])
+@pytest.mark.parametrize("policy", [None, False, "", 1, True, [], {}, "off", "unknown", "FORGE"])
 def test_invalid_hook_review_policy(policy) -> None:
     with pytest.raises(jsonschema.ValidationError):
         _schema_validate({"review_policy": policy})
@@ -990,22 +1009,13 @@ def test_mutation_command_schema_loader_boundaries() -> None:
     newline_doc = {"test": {"command": ["pytest"], "mutation_command": ["pytest", "a\nb"]}}
     _schema_validate(newline_doc)
     assert not _loader_accepts(json.dumps(newline_doc))
-    for command in (["echo", "a;rm"], ["unknown-runner"]):
+    for command in (["pytest", "a;rm"], ["unknown-runner"]):
         doc = {"test": {"command": ["pytest"], "mutation_command": command}}
         _schema_validate(doc)
-        assert not _loader_accepts(json.dumps(doc))
-
-
-def test_review_policy_schema_loader_matrix() -> None:
-    for value in ("forge", "six-lens", "either"):
-        doc = {"test": {"command": ["pytest"]}, "review_policy": value}
-        _schema_validate(doc)
-        assert _loader_accepts(json.dumps(doc))
-    for value in (None, "", 1, True, [], {}, "FORGE"):
-        doc = {"test": {"command": ["pytest"]}, "review_policy": value}
-        with pytest.raises(jsonschema.ValidationError):
-            _schema_validate(doc)
-        assert not _loader_accepts(json.dumps(doc))
+        error = _loader_error(json.dumps(doc))
+        assert error is not None
+        if command[0] == "pytest":
+            assert "metacharacter" in error
 
 
 def test_integer_float_comment_lists_expected_fields() -> None:

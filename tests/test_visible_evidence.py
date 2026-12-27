@@ -7,7 +7,12 @@ from dataclasses import replace
 import pytest
 
 from code_forge.frozen_source import FrozenText, SourceSpan
-from code_forge.visible_evidence import RegisteredEvidence, VisibilityError, verify_body
+from code_forge.visible_evidence import (
+    LocalReviewContext,
+    RegisteredEvidence,
+    VisibilityError,
+    verify_body,
+)
 
 
 def registration():
@@ -96,3 +101,79 @@ def test_duplicates_and_stale_ref_rejected():
         verify_body(body, "r1", (entry, entry), body_limit=8192)
     with pytest.raises(VisibilityError, match="namespace"):
         check(body, replace(entry, ref="old:a"))
+
+
+def local_source(path, text, *, tree_oid="tree"):
+    raw = text.encode()
+    span = SourceSpan("fixture", tree_oid, "blob", path, 1, 1, hashlib.sha256(raw).hexdigest())
+    return FrozenText(span, raw, 0, len(raw))
+
+
+def local_context(*, mixed=False, overlap=False):
+    a = local_source("control.ts", "const value = 2;\n")
+    b = local_source("setting.txt", "expected = 2\n", tree_oid="other-tree" if mixed else "tree")
+    if overlap:
+        b = FrozenText(a.span, a.raw, 0, len(a.raw))
+    return LocalReviewContext(
+        "finding-1",
+        "r",
+        "r:a",
+        (("r:a", a),),
+        (("r:b", b),),
+        (("ab", frozenset({a.span, b.span})),),
+        8192,
+    )
+
+
+def prepare_local(context):
+    return context.prepare(
+        "prompt",
+        finding_id="finding-1",
+        file="control.ts",
+        line_range=[1, 1],
+        excerpt="const value = 2;\n",
+    )
+
+
+def local_payload(prepared):
+    return json.dumps({"messages": [{"role": "user", "content": prepared.content()}]}).encode()
+
+
+def test_local_evidence_verify_reuses_single_decode(monkeypatch):
+    from code_forge import visible_evidence
+
+    prepared = prepare_local(local_context())
+    payload = local_payload(prepared)
+    calls = []
+    original = visible_evidence._decode
+
+    def counting(value):
+        calls.append(value)
+        return original(value)
+
+    monkeypatch.setattr(visible_evidence, "_decode", counting)
+    manifest = prepared.verify(payload)
+    assert manifest.body_digest == hashlib.sha256(payload).hexdigest()
+    assert calls[0] == payload
+    assert [value for value in calls if isinstance(value, bytes)] == [payload]
+    # Embedded evidence blocks are separate JSON documents decoded from text;
+    # the outer payload must never be decoded a second time as a string.
+    assert payload.decode() not in calls[1:]
+
+
+def test_local_evidence_verify_rejects_digest_and_content_mismatch():
+    prepared = prepare_local(local_context())
+    payload = local_payload(prepared)
+    with pytest.raises(VisibilityError, match="final local body differs"):
+        replace(prepared, expected_body_digest="0" * 64).verify(payload)
+    changed = json.loads(payload)
+    changed["messages"][0]["content"][0]["text"] = "different prompt"
+    with pytest.raises(VisibilityError, match="explicit local content differs"):
+        prepared.verify(json.dumps(changed).encode())
+
+
+def test_local_review_context_rejects_mixed_identity_and_overlap():
+    with pytest.raises(VisibilityError, match="mixed explicit local source identities"):
+        prepare_local(local_context(mixed=True))
+    with pytest.raises(VisibilityError, match="overlaps active evidence"):
+        prepare_local(local_context(overlap=True))

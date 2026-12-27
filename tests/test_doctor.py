@@ -1119,7 +1119,7 @@ def test_hook_configuration_error_retains_early_return(tmp_path, monkeypatch, er
 
     _init_repo(tmp_path)
     _install(tmp_path)
-    monkeypatch.setattr(hooks, "_collect_hook_config", MagicMock(side_effect=error))
+    monkeypatch.setattr(hooks, "collect_hook_config", MagicMock(side_effect=error))
     resolver = MagicMock(side_effect=AssertionError("resolver ran before config"))
     monkeypatch.setattr(hooks, "_resolve_forge_invocation", resolver)
     assert _check_hook_drift(tmp_path) == [(False, "cannot regenerate: " + str(error))]
@@ -1165,7 +1165,7 @@ def test_hook_alternate_classification_never_accepts_tampering(tmp_path, monkeyp
     elif change == "stale":
         text = text.replace("VERIFY_OUT=", "STALE_OUT=")
     elif change == "chain":
-        config = hooks._collect_hook_config(tmp_path)
+        config = hooks.collect_hook_config(tmp_path)
         text = hooks.generate_hook_content(
             old + " gate-check",
             path.parent / "arbitrary-backup",

@@ -258,6 +258,12 @@ class Supplement:
         if self.row is None:
             return SupplementResult("outcome-unknown")
         role = self.row["role"]
+        from .review_send_admission import capture_admission
+
+        if capture_admission() is not None:
+            # This one-shot transport has its own opener and would bypass the
+            # shared reservation/scope boundary. Refuse without claiming.
+            return SupplementResult("refused", role)
         owner = self
         budget = _OpenAIPostBudget(1)
         opener = build_opener(_NoRedirect())

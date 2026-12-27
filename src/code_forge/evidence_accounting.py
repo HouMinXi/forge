@@ -98,6 +98,8 @@ def audit_round(
         incomplete = True
         if not observed.incomplete:
             issues.append("missing decoded envelope or binding not recorded incomplete")
+        if observed.slots:
+            issues.append("recorded slots without decoded envelope")
     else:
         if (
             _sha(envelope.body) != envelope.response_sha256
@@ -107,15 +109,24 @@ def audit_round(
         ):
             issues.append("recorded origin mismatch")
             incomplete = True
-        if observed.root_fields_sha256 != _sha(envelope.original_root_fields):
+        try:
+            root_fields_digest = _sha(envelope.original_root_fields)
+        except TypeError:
+            root_fields_digest = None
+        if root_fields_digest is None or observed.root_fields_sha256 != root_fields_digest:
             issues.append("root coverage input differs from original fields")
             incomplete = True
-        root = json.loads(envelope.original_root_fields)
-        if observed.original_root_coverage_passed and (
-            not isinstance(root, dict) or not isinstance(root.get("code_excerpts"), list)
-        ):
-            issues.append("root coverage claimed without explicit root array")
+        try:
+            root = json.loads(envelope.original_root_fields)
+        except (ValueError, TypeError):
+            issues.append("root coverage input is not valid JSON")
             incomplete = True
+        else:
+            if observed.original_root_coverage_passed and (
+                not isinstance(root, dict) or not isinstance(root.get("code_excerpts"), list)
+            ):
+                issues.append("root coverage claimed without explicit root array")
+                incomplete = True
         expected = {slot.index: slot for slot in envelope.slots}
         bindings = {item.slot.index: item for item in batch.bindings}
         if (
@@ -181,7 +192,12 @@ def audit_round(
 
 
 def audit_replay(previous: RoundObservation, replay: RoundObservation) -> tuple[str, ...]:
-    """Check a recorded replay, not execute recovery or change persisted state."""
+    """Check a recorded replay, not execute recovery or change persisted state.
+
+    Public library API for callers that hold two recorded observations of the
+    same round. No production path invokes it today; it is retained so replay
+    checks can reuse the exact conservation rules without awarding credit.
+    """
     issues: list[str] = []
     if (
         previous.round_id != replay.round_id

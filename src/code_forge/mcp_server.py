@@ -590,11 +590,6 @@ def _trusted_test_block(workspace: Path) -> dict:
     return test if isinstance(test, dict) else {}
 
 
-def _mutation_step_timeouts(test: dict) -> list[int]:
-    """Return validated full, baseline, and mutation step timeouts in order."""
-    return mutation_step_timeouts(test)
-
-
 def _silent_step_s(workspace: Path) -> int:
     """Longest single test step that may print no progress (#128/#165):
     one run of test.command (test.timeout_seconds, default 120), a mutation
@@ -604,7 +599,7 @@ def _silent_step_s(workspace: Path) -> int:
     test = _trusted_test_block(workspace)
     if not test.get("command"):
         return 0
-    return max(_mutation_step_timeouts(test))
+    return max(mutation_step_timeouts(test))
 
 
 @asynccontextmanager

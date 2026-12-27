@@ -344,7 +344,7 @@ def _check_hook_drift(
     Returns (ok, message) tuples where ok=None means SKIP.
     """
     from code_forge.install_hooks import (
-        _collect_hook_config,
+        collect_hook_config,
         _interpreter_invocation,
         _invocation_detail,
         _plan_hook_upgrade,
@@ -412,7 +412,7 @@ def _check_hook_drift(
         # gate.yaml cannot produce a hook has nothing to compare against.
         if inputs is None:
             try:
-                inputs = _collect_hook_config(workspace)
+                inputs = collect_hook_config(workspace)
             except Exception as exc:  # noqa: BLE001  hook input collection failure fails the drift check
                 # A forge hook is installed and we cannot tell whether it
                 # is current. Fail rather than imply it was checked.

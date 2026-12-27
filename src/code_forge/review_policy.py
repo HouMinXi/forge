@@ -19,5 +19,9 @@ def validate_review_policy(value: object) -> str:
 
 
 def review_policy_from_config(gate_config: dict) -> str:
-    """Read review_policy, defaulting only when the key is absent."""
-    return validate_review_policy(gate_config.get("review_policy", "forge"))
+    """Read review_policy from an already validated gate config.
+
+    Validation lives in load_gate_config (and validate_review_policy for
+    direct callers); this helper only applies the default for an absent key.
+    """
+    return gate_config.get("review_policy", "forge")

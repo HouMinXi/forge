@@ -1697,8 +1697,9 @@ class TestHookInputCompatibility:
             "presubmit_entries",
             "non_ascii_mode",
             "planning_leak_guard",
+            "review_policy",
         )
-        assert tuple(inputs) == (invocation, None, "strict", False)
+        assert tuple(inputs) == (invocation, None, "strict", False, "forge")
 
     def test_interpreter_path_quoting(self, monkeypatch):
         import shlex

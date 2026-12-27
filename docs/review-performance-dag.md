@@ -56,17 +56,31 @@ but set `max_speculative_sends=0, speculative_pipeline=False`.
   exact OpenAI API RealFalsifier without an observer are eligible. Ordinary
   audit mode, unsupported or serial acquisition, and non-native providers
   retain the barrier. The controller itself supports OpenAI API POST only.
+  The grouped capability is read through `_L1Call`'s public
+  `ordered_group_backend` and `ordered_group_plain_prefix_body` properties;
+  the legacy `_ordered_group_*` attributes remain the underlying storage.
 * Each unfinished group reserves capacity for all three of its logical review
-  passes, including future retry/continuation. Early jobs fill only the spare
-  physical slots and non-protected quotas in all three budget dimensions.
-  Completion replenishes the spare raw-falsification slots within the explicit
-  speculative count. L1 queued sends have priority; already-entered sends are
-  not preempted.
+  passes (`L1_PASSES_PER_GROUP`, derived from `state._PASS_NAMES`), including
+  future retry/continuation. Early jobs fill only the spare physical slots and
+  non-protected quotas in all three budget dimensions. Completion replenishes
+  the spare raw-falsification slots within the explicit speculative count. L1
+  queued sends have priority; already-entered sends are not preempted.
+* A speculative falsification call must carry a `SpeculativeTask`; task-less
+  falsify traffic before the L1 barrier is refused. The task carries the
+  deferral lifetime and lets the controller enforce the L1 inflight
+  reservation floor.
 * Early tasks consume the same generation's exact admitted/deduplicated
   candidates; they work on frozen copies. Their native raw verdict and
   falsification reasoning are applied to the original object only after full
   L1, via the existing adjudication/host evidence checks. Identity or backend
-  input changes fail closed rather than reusing mismatched evidence.
+  input changes fail closed rather than reusing mismatched evidence. The
+  configuration binding includes a normalized snapshot of the backend's
+  `params` and `headers` (which are excluded from `BackendConfig` equality),
+  and `fold_group`/`prepare` recheck both the falsifier snapshot and the exact
+  provider body identity. `RealFalsifier` exposes a named `configuration()`
+  snapshot and an isolated `clone()`; the pipeline uses those public methods
+  instead of private fields, with a private-field fallback only for older
+  falsifier implementations.
 * A task blocked before any reservation may be deferred and submitted once
   through the ordinary barrier. The first such deferral closes new initial
   speculative reservations for that generation; an untouched early job may
@@ -88,9 +102,17 @@ but set `max_speculative_sends=0, speculative_pipeline=False`.
   is restarted or extended for an already-reserved task.
 * A fatal group observation immediately stops speculative admission. On escape
   or SIGINT, the controller cancels pending work and fences new physical
-  entries, while previously entered work has to settle. No partial verdict is
-  committed. Early requests issued **before** a fatal observation may have
-  consumed remote resources. This is why the feature is explicit opt-in.
+  entries, while previously entered work has to settle. A fatal exception in
+  an early falsification worker (including `MemoryError` and non-`Exception`
+  `BaseException`s) also aborts speculation and stops replenishment. No partial
+  verdict is committed. Early requests issued **before** a fatal observation
+  may have consumed remote resources. This is why the feature is explicit
+  opt-in.
+* The controller's final request-identity check and `grant.enter()` precede
+  the host audit `ENTERED` callback, so a reservation rejected before transport
+  entry does not publish an audit entry. For a controlled send, the audit
+  observer still runs before that final admission check, so a mutated encoded
+  request fails closed before either boundary is recorded.
 * This interface does not claim semantic equivalence between different live
   model responses, nor forcibly interrupt synchronous DNS or already-entered
   operations. A validated fixture and equal encoded requests are engineering
@@ -109,8 +131,16 @@ using an explicit local evidence context on the falsifier retains the ordinary
 barrier; a changed context invalidates a frozen speculative binding.
 The shared adjudicator accepts the host-validated set of context-blocked IDs
 and skips them before allocating a falsifier audit scope or making a call.
-An evidence-aware producer integrating this interface must supply the validated
-set after its gap checkpoint. If that producer has a direct local fixture
-transport, use the existing physical send scope rather than bypassing it;
-local evidence verification and local-only proxy/redirect restrictions remain
-mandatory. These are integration boundaries, not an implicit new context mode.
+`SpeculativePipeline.prepare(..., context_blocked_ids=...)` and
+`fold_group(..., context_blocked_ids=...)` apply the same set: a blocked
+candidate is never submitted or replayed, an already-deferred attempt is not
+resent, and a blocked candidate that already holds a reserved speculative send
+fails closed because that send cannot be replayed. An evidence-aware producer
+integrating this interface must supply the validated set after its gap
+checkpoint. If that producer has a direct local fixture transport, use the
+existing physical send scope rather than bypassing it; local evidence
+verification and local-only proxy/redirect restrictions remain mandatory.
+The L1 supplement's one-shot transport has its own opener and therefore refuses
+(`status="refused"`) while a shared admission controller is active instead of
+bypassing the reservation boundary. These are integration boundaries, not an
+implicit new context mode.

@@ -17,7 +17,7 @@ import stat
 import tempfile
 import time
 import sys
-from dataclasses import asdict, dataclass, fields
+from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any
 
@@ -39,6 +39,54 @@ MAX_PACKET = 2 * 1024 * 1024
 MAX_REGISTRATIONS = 256
 LIMITS = ResponseLimits(512 * 1024, 32, 256, 32, 256)
 
+_RECORD_SCHEMAS: dict[type, dict[str, type | None]] = {
+    SourceSpan: {
+        "repo_scope": str,
+        "tree_oid": str,
+        "blob_oid": str,
+        "path": str,
+        "start_line": int,
+        "end_line": int,
+        "source_digest": str,
+        "side": str,
+    },
+    CompletionReceipt: {
+        "physical_send_id": str,
+        "response_send_id": str,
+        "response_sha256": str,
+        "request_body_digest": str,
+        "http_complete": bool,
+        "choice_index": int,
+        "expected_choice_index": int,
+        "finish_reason": str,
+        "refused_or_filtered": bool,
+        "tool_call": bool,
+        "streaming": bool,
+        "done_frame": bool,
+        "stop_sequence_configured": bool,
+        "verified_transport": bool,
+    },
+    SlotObservation: {
+        "index": int,
+        "original_sha256": str,
+        "disposition": str,
+        "independent_disposition_verified": bool,
+    },
+    RoundObservation: {
+        "round_id": str,
+        "physical_send_id": str,
+        "request_sha256": str,
+        "response_sha256": str,
+        "root_fields_sha256": str,
+        "original_root_coverage_passed": bool,
+        "other_native_gates_passed": bool,
+        "clean_before": int,
+        "clean_after": int,
+        "slots": None,
+        "incomplete": bool,
+    },
+}
+
 
 def _object(value: Any, keys: set[str]) -> dict[str, Any]:
     if type(value) is not dict or set(value) != keys:
@@ -47,18 +95,20 @@ def _object(value: Any, keys: set[str]) -> dict[str, Any]:
 
 
 def _typed_record(cls, value: Any, *, overrides=None):
-    """Validate flat dataclasses; complex members are decoded explicitly."""
-    expected = {field.name for field in fields(cls)}
-    data = _object(value, expected)
+    """Validate flat records against the explicit packet field schema."""
+    schema = _RECORD_SCHEMAS.get(cls)
+    if schema is None:
+        raise ValueError("unsupported record type")
+    data = _object(value, set(schema))
     overrides = {} if overrides is None else overrides
-    for field in fields(cls):
-        if field.name in overrides:
+    if not set(overrides) <= set(schema):
+        raise ValueError("unsupported record override")
+    for name, typ in schema.items():
+        if name in overrides:
             continue
-        allowed = {"str": str, "int": int, "bool": bool}
-        typ = allowed.get(field.type)
         if typ is None:
             raise ValueError("unsupported record field")
-        if type(data[field.name]) is not typ:
+        if type(data[name]) is not typ:
             raise ValueError("incorrect record field type")
     return cls(**(data | overrides))
 
@@ -248,16 +298,35 @@ def _inspect_worker(packet: Path, output, snapshot: LocalSnapshot | None) -> Non
 
 
 def _stop_worker(worker) -> None:
-    if not worker.is_alive():
-        return
     try:
-        # Check the process group is the child's own, never our group.
-        if worker.pid is not None and os.getpgid(worker.pid) == worker.pid:
+        # Never signal a reaped PID: once join() has collected the worker, the
+        # number can be reused by an unrelated process group. While the worker
+        # is alive (or still an unreaped zombie), its group id cannot be reused.
+        if worker.pid is None or not worker.is_alive():
+            return
+        if os.getpgid(worker.pid) == worker.pid:
             os.killpg(worker.pid, signal.SIGKILL)
         else:
             worker.kill()
-    except ProcessLookupError:
+    except (ProcessLookupError, PermissionError):
         pass
+
+
+def _timeout_result(*, started: float, timeout_ms: int, worker_reaped: bool) -> str:
+    return json.dumps(
+        {
+            "kind": "offline-evidence-record-audit",
+            "current_run_credit": False,
+            "record_consistent": None,
+            "record_consistency": "indeterminate",
+            "processing_complete": False,
+            "processing_timeout": True,
+            "worker_reaped": worker_reaped,
+            "elapsed_ms": round((time.monotonic() - started) * 1000),
+            "timeout_ms": timeout_ms,
+        },
+        sort_keys=True,
+    )
 
 
 def run(
@@ -293,7 +362,7 @@ def run(
         )
         try:
             worker.start()
-        except (OSError, RuntimeError):
+        except (OSError, RuntimeError, AssertionError):
             print("code-forge: offline audit worker not started", file=sys.stderr)
             return 2
         try:
@@ -302,18 +371,10 @@ def run(
                 _stop_worker(worker)
                 worker.join(1.0)
                 print(
-                    json.dumps(
-                        {
-                            "kind": "offline-evidence-record-audit",
-                            "current_run_credit": False,
-                            "record_consistent": False,
-                            "processing_complete": False,
-                            "processing_timeout": True,
-                            "worker_reaped": not worker.is_alive(),
-                            "elapsed_ms": round((time.monotonic() - started) * 1000),
-                            "timeout_ms": timeout_ms,
-                        },
-                        sort_keys=True,
+                    _timeout_result(
+                        started=started,
+                        timeout_ms=timeout_ms,
+                        worker_reaped=not worker.is_alive(),
                     )
                 )
                 return 6
@@ -328,18 +389,10 @@ def run(
             result = json.loads(raw)
             if time.monotonic() >= deadline:
                 print(
-                    json.dumps(
-                        {
-                            "kind": "offline-evidence-record-audit",
-                            "current_run_credit": False,
-                            "record_consistent": False,
-                            "processing_complete": False,
-                            "processing_timeout": True,
-                            "worker_reaped": True,
-                            "elapsed_ms": round((time.monotonic() - started) * 1000),
-                            "timeout_ms": timeout_ms,
-                        },
-                        sort_keys=True,
+                    _timeout_result(
+                        started=started,
+                        timeout_ms=timeout_ms,
+                        worker_reaped=True,
                     )
                 )
                 return 6
@@ -348,8 +401,8 @@ def run(
             # credit; only contradicted records take the mismatch exit.
             return 1 if result["record_consistent"] is False else 3
         finally:
+            _stop_worker(worker)
             if worker.is_alive():
-                _stop_worker(worker)
                 worker.join(1.0)
             if not worker.is_alive():
                 worker.close()

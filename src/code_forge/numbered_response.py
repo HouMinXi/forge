@@ -115,7 +115,6 @@ class CompletionReceipt:
 @dataclass(frozen=True, slots=True)
 class CandidateSlot:
     index: int
-    response_sha256: str
     original_json: bytes
     refs: tuple[str, ...] = ()
     primary_ref: str | None = None
@@ -196,25 +195,25 @@ def _reference_string(value: Any, limit: int) -> bool:
         return False
 
 
-def _parse_slot(item: Any, index: int, digest: str, limits: ResponseLimits) -> CandidateSlot:
+def _parse_slot(item: Any, index: int, limits: ResponseLimits) -> CandidateSlot:
     original = _encode_json(item)
     if not isinstance(item, dict):
-        return CandidateSlot(index, digest, original, error="candidate must be an object")
+        return CandidateSlot(index, original, error="candidate must be an object")
     refs = item.get("evidence_refs")
     primary = item.get("primary_ref")
     if not isinstance(refs, list) or not refs:
-        return CandidateSlot(index, digest, original, error="evidence_refs must be a nonempty array")
+        return CandidateSlot(index, original, error="evidence_refs must be a nonempty array")
     if len(refs) > limits.refs_per_candidate:
-        return CandidateSlot(index, digest, original, error="raw reference count exceeded")
+        return CandidateSlot(index, original, error="raw reference count exceeded")
     if not all(_reference_string(ref, limits.ref_bytes) for ref in refs):
-        return CandidateSlot(index, digest, original, error="invalid evidence reference")
+        return CandidateSlot(index, original, error="invalid evidence reference")
     if not _reference_string(primary, limits.ref_bytes) or primary not in refs:
-        return CandidateSlot(index, digest, original, error="invalid primary reference")
+        return CandidateSlot(index, original, error="invalid primary reference")
     if not isinstance(item.get("description"), str) or not item["description"].strip():
-        return CandidateSlot(index, digest, original, error="invalid description")
+        return CandidateSlot(index, original, error="invalid description")
     if item.get("severity") not in ("P0", "P1", "P2", "P3"):
-        return CandidateSlot(index, digest, original, error="invalid severity")
-    return CandidateSlot(index, digest, original, tuple(refs), primary)
+        return CandidateSlot(index, original, error="invalid severity")
+    return CandidateSlot(index, original, tuple(refs), primary)
 
 
 def parse_numbered_response(
@@ -244,7 +243,7 @@ def parse_numbered_response(
     if len(findings) > limits.candidate_count:
         raise ResponseContractError("raw candidate count exceeded")
     try:
-        slots = tuple(_parse_slot(item, index, digest, limits) for index, item in enumerate(findings))
+        slots = tuple(_parse_slot(item, index, limits) for index, item in enumerate(findings))
         root = _encode_json({key: value for key, value in data.items() if key != "findings"})
     except ValueError as exc:
         raise ResponseContractError("invalid JSON value") from exc

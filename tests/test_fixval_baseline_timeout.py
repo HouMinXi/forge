@@ -51,29 +51,53 @@ def test_guard_gets_the_configured_timeout(tmp_path, monkeypatch, retry):
     assert calls == ([2400, 2400] if retry else [2400])
 
 
-def test_default_passes_test_timeout_to_guard(tmp_path, monkeypatch):
-    from code_forge import mutation_config
+def test_default_passes_test_timeout_to_guard(tmp_path):
+    import os
+    import subprocess
+    import sys
+    from pathlib import Path
 
-    calls = []
+    script = r"""
+import importlib
+import sys
+from pathlib import Path
 
-    def guard(
-        cmd,
-        env,
-        root,
-        *,
-        allow_strip_retry,
-        timeout=None,
-        run_command=None,
-        retry_cause=None,
-        first_attempt=None,
-    ):
-        calls.append(timeout)
-        return ("skip", [], ["stop"])
+from code_forge import mutation_config
 
-    monkeypatch.setattr(fixval, "_run_baseline_guard", guard)
-    candidate = fixval.FixvalCandidate(["tests/test_mod.py"], ["src/pkg/mod.py"])
-    fixval.run_fixval(candidate, ["python3", "-m", "pytest"], tmp_path, "fix", PATCH)
-    assert calls == [mutation_config.DEFAULT_TEST_TIMEOUT]
+mutation_config.DEFAULT_TEST_TIMEOUT = 7
+import code_forge.fixval as fixval
+
+importlib.reload(fixval)
+calls = []
+
+
+def guard(
+    cmd,
+    env,
+    root,
+    *,
+    allow_strip_retry,
+    timeout=None,
+    run_command=None,
+    retry_cause=None,
+    first_attempt=None,
+):
+    calls.append(timeout)
+    return ("skip", [], ["stop"])
+
+
+fixval._run_baseline_guard = guard
+candidate = fixval.FixvalCandidate(["tests/test_mod.py"], ["src/pkg/mod.py"])
+patch = (
+    "diff --git a/src/pkg/mod.py b/src/pkg/mod.py\n"
+    "--- a/src/pkg/mod.py\n+++ b/src/pkg/mod.py\n@@ -1 +1 @@\n-value = 0\n+value = 1\n"
+)
+fixval.run_fixval(candidate, ["python3", "-m", "pytest"], Path(sys.argv[1]), "fix", patch)
+assert calls == [7], calls
+"""
+    env = os.environ.copy()
+    env["PYTHONPATH"] = str(Path(__file__).resolve().parents[1] / "src")
+    subprocess.run([sys.executable, "-c", script, str(tmp_path)], check=True, env=env, timeout=30)
 
 
 def _git(root, *args):

@@ -742,7 +742,7 @@ def capture_l2_snapshot_binding(sm: Any) -> dict[str, Any] | None:
 
     try:
         command = mutation_test_command(test_section)
-    except KeyError:
+    except ValueError:
         return None
     if not isinstance(command, list) or not (target_venv := isolated_target_venv(command)):
         return None

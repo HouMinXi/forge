@@ -48,6 +48,7 @@ from .env_resolver import (
     resolve_max_total_rounds,
 )
 from .errors import BaselineResolutionError, CliError, ConventionsConfigError, CoverageConfigError
+from .evidence_receipt_audit import DEFAULT_TIMEOUT_MS
 from .exit_codes import (
     EXIT_BUSY,
     EXIT_CLI_ERROR,
@@ -1601,7 +1602,10 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     evidence_audit_parser.add_argument("--packet", required=True, type=Path)
     evidence_audit_parser.add_argument(
-        "--timeout-ms", type=int, default=10000, help="maximum offline inspection time in milliseconds"
+        "--timeout-ms",
+        type=int,
+        default=DEFAULT_TIMEOUT_MS,
+        help="maximum offline inspection time in milliseconds",
     )
     evidence_audit_parser.add_argument("--source-repo", type=Path)
     evidence_audit_parser.add_argument("--source-tree")
@@ -6718,7 +6722,7 @@ def _run_mutation_check(args, cwd: Path) -> int:
     test_config = {}
     config_path = cwd / ".code-forge" / "gate.yaml"
     try:
-        test_config = load_gate_config(config_path)["test"]
+        test_config = load_gate_config(config_path, validate_hook_keys=False)["test"]
     except FileNotFoundError:
         pass
     except (OSError, ValueError) as exc:
@@ -6743,9 +6747,14 @@ def _run_mutation_check(args, cwd: Path) -> int:
         print(f"code-forge: mutation-check: {exc}", file=sys.stderr)
         return EXIT_CLI_ERROR
 
-    test_config.setdefault("command", ["pytest", "--tb=no", "-q"])
-    baseline_cmd = mutation_test_command(test_config)
-    baseline_timeout = mutation_baseline_timeout(test_config)
+    if "mutation_command" not in test_config and "command" not in test_config:
+        test_config["command"] = ["pytest", "--tb=no", "-q"]
+    try:
+        baseline_cmd = mutation_test_command(test_config)
+        baseline_timeout = mutation_baseline_timeout(test_config)
+    except ValueError as exc:
+        print(f"code-forge: mutation-check: {exc}", file=sys.stderr)
+        return EXIT_CLI_ERROR
     memory_mb = test_config.get("mutation_memory_limit_mb")
     evidence = {}
     try:

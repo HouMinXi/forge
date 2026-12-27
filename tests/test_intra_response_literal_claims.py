@@ -16,7 +16,13 @@ from code_forge.falsify import Falsifier
 from code_forge.llm_invoke import FalsifyProtocolError, LLMResult, Usage
 from code_forge.machine import Mode, StateMachine
 from code_forge.outlet_c import run_outlet_c
+from code_forge.review_send_admission import (
+    ReviewSendLimits,
+    review_send_admission,
+)
 from code_forge.state import StateFinding, Verdict, load_state
+from tests._literal_excerpt_fixtures import BAD, DIFF, literal_envelope
+from tests.test_review_send_admission import server  # noqa: F401
 
 _BASE_CONTEXT = [
     "    if req is None:",
@@ -862,3 +868,32 @@ def test_resumed_sticky_dismissal_requires_exact_snapshot(tmp_path, monkeypatch,
     assert resumed["round_history"][:-1] == before["round_history"]
     expected = "CONFIRMED" if prior == "legacy-dismissal" else "DISMISSED"
     assert [f["disposition"] for f in resumed["findings"] if f["source"] == "L1"] == [expected]
+
+
+def test_literal_excerpt_correction_admission_budget_denial_keeps_usage_and_escapes(server):  # noqa: F811
+    def respond(_prompt, _number):
+        return 200, (literal_envelope(BAD), "stop")
+
+    limits = ReviewSendLimits(
+        max_inflight=2,
+        max_sends=1,
+        max_output_tokens=128,
+        max_request_bytes=1_000_000,
+        deadline_s=15,
+    )
+    with server(respond) as (be, wire), review_send_admission(limits) as ctl:
+        with pytest.raises(llm_invoke.LLMInvokeError) as exc:
+            llm_invoke.llm_invoke(
+                "review a.py",
+                be,
+                timeout_s=10,
+                max_attempts=1,
+                initial_delay_s=0,
+                review_diff=DIFF,
+            )
+        assert exc.value.kind == "send_budget" and not exc.value.retryable
+        assert getattr(exc.value, "review_pre_network", False) is True
+        assert exc.value.usage is not None
+        assert (exc.value.usage.input_tokens, exc.value.usage.output_tokens) == (18, 12)
+        assert len(wire) == 1
+        assert ctl.snapshot()["entered"] == ctl.snapshot()["settled"] == 1

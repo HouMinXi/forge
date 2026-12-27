@@ -722,28 +722,26 @@ def generate_commit_msg_hook_content(
     )
 
 
-class HookInputs(NamedTuple):
-    """Public four-field installation inputs for hook generation.
+class HookConfig(NamedTuple):
+    """Configuration inputs for hook generation, before invocation resolution."""
 
-    Kept as a stable tuple for existing callers. review_policy is read
-    separately through _collect_hook_config so this public shape stays
-    compatible.
-    """
-
-    forge_invocation: str
-    presubmit_entries: list[dict] | None
-    non_ascii_mode: str
-    planning_leak_guard: bool
-
-
-class _HookConfig(NamedTuple):
     presubmit_entries: list[dict] | None
     non_ascii_mode: str
     planning_leak_guard: bool
     review_policy: str
 
 
-def _collect_hook_config(cwd: Path) -> _HookConfig:
+class HookInputs(NamedTuple):
+    """Complete installation inputs for hook generation."""
+
+    forge_invocation: str
+    presubmit_entries: list[dict] | None
+    non_ascii_mode: str
+    planning_leak_guard: bool
+    review_policy: str
+
+
+def collect_hook_config(cwd: Path) -> HookConfig:
     """Read configuration before any executable resolution, as installation does."""
     presubmit_entries = None
     non_ascii_mode = "ai-smell"
@@ -758,27 +756,18 @@ def _collect_hook_config(cwd: Path) -> _HookConfig:
         pass
 
     is_forge_repo = (cwd / "src" / "code_forge" / "__init__.py").is_file()
-    return _HookConfig(presubmit_entries, non_ascii_mode, is_forge_repo, review_policy)
+    return HookConfig(presubmit_entries, non_ascii_mode, is_forge_repo, review_policy)
 
 
 def collect_hook_inputs(cwd: Path) -> HookInputs:
     """Read configuration and then resolve the installation's invocation.
 
-    This public four-field compatibility entry only supports the default
-    forge policy. Use run_install_hooks for policy-aware installation.
+    Returns the complete hook inputs for every legal review policy. Callers
+    that only need the configuration can use ``collect_hook_config`` so the
+    executable probe is not run.
     """
-    config = _collect_hook_config(cwd)
-    if config.review_policy != "forge":
-        raise ValueError(
-            "collect_hook_inputs only supports the default forge review_policy; "
-            "use run_install_hooks for policy-aware hook installation"
-        )
-    return HookInputs(
-        forge_invocation=resolve_forge_path(),
-        presubmit_entries=config.presubmit_entries,
-        non_ascii_mode=config.non_ascii_mode,
-        planning_leak_guard=config.planning_leak_guard,
-    )
+    config = collect_hook_config(cwd)
+    return HookInputs(resolve_forge_path(), *config)
 
 
 def ensure_claude_worktree_hook(cwd: Path) -> None:
@@ -963,8 +952,7 @@ def run_install_hooks(
         # Step d: resolve code-forge path, gate.yaml presubmit/non_ascii/review
         # policy config, and forge-repo detection
         try:
-            config = _collect_hook_config(cwd)
-            forge_invocation = resolve_forge_path()
+            hook_inputs = collect_hook_inputs(cwd)
         except ValueError as e:
             # Malformed gate config: fail-closed. Silently proceeding would
             # generate a hook that omits configured linters or policy.
@@ -994,9 +982,11 @@ def run_install_hooks(
                     file=stderr,
                 )
             return EXIT_FAIL
+        config = hook_inputs
+        forge_invocation = hook_inputs.forge_invocation
         non_ascii_mode = config.non_ascii_mode
         if config.review_policy != "forge":
-            if not getattr(args, "quiet", False):
+            if not quiet:
                 print(
                     "code-forge: installing review_policy=%s from %s"
                     % (config.review_policy, cwd / ".code-forge" / "gate.yaml"),

@@ -81,7 +81,7 @@ class LocalEvidenceInput:
     def verify(self, payload: bytes) -> VisibleManifest:
         # A local explicit caller knows the complete text sequence, including
         # labels and non-evidence instructions. Keep it intact at the boundary.
-        manifest = verify_body(
+        manifest, decoded = _verify_body_root(
             payload,
             self.namespace,
             self.registrations,
@@ -90,10 +90,19 @@ class LocalEvidenceInput:
         )
         if self.expected_body_digest is not None and manifest.body_digest != self.expected_body_digest:
             raise VisibilityError("final local body differs from prepared body")
-        decoded = _decode(payload)
         if decoded.get("messages") != [{"role": "user", "content": self.content()}]:
             raise VisibilityError("explicit local content differs")
         return manifest
+
+
+# ---------------------------------------------------------------------------
+# Local fixture construction layer.
+#
+# LocalEvidenceInput and LocalReviewContext are explicit test-fixture helpers,
+# not part of ordinary review prompt rendering. They stay in this module
+# because llm_invoke and r7_local_menu import LocalEvidenceInput from here;
+# moving them to a separate module requires updating those imports together.
+# ---------------------------------------------------------------------------
 
 
 @dataclass(frozen=True, slots=True)
@@ -184,15 +193,15 @@ def _canonical(value: Any) -> str:
         raise VisibilityError("invalid evidence object") from exc
 
 
-def verify_body(
+def _verify_body_root(
     body: bytes,
     namespace: str,
     registrations: tuple[RegisteredEvidence, ...],
     *,
     body_limit: int,
     required_groups: tuple[tuple[str, frozenset[SourceSpan]], ...] = (),
-) -> VisibleManifest:
-    """Only validate positions registered by the host, never search body text."""
+) -> tuple[VisibleManifest, Any]:
+    """Validate registered positions and return the manifest plus decoded root."""
     if not namespace or type(body_limit) is not int or body_limit <= 0 or len(body) > body_limit:
         raise VisibilityError("invalid namespace or body limit")
     root = _decode(body)
@@ -240,9 +249,28 @@ def verify_body(
     visible = frozenset(entry.span for entry in result)
     if any(not members <= visible for members in index.groups.values()):
         raise VisibilityError("incomplete group manifest")
-    return VisibleManifest(
+    manifest = VisibleManifest(
         namespace,
         hashlib.sha256(body).hexdigest(),
         tuple(result),
         tuple(sorted(index.groups.items())),
     )
+    return manifest, root
+
+
+def verify_body(
+    body: bytes,
+    namespace: str,
+    registrations: tuple[RegisteredEvidence, ...],
+    *,
+    body_limit: int,
+    required_groups: tuple[tuple[str, frozenset[SourceSpan]], ...] = (),
+) -> VisibleManifest:
+    """Only validate positions registered by the host, never search body text."""
+    return _verify_body_root(
+        body,
+        namespace,
+        registrations,
+        body_limit=body_limit,
+        required_groups=required_groups,
+    )[0]
