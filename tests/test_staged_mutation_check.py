@@ -288,6 +288,19 @@ def test_index_changed_by_another_process_cannot_pass(staged, monkeypatch):
     assert invoke_staged(monkeypatch) == EXIT_FAIL
 
 
+def _track_git(monkeypatch):
+    popen = subprocess.Popen
+    attempts = []
+
+    def track_git(command, *args, **kwargs):
+        if Path(command[0]).name in {"git", "git.exe"}:
+            attempts.append(command[1:])
+        return popen(command, *args, **kwargs)
+
+    monkeypatch.setattr(subprocess, "Popen", track_git)
+    return attempts
+
+
 @pytest.mark.parametrize(
     "argv",
     [
@@ -304,12 +317,35 @@ def test_missing_git_is_a_cli_error_for_index_working_and_verify(
     empty = tmp_path / "no-git"
     empty.mkdir()
     monkeypatch.setenv("PATH", str(empty))
-
+    working = argv == ("mutation-check", "--head", "WORKING")
+    if working:
+        attempts = _track_git(monkeypatch)
     monkeypatch.setattr(sys, "argv", ["code-forge", *argv])
     assert cli.main() == EXIT_CLI_ERROR
     output = capsys.readouterr()
     assert output.out == ""
     assert "git" in output.err.lower()
+    if working:
+        assert attempts == [["rev-parse", "HEAD"]]
+        assert output.err.splitlines() == ["code-forge: mutation-check: git not found"]
+
+
+def test_diff_file_measurement_never_reads_head(staged, monkeypatch, tmp_path, capsys):
+    patch = tmp_path / "change.patch"
+    patch.write_bytes(git(staged, "diff", "HEAD", "--", "src/calc.py"))
+    attempts = _track_git(monkeypatch)
+    measured_paths = []
+
+    def record_measurement(*, diff_files, **kwargs):
+        measured_paths.extend(diff_files)
+        return [], []
+
+    monkeypatch.setattr(mutation, "run_mutation", record_measurement)
+    monkeypatch.setattr(sys, "argv", ["code-forge", "mutation-check", "--diff", str(patch)])
+    assert cli.main() == EXIT_PASS
+    assert "mutation-check: PASS" in capsys.readouterr().err
+    assert measured_paths == ["src/calc.py"]
+    assert attempts == []
 
 
 def test_non_git_oserror_during_index_measurement_is_still_fail(staged, tmp_path, monkeypatch, capsys):

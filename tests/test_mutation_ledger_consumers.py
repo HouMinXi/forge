@@ -511,7 +511,7 @@ def test_cli_native_exact_ruling_reports_pass(git_project, native_measurement, c
 
 
 @pytest.mark.parametrize(
-    "case", ["unknown", "revoked", "unkeyed", "unbound-diff", "head-drift", "mixed"]
+    "case", ["unknown", "revoked", "unkeyed", "unbound-diff", "head-drift", "head-unavailable", "mixed"]
 )
 def test_cli_unknown_revoked_and_unbound_measurements_still_fail(
     git_project,
@@ -535,7 +535,7 @@ def test_cli_unknown_revoked_and_unbound_measurements_still_fail(
         patch = git_project.root.parent / "unbound.patch"
         patch.write_text(git_project.diff)
         argv += ["--diff", str(patch)]
-    if case == "head-drift":
+    if case in {"head-drift", "head-unavailable"}:
         original_run = subprocess.run
         captured = []
 
@@ -543,12 +543,16 @@ def test_cli_unknown_revoked_and_unbound_measurements_still_fail(
             if argv == ["git", "rev-parse", "HEAD"]:
                 captured.append(argv)
                 if len(captured) == 2:
+                    if case == "head-unavailable":
+                        raise FileNotFoundError("git")
                     return subprocess.CompletedProcess(argv, 0, "c" * 40 + "\n", "")
             return original_run(argv, **kwargs)
 
         monkeypatch.setattr(subprocess, "run", drift)
     assert _run_mutation_check(_build_parser().parse_args(argv), git_project.root) == 1
     assert "survivor(s) found" in capsys.readouterr().err
+    if case in {"head-drift", "head-unavailable"}:
+        assert len(captured) == 2
 
 
 def test_cli_native_run_error_is_not_erased_by_ruling(git_project, native_measurement, capsys):

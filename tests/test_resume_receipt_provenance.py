@@ -928,13 +928,102 @@ def test_hold_dismissed_slice_does_not_admit_different_claim_or_forged_carry(
     assert [f.disposition for f in after.findings] == [Disposition.CONFIRMED]
 
 
-@pytest.mark.parametrize("damage", ["wrong-source", "old-format", "not-uncertain"])
+@pytest.fixture
+def hold_replay(review_workspace, monkeypatch):
+    """Exercise the carry consumer independently of the earlier clean-window check."""
+    root = review_workspace
+    path = root / ".code-forge" / "state.json"
+    _, _, _, _, identity = _hold_same_fingerprint_claims(root, monkeypatch, "alpha-beta")
+    decided = load_state(path)
+    claim = next(f for f in decided.findings if "beta" in f.description)
+    assert _machine(root, monkeypatch, rounds=1).run() != Verdict.PASS
+    machine = _machine(root, monkeypatch, rounds=1)
+    machine._state = load_state(path)
+    assert machine._state.round_history[-1]["hold_dismissed_slices"] == [identity]
+    machine._state.round += 1
+    machine._state.findings = []
+
+    def replay():
+        current = replace(claim, disposition=Disposition.CONFIRMED)
+        machine._apply_dismissed_stickiness([current])
+        return current.disposition
+
+    assert replay() == Disposition.DISMISSED
+    return machine, identity, replay
+
+
+def test_hold_dismissal_cannot_create_an_unobserved_slice(hold_replay, monkeypatch):
+    machine, identity, replay = hold_replay
+    # Deliberately separate the consumer's view from the intact host record.
+    projected = copy.deepcopy(machine._product_history(prior=True))
+    assert projected[-2]["slice_candidate_dispositions"].pop(identity) == "UNCERTAIN"
+    monkeypatch.setattr(machine, "_product_history", lambda *, prior: projected)
+    assert replay() == Disposition.CONFIRMED
+
+
+@pytest.mark.parametrize("index", [-2, -1], ids=["prior", "carry"])
+@pytest.mark.parametrize(
+    "field, other",
+    [("source_hash", "other-source"), ("reviewed_repositories", {"other": "f" * 64})],
+    ids=["source", "scope"],
+)
+def test_hold_dismissal_requires_matching_scope(hold_replay, index, field, other):
+    machine, _, replay = hold_replay
+    row = machine._state.round_history[index]
+    assert row[field] != other
+    row[field] = other
+    assert replay() == Disposition.CONFIRMED
+
+
+def test_hold_dismissal_uses_last_observation_across_pending_attempt(review_workspace, monkeypatch):
+    root = review_workspace
+    path = root / ".code-forge" / "state.json"
+    _, beta, hold_round, _, identity = _hold_same_fingerprint_claims(root, monkeypatch, "alpha-beta")
+    reserved = _machine(root, monkeypatch, rounds=1)
+
+    def interrupt():
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(reserved, "_start_host_execution", interrupt)
+    with pytest.raises(KeyboardInterrupt):
+        reserved.run()
+    pending = load_state(path).round_history[-1]
+    assert pending["clean_credit_action"] == "pending"
+    assert "dispositions" not in pending
+    assert pending["hold_dismissed_slices"] == [identity]
+
+    def payload(active, prompt):
+        return _claim_payload(
+            [beta] if _qodo_prompt(prompt) and active._state.round == hold_round + 3 else []
+        )
+
+    # A reservation does not replace the last product snapshot. The next
+    # attempt must still record the exact human decision, not a bucket rule.
+    gap = _machine(root, monkeypatch, rounds=1, payload=payload)
+    assert gap.run() != Verdict.PASS
+    state = load_state(path)
+    assert state.round_history[-1]["round"] == hold_round + 2
+    assert state.round_history[-1]["hold_dismissed_slices"] == [identity]
+    # Simulate a pre-upgrade reservation which did not persist the decision.
+    state.round_history[-2].pop("hold_dismissed_slices")
+    save_state(state, path)
+    resumed = _machine(root, monkeypatch, rounds=1, payload=payload)
+    assert resumed.run() != Verdict.PASS
+    after = load_state(path)
+    assert after.round_history[-1]["round"] == hold_round + 3
+    assert after.round_history[-1]["slice_candidate_dispositions"] == {identity: "DISMISSED"}
+    assert [finding.disposition for finding in after.findings] == [Disposition.DISMISSED]
+
+
+@pytest.mark.parametrize(
+    "damage", ["wrong-source", "old-format", "malformed-slices", "same-round-confirmed", "not-uncertain"]
+)
 def test_hold_dismissed_slice_carry_requires_same_source_uncertain_snapshot(
     review_workspace, monkeypatch, damage
 ):
     root = review_workspace
     path = root / ".code-forge" / "state.json"
-    alpha, _beta, hold_round, _alpha_identity, beta_identity = _hold_same_fingerprint_claims(
+    alpha, beta, hold_round, _alpha_identity, beta_identity = _hold_same_fingerprint_claims(
         root, monkeypatch, "alpha-beta"
     )
 
@@ -962,6 +1051,11 @@ def test_hold_dismissed_slice_carry_requires_same_source_uncertain_snapshot(
         state.round_history[-1]["source_hash"] = "other-source"
     elif damage == "old-format":
         state.round_history[-2].pop("slice_candidate_dispositions")
+    elif damage == "malformed-slices":
+        state.round_history[-2]["slice_candidate_dispositions"] = [beta_identity]
+    elif damage == "same-round-confirmed":
+        # An explicit observation on the carry row supersedes the earlier HOLD.
+        state.round_history[-1]["slice_candidate_dispositions"][beta_identity] = "CONFIRMED"
     else:
         state.round_history[-2]["slice_candidate_dispositions"][beta_identity] = "CONFIRMED"
     save_state(state, path)
@@ -970,7 +1064,7 @@ def test_hold_dismissed_slice_carry_requires_same_source_uncertain_snapshot(
         if not _qodo_prompt(prompt):
             return _claim_payload([])
         if active._state.round == hold_round + 2:
-            return _claim_payload([alpha])
+            return _claim_payload([beta])
         return _claim_payload([])
 
     with monkeypatch.context() as patch:
@@ -982,9 +1076,20 @@ def test_hold_dismissed_slice_carry_requires_same_source_uncertain_snapshot(
         )
         resumed = _machine(root, monkeypatch, rounds=1, payload=damaged_payload)
         resumed.falsifier = RealFalsifier(diff_text=DIFF)
-        assert resumed.run() != Verdict.PASS
+        before = path.read_bytes() if damage == "wrong-source" else None
+        verdict = resumed.run()
+
+    if damage == "wrong-source":
+        # The changed source invalidates the clean window before a new round.
+        assert verdict == Verdict.FAIL
+        assert any("clean proof unavailable" in error for error in resumed._state.infra_errors)
+        assert path.read_bytes() == before
+        return
+    assert verdict != Verdict.PASS
     after = load_state(path)
     row = after.round_history[-1]
+    assert row["round"] == hold_round + 2
+    assert row["slice_candidate_dispositions"] == {beta_identity: "CONFIRMED"}
     assert [f.disposition for f in after.findings] == [Disposition.CONFIRMED]
     assert row["fixpoint"] in ("RESET", "CYCLE_RESTART")
     assert row["clean_credit_action"] == "reset"
@@ -2651,6 +2756,7 @@ def test_terminal_rereads_public_floor_after_candidate_persistence(review_worksp
         ("failure-marker", "invalid acquisition producer marker"),
         ("pending-observed", "pending host round contains finalized observations"),
         ("snapshot-disposition", "invalid observed product snapshot"),
+        ("snapshot-non-mapping", "invalid observed product snapshot"),
         ("earned-transition", "earned host round lacks CLEAN observation"),
         ("reset-transition", "reset host round lacks reset observation"),
         ("snapshot-absent", "finalized host round lacks product snapshot"),
@@ -2697,6 +2803,8 @@ def test_modern_authority_reachable_corruption_guards(review_workspace, monkeypa
         row["clean_credit_action"] = "pending"
     elif damage == "snapshot-disposition":
         row["dispositions"] = {"product": "invented"}
+    elif damage == "snapshot-non-mapping":
+        row["dispositions"] = []
     elif damage == "earned-transition":
         row["fixpoint"] = "RESET"
     elif damage == "reset-transition":

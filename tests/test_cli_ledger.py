@@ -13,7 +13,14 @@ from pathlib import Path
 import pytest
 
 from code_forge.cli import _build_parser
-from code_forge.ledger import LedgerRow, TerminalState, append_row, ci_suppression_authority, iter_rows
+from code_forge.ledger import (
+    LedgerRow,
+    TerminalState,
+    append_row,
+    ci_suppression_authority,
+    iter_rows,
+    known_terminal_fingerprints,
+)
 
 _KEY_A = "a" * 64
 _KEY_B = "b" * 64
@@ -1016,7 +1023,7 @@ def _append_ledger(
     )
 
 
-def _write_raw_ledger_row(tmp_path, fingerprint, suppression_key):
+def _write_raw_ledger_row(tmp_path, fingerprint, suppression_key, *, state="UNADJUDICATED"):
     path = tmp_path / ".code-forge" / "ledger.jsonl"
     path.parent.mkdir(parents=True, exist_ok=True)
     row = {
@@ -1028,12 +1035,13 @@ def _write_raw_ledger_row(tmp_path, fingerprint, suppression_key):
         "line": 1,
         "axis_claim": "claim",
         "pass_provenance": _PASS_PROVENANCE,
-        "terminal_state": "UNADJUDICATED",
+        "terminal_state": state,
         "evidence_class": _EVIDENCE_CLASS,
         "ts": _TS,
         "suppression_key": suppression_key,
     }
-    path.write_text(json.dumps(row) + "\n", encoding="utf-8")
+    with path.open("a", encoding="utf-8") as ledger:
+        ledger.write(json.dumps(row) + "\n")
 
 
 def _adjudicate(tmp_path, fingerprint, state, *extra):
@@ -1153,29 +1161,28 @@ def test_adjudicate_rejects_non_string_suppression_key_rows(tmp_path, bad_key):
 
 
 def test_non_string_suppression_key_is_not_a_suppression_authority(tmp_path):
-    """A corrupted key is skipped; it neither dismisses nor erases a real ruling."""
+    """Only valid decisions can grant or revoke suppression, in append order."""
     _git_init(tmp_path)
-    path = tmp_path / ".code-forge" / "ledger.jsonl"
-    path.parent.mkdir(parents=True, exist_ok=True)
-    good = {
-        "fingerprint": "fp-bad-key",
-        "repo_root": str(tmp_path.resolve()),
-        "base_sha": _BASE_SHA,
-        "head_sha": _HEAD_SHA,
-        "file": "a.py",
-        "line": 1,
-        "axis_claim": "claim",
-        "pass_provenance": _PASS_PROVENANCE,
-        "terminal_state": "FIXED",
-        "evidence_class": _EVIDENCE_CLASS,
-        "ts": _TS,
-        "suppression_key": _KEY_A,
-    }
-    bad = dict(good, suppression_key=["not-a-string"], terminal_state="UNADJUDICATED")
-    path.write_text(json.dumps(good) + "\n" + json.dumps(bad) + "\n", encoding="utf-8")
-    legacy, scoped = ci_suppression_authority(tmp_path)
-    assert ("fp-bad-key", _KEY_A) in scoped
-    assert "fp-bad-key" in legacy
+    fp = "fp-bad-key"
+
+    def check(*keys):
+        expected = {fp} if keys else set()
+        assert ci_suppression_authority(tmp_path) == (expected, {(fp, key) for key in keys})
+        assert known_terminal_fingerprints(tmp_path) == expected
+
+    _write_raw_ledger_row(tmp_path, fp, ["bad"], state="FIXED")
+    check()
+    _append_ledger(tmp_path, fp, key=_KEY_A, state=TerminalState.FIXED)
+    check(_KEY_A)
+    _write_raw_ledger_row(tmp_path, fp, {"bad": True})
+    check(_KEY_A)
+    _append_ledger(tmp_path, fp, key=_KEY_B, state=TerminalState.DISPROVED)
+    check(_KEY_A, _KEY_B)
+    _write_raw_ledger_row(tmp_path, fp, None, state="ESCAPED")
+    check(_KEY_A, _KEY_B)
+    _append_ledger(tmp_path, fp, state=TerminalState.ESCAPED)
+    _write_raw_ledger_row(tmp_path, fp, 7, state="FIXED")
+    check()
 
 
 def test_adjudicate_rejects_non_string_key_even_with_explicit_key(tmp_path):

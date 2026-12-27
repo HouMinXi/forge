@@ -6655,26 +6655,16 @@ def _run_mutation_check(args, cwd: Path) -> int:
             return EXIT_CLI_ERROR
     else:
         # Uncommitted changes via git diff.
-        import subprocess
         from .git import _MACHINE_DIFF_OPTIONS
 
-        def captured_head():
-            try:
-                current = subprocess.run(
-                    ["git", "rev-parse", "HEAD"],
-                    cwd=str(cwd),
-                    capture_output=True,
-                    text=True,
-                    encoding="utf-8",
-                    errors="replace",
-                    check=False,
-                )
-            except OSError:
-                return None
-            return current.stdout.strip() if current.returncode == 0 else None
-
-        review_head = captured_head()
         try:
+            try:
+                review_head = _git_head(cwd)
+            except (OSError, RuntimeError) as exc:
+                # A missing executable rules out the diff, too. Other HEAD
+                # failures only prevent ledger decisions from being applied.
+                if isinstance(exc, FileNotFoundError):
+                    raise
             result = subprocess.run(
                 ["git", "diff", *_MACHINE_DIFF_OPTIONS, "HEAD"],
                 capture_output=True,
@@ -6782,7 +6772,13 @@ def _run_mutation_check(args, cwd: Path) -> int:
             "code-forge: mutation-check: NOTE: %s" % env_retry_note(evidence["baseline_env_retry"]),
             file=sys.stderr,
         )
-    same_head = args.diff is None and review_head is not None and captured_head() == review_head
+    same_head = False
+    if review_head is not None:
+        try:
+            same_head = _git_head(cwd) == review_head
+        except (OSError, RuntimeError):
+            # Keep the measured survivors if HEAD can no longer be verified.
+            pass
     same_source = mutation_source_guard_matches(source_guard, source_root=cwd)
     if args.diff is None and not same_source:
         print(
