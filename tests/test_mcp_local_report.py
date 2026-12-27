@@ -9,9 +9,11 @@ from unittest.mock import AsyncMock
 
 import pytest
 
-from code_forge import mcp_jobs as jobs, mcp_server as server
+from code_forge import mcp_jobs as jobs
+from code_forge import mcp_server as server
 from code_forge.local_review_report import LocalReportCapture, publish_local_review_report
 from code_forge.state import Verdict
+from tests.mcp_sdk_helpers import wire_field
 
 COUNTS = {
     "version": 1,
@@ -106,33 +108,36 @@ async def test_explicit_report_delivery_and_legacy_result(tmp_path, monkeypatch,
     release = asyncio.Event()
     monkeypatch.setattr(server, "_run_cli_budgeted", run)
     response = await server._dispatch_cli(["review"], tmp_path, None, report_version="local-v1")
-    value = response.structuredContent
+    value = wire_field(response, "structuredContent")
     if queued:
         job_id = value["job_id"]
         try:
             assert paths[0].parent.exists()
-            assert (await server.forge_job_status(job_id)).structuredContent["result"] is None
+            assert (
+                wire_field((await server.forge_job_status(job_id)), "structuredContent")["result"]
+                is None
+            )
             release.set()
             await jobs.get_job(job_id)["wait_task"]
             assert not paths[0].parent.exists()
             terminal = await server.forge_job_status(job_id)
-            assert terminal.structuredContent["status"] == "completed"
-            assert (
-                await server.forge_job_status(job_id)
-            ).structuredContent == terminal.structuredContent
+            assert wire_field(terminal, "structuredContent")["status"] == "completed"
+            assert wire_field(
+                (await server.forge_job_status(job_id)), "structuredContent"
+            ) == wire_field(terminal, "structuredContent")
             response = terminal
-            value = response.structuredContent["result"]
+            value = wire_field(response, "structuredContent")["result"]
         finally:
             jobs._jobs.pop(job_id, None)
 
     assert not paths[0].parent.exists()
-    wire = json.loads(response.model_dump_json())["structuredContent"]
+    wire = json.loads(response.model_dump_json(by_alias=True))["structuredContent"]
     wire = wire["result"] if queued else wire
     if case in {"healthy", "interruption"}:
         assert wire.pop("local_report") == _sample(verdict.value, counts)
     else:
         assert "local_report" not in wire
-    baseline = server._make_result(WIRE, code, 0, stderr).structuredContent
+    baseline = wire_field(server._make_result(WIRE, code, 0, stderr), "structuredContent")
     assert {k: v for k, v in wire.items() if k != "duration_s"} == {
         k: v for k, v in baseline.items() if k != "duration_s"
     }
@@ -211,7 +216,7 @@ async def test_timeout_with_valid_file_cannot_attest_lost_stdout():
     jid = jobs.start_job(comm, proc, max_lifetime_s=0, report_version="local-v1", local_capture=cap)
     try:
         await jobs.get_job(jid)["wait_task"]
-        result = (await server.forge_job_status(jid)).structuredContent["result"]
+        result = wire_field((await server.forge_job_status(jid)), "structuredContent")["result"]
         assert (result["verdict"], result["exit_code"]) == ("UNRELIABLE", 0)
         assert "local_report" not in result
         assert not cap.path.parent.exists()
@@ -289,8 +294,11 @@ async def test_capture_allocation_failure_still_runs_local(tmp_path, monkeypatch
         ["review", "--mode", "local"], tmp_path, None, report_version="local-v1"
     )
     assert run.call_args.args == ("review", "--mode", "local", "--report-version", "v1")
-    assert (result.structuredContent["verdict"], result.structuredContent["exit_code"]) == ("PASS", 0)
-    assert "local_report" not in result.structuredContent
+    assert (
+        wire_field(result, "structuredContent")["verdict"],
+        wire_field(result, "structuredContent")["exit_code"],
+    ) == ("PASS", 0)
+    assert "local_report" not in wire_field(result, "structuredContent")
 
 
 @pytest.mark.parametrize(

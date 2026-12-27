@@ -15,18 +15,18 @@ from io import StringIO
 from unittest.mock import MagicMock, patch
 
 import pytest
-from mcp.server.fastmcp.exceptions import ToolError
 
 from code_forge import mcp_server as server
 from code_forge.cli import _emit_ci_output
 from code_forge.disposition import Disposition
 from code_forge.mcp_jobs import (
-    ForgeResult,
     _JOB_TTL_SECONDS,
+    ForgeResult,
     _evict_stale,
     _jobs,
     get_job,
 )
+from code_forge.mcp_server import ToolError
 from code_forge.report_presentation import parse_report_classification, wire_to_json
 from code_forge.state import Mode, State, StateFinding, Verdict, save_state
 
@@ -200,6 +200,7 @@ class TestJobLifecycle:
         """Test-owned TTL override; production constant stays 3600.0."""
         assert _JOB_TTL_SECONDS == 3600.0
         import time as time_mod
+
         import code_forge.mcp_jobs as jobs_mod
 
         monkeypatch.setattr(jobs_mod, "_JOB_TTL_SECONDS", 0.05)
@@ -236,6 +237,7 @@ class TestJobLifecycle:
     @pytest.mark.asyncio
     async def test_evicted_job_is_unknown(self, monkeypatch):
         import time as time_mod
+
         import code_forge.mcp_jobs as jobs_mod
 
         monkeypatch.setattr(jobs_mod, "_JOB_TTL_SECONDS", 0.01)

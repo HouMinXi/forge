@@ -4,15 +4,15 @@
 from __future__ import annotations
 
 import asyncio
-from contextlib import suppress
 import json
 import os
-from pathlib import Path
 import select
 import signal
 import subprocess
 import sys
 import time
+from contextlib import suppress
+from pathlib import Path
 from unittest.mock import Mock
 
 import anyio
@@ -21,6 +21,7 @@ import yaml
 
 from code_forge import mcp_jobs, mcp_server
 from code_forge.trust import record_trust
+from tests.mcp_sdk_helpers import MCP_V2
 
 pytestmark = pytest.mark.skipif(
     not sys.platform.startswith("linux") or not hasattr(os, "pidfd_open"),
@@ -406,11 +407,18 @@ def test_real_sdk_budgeted_request_cancellation(owned_cli, tmp_path):
         assert (root / "term").read_text() == str(signal.SIGTERM)
         assert not list(tmp.glob("forge-stderr-*.log"))
         send({"jsonrpc": "2.0", "id": 3, "method": "ping"})
-        replies = [response(), response()]
-        assert {row.get("id") for row in replies} == {2, 3}
-        cancelled = next(row for row in replies if row.get("id") == 2)
-        assert cancelled.get("error", {}).get("message") == "Request cancelled"
-        assert next(row for row in replies if row.get("id") == 3).get("result") == {}
+        if MCP_V2:
+            # SDK 2.x follows the spec by not replying to a cancelled request.
+            assert response() == {"jsonrpc": "2.0", "id": 3, "result": {}}
+            send({"jsonrpc": "2.0", "id": 4, "method": "ping"})
+            assert response() == {"jsonrpc": "2.0", "id": 4, "result": {}}
+            assert not select.select([server.stdout], [], [], 0)[0]
+        else:
+            replies = [response(), response()]
+            assert {row.get("id") for row in replies} == {2, 3}
+            cancelled = next(row for row in replies if row.get("id") == 2)
+            assert cancelled.get("error", {}).get("message") == "Request cancelled"
+            assert next(row for row in replies if row.get("id") == 3).get("result") == {}
     finally:
         primary_error = sys.exc_info()[1]
         try:

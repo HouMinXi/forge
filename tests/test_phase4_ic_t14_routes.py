@@ -24,6 +24,7 @@ from code_forge.cli import _emit_ci_output
 from code_forge.disposition import Disposition
 from code_forge.sarif import format_classification_line, format_summary
 from code_forge.state import Mode, State, StateFinding, Verdict, save_state
+from tests.mcp_sdk_helpers import wire_field
 
 CLASS_LINE_RE = re.compile(r"^code-forge: classification\b", re.M)
 LEGACY_SUMMARY_RE = re.compile(r"^code-forge: (PASS|FAIL|ESCALATED|PENDING)\b", re.M)
@@ -154,7 +155,7 @@ class TestIncludeMcpRoutes:
     async def test_inline_make_result_carries_block(self, state_dir, registry):
         stdout = _ci_sarif_stdout(state_dir, registry)
         result = server._make_result(stdout, 1, 1.25, "legacy\n")
-        data = result.structuredContent
+        data = wire_field(result, "structuredContent")
         assert data["findings_count"] == 1
         rc = data["report_classification"]
         assert rc["availability"] == "available"
@@ -164,7 +165,9 @@ class TestIncludeMcpRoutes:
 
     async def test_shared_reader_parity_inline_handler_sdk(self, monkeypatch, state_dir, registry):
         stdout = _ci_sarif_stdout(state_dir, registry)
-        inline = server._make_result(stdout, 1, 2.0, "").structuredContent["report_classification"]
+        inline = wire_field(server._make_result(stdout, 1, 2.0, ""), "structuredContent")[
+            "report_classification"
+        ]
 
         entry = {
             "status": "completed",
@@ -178,16 +181,16 @@ class TestIncludeMcpRoutes:
         }
         monkeypatch.setattr(server, "get_job", lambda job_id: entry)
         handler = await server.forge_job_status("job-t14")
-        handler_rc = handler.structuredContent["result"]["report_classification"]
+        handler_rc = wire_field(handler, "structuredContent")["result"]["report_classification"]
 
         sdk = await server.mcp.call_tool("forge_job_status", {"job_id": "job-t14"})
-        sdk_rc = sdk.structuredContent["result"]["report_classification"]
+        sdk_rc = wire_field(sdk, "structuredContent")["result"]["report_classification"]
 
         assert inline == handler_rc == sdk_rc
         assert inline["availability"] == "available"
 
     async def test_empty_stdout_unavailable_no_report(self):
-        data = server._make_result("", 0, 0.1, "").structuredContent
+        data = wire_field(server._make_result("", 0, 0.1, ""), "structuredContent")
         rc = data["report_classification"]
         assert rc["availability"] == "unavailable"
         assert rc["unavailable_reason"] == "no-report"
@@ -204,7 +207,7 @@ class TestPreserveGateCheck:
     def test_gate_like_stdout_unavailable(self):
         # Realistic gate-check text is not a SARIF document.
         gate_out = "forge: NEW test failures detected\n  - tests/a.py::t\n"
-        data = server._make_result(gate_out, 1, 0.5, "").structuredContent
+        data = wire_field(server._make_result(gate_out, 1, 0.5, ""), "structuredContent")
         rc = data["report_classification"]
         assert rc["availability"] == "unavailable"
         assert rc["unavailable_reason"] in ("no-report", "invalid-report")
@@ -212,7 +215,7 @@ class TestPreserveGateCheck:
         assert data["findings_count"] is None or data["findings"] is None
 
     def test_empty_gate_stdout_no_report(self):
-        data = server._make_result("", 0, 0.1, "").structuredContent
+        data = wire_field(server._make_result("", 0, 0.1, ""), "structuredContent")
         assert data["report_classification"]["unavailable_reason"] == "no-report"
 
 
@@ -346,7 +349,7 @@ class TestNoClaimInprocess:
     def test_inprocess_result_does_not_deliver_classification(self):
         result = server._make_inprocess_result(Verdict.PASS, 0, 1.0)
         # Field may appear as None via model default; must not be an available block.
-        rc = result.structuredContent.get("report_classification")
+        rc = wire_field(result, "structuredContent").get("report_classification")
         assert rc is None
 
 
@@ -399,7 +402,7 @@ class TestWiredF1AndSharedReader:
         assert sarif["runs"][0]["results"] == []
         assert "report_classification" in sarif["runs"][0]["properties"]
         assert CLASS_LINE_RE.search(stderr)
-        data = server._make_result(stdout, 4, 1.0, "").structuredContent
+        data = wire_field(server._make_result(stdout, 4, 1.0, ""), "structuredContent")
         # Legacy numeric count remains 0 (capacity is diagnostic, not product result).
         assert data["findings_count"] == 0
         rc = data["report_classification"]

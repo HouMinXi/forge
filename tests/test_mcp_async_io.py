@@ -9,11 +9,12 @@ from unittest.mock import AsyncMock
 
 import pytest
 from anyio import BrokenResourceError, ClosedResourceError, EndOfStream
-from mcp.shared.exceptions import McpError
 from mcp.types import ErrorData, ListRootsResult, Root
 from pydantic import ValidationError
 
 import code_forge.mcp_server as server
+from code_forge.mcp_server import McpError
+from tests.mcp_sdk_helpers import MCP_V2, rpc_message, rpc_root, wire_field
 
 
 def context(roots=(), error=None, capable=True):
@@ -173,7 +174,7 @@ def invalid_roots():
 @pytest.mark.parametrize(
     "error",
     [
-        McpError(ErrorData(code=-32603, message="closed")),
+        McpError(-32603, "closed") if MCP_V2 else McpError(ErrorData(code=-32603, message="closed")),
         BrokenResourceError(),
         ClosedResourceError(),
         EndOfStream(),
@@ -284,7 +285,7 @@ async def test_job_tail_worker_snapshot_and_cancellation(cancel, tmp_path, monke
             text = result.content[0].text
             expected = log.read_bytes()[-2048:].decode(errors="replace").strip()
             assert text == "Job job: running (5s)\n--- progress ---\n" + expected
-            assert result.structuredContent == {
+            assert wire_field(result, "structuredContent") == {
                 "job_id": "job",
                 "status": "running",
                 "poll_after_seconds": 10,
@@ -339,7 +340,6 @@ async def test_real_sdk_roots_failures_keep_retry_contract(response_kind, tmp_pa
         Implementation,
         InitializeRequestParams,
         JSONRPCError,
-        JSONRPCMessage,
         JSONRPCResponse,
         RootsCapability,
         ServerCapabilities,
@@ -347,6 +347,82 @@ async def test_real_sdk_roots_failures_keep_retry_contract(response_kind, tmp_pa
 
     to_server, server_reader = anyio.create_memory_object_stream(1)
     server_writer, from_server = anyio.create_memory_object_stream(1)
+    if MCP_V2:
+        from mcp.server.connection import Connection
+        from mcp.shared.jsonrpc_dispatcher import JSONRPCDispatcher
+
+        dispatcher = JSONRPCDispatcher(server_reader, server_writer)
+        connection = Connection(
+            dispatcher,
+            protocol_version="2025-11-25",
+            client_params=InitializeRequestParams(
+                protocolVersion="2025-11-25",
+                capabilities=ClientCapabilities(roots=RootsCapability()),
+                clientInfo=Implementation(name="test", version="1"),
+            ),
+        )
+        session = ServerSession(dispatcher, connection)
+        ctx = SimpleNamespace(session=session)
+        monkeypatch.setattr(server, "_resolve_workspace", lambda: tmp_path)
+
+        async def unexpected(*args):
+            pytest.fail("unexpected inbound request")
+
+        async with to_server, from_server, anyio.create_task_group() as group:
+            await group.start(dispatcher.run, unexpected, unexpected)
+            if response_kind == "closed-channel":
+                await from_server.aclose()
+            for _ in range(2):
+                task = asyncio.create_task(server._workspace_for(ctx))
+                try:
+                    if response_kind != "closed-channel":
+                        request = rpc_root((await from_server.receive()).message)
+                        assert request.method == "roots/list"
+                        if response_kind == "rpc-error":
+                            response = JSONRPCError(
+                                jsonrpc="2.0",
+                                id=request.id,
+                                error=ErrorData(code=-32603, message="closed"),
+                            )
+                        else:
+                            response = JSONRPCResponse(
+                                jsonrpc="2.0", id=request.id, result={"roots": [None]}
+                            )
+                        await to_server.send(SessionMessage(message=rpc_message(response)))
+                    assert await asyncio.wait_for(task, 3) == tmp_path
+                    assert server._workspace_cache.value is None
+                    assert not dispatcher._pending
+                finally:
+                    task.cancel()
+                    await asyncio.gather(task, return_exceptions=True)
+            assert dispatcher._next_id == 2
+            if response_kind != "closed-channel":
+                # A later successful lookup belongs to the connection, even
+                # though the SDK creates a new per-request session proxy.
+                task = asyncio.create_task(server._workspace_for(ctx))
+                try:
+                    request = rpc_root((await from_server.receive()).message)
+                    await to_server.send(
+                        SessionMessage(
+                            message=rpc_message(
+                                JSONRPCResponse(
+                                    jsonrpc="2.0",
+                                    id=request.id,
+                                    result={"roots": [{"uri": tmp_path.as_uri()}]},
+                                )
+                            )
+                        )
+                    )
+                    assert await asyncio.wait_for(task, 3) == tmp_path
+                    next_ctx = SimpleNamespace(session=ServerSession(dispatcher, connection))
+                    assert next_ctx.session is not session
+                    assert await asyncio.wait_for(server._workspace_for(next_ctx), 3) == tmp_path
+                    assert dispatcher._next_id == 3 and not dispatcher._pending
+                finally:
+                    task.cancel()
+                    await asyncio.gather(task, return_exceptions=True)
+            await to_server.aclose()
+        return
     options = InitializationOptions(
         server_name="test", server_version="1", capabilities=ServerCapabilities()
     )
@@ -365,7 +441,7 @@ async def test_real_sdk_roots_failures_keep_retry_contract(response_kind, tmp_pa
                 task = asyncio.create_task(server._workspace_for(ctx))
                 try:
                     if response_kind != "closed-channel":
-                        request = (await from_server.receive()).message.root
+                        request = rpc_root((await from_server.receive()).message)
                         assert request.method == "roots/list"
                         if response_kind == "rpc-error":
                             response = JSONRPCError(
@@ -377,7 +453,7 @@ async def test_real_sdk_roots_failures_keep_retry_contract(response_kind, tmp_pa
                             response = JSONRPCResponse(
                                 jsonrpc="2.0", id=request.id, result={"roots": [None]}
                             )
-                        await to_server.send(SessionMessage(message=JSONRPCMessage(response)))
+                        await to_server.send(SessionMessage(message=rpc_message(response)))
                     assert await asyncio.wait_for(task, 3) == tmp_path
                     assert server._workspace_cache.value is None
                     assert not session._response_streams

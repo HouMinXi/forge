@@ -5,18 +5,19 @@
 from __future__ import annotations
 
 import asyncio
-from copy import deepcopy
 import json
 import socket
 import subprocess
 import time
+from copy import deepcopy
 from unittest.mock import Mock
 
 import pytest
-from mcp.types import JSONRPCMessage, JSONRPCResponse
+from mcp.types import JSONRPCResponse
 
 from code_forge import mcp_server as server
 from code_forge.mcp_jobs import ForgeResult
+from tests.mcp_sdk_helpers import rpc_message, wire_field
 
 
 @pytest.fixture(autouse=True)
@@ -79,14 +80,14 @@ def wire_result(result):
         id=1,
         result=result.model_dump(by_alias=True, mode="json", exclude_none=True),
     )
-    wire = JSONRPCMessage(response).model_dump_json(by_alias=True, exclude_none=True)
+    wire = rpc_message(response).model_dump_json(by_alias=True, exclude_none=True)
     return json.loads(wire.encode("utf-8"))["result"]
 
 
 async def consume(monkeypatch, route, stdout, *, exit_code=1, status="completed", stderr=""):
     if route == "inline":
         result = server._make_result(stdout, exit_code, 12.345, stderr)
-        data = result.structuredContent
+        data = wire_field(result, "structuredContent")
     else:
         entry = {
             "status": status,
@@ -106,12 +107,12 @@ async def consume(monkeypatch, route, stdout, *, exit_code=1, status="completed"
             else await server.forge_job_status("job")
         )
         assert entry == before
-        assert result.structuredContent["status"] == status
-        assert result.structuredContent["poll_after_seconds"] is None
-        data = result.structuredContent["result"]
-    assert result.isError is False
+        assert wire_field(result, "structuredContent")["status"] == status
+        assert wire_field(result, "structuredContent")["poll_after_seconds"] is None
+        data = wire_field(result, "structuredContent")["result"]
+    assert wire_field(result, "isError") is False
     wire = wire_result(result)
-    assert wire["structuredContent"] == result.structuredContent
+    assert wire["structuredContent"] == wire_field(result, "structuredContent")
     return result, data
 
 
@@ -399,11 +400,11 @@ async def test_running_result_remains_none_and_entry_immutable(monkeypatch, rout
         if route == "sdk"
         else await server.forge_job_status("job")
     )
-    assert result.structuredContent == {
+    assert wire_field(result, "structuredContent") == {
         "job_id": "job",
         "status": "running",
         "poll_after_seconds": 10,
         "result": None,
     }
     assert entry == before
-    assert wire_result(result)["structuredContent"] == result.structuredContent
+    assert wire_result(result)["structuredContent"] == wire_field(result, "structuredContent")

@@ -19,6 +19,7 @@ import anyio
 import pytest
 
 from code_forge import mcp_server
+from tests.mcp_sdk_helpers import wire_field
 
 pytestmark = pytest.mark.skipif(os.name != "posix", reason="POSIX process-group fixture")
 
@@ -830,8 +831,8 @@ async def test_forge_trust_reports_timeout_result(cli_child, monkeypatch):
     started = time.monotonic()
     result = await mcp_server.forge_trust()
     assert time.monotonic() - started < 30
-    assert result.structuredContent["exit_code"] == 6
-    output = result.structuredContent["output"]
+    assert wire_field(result, "structuredContent")["exit_code"] == 6
+    output = wire_field(result, "structuredContent")["output"]
     assert "TIMEOUT: code-forge trust did not finish within 0.5s" in output
     assert result.content[0].text == output
     pid = int(ready.read_text(encoding="ascii"))

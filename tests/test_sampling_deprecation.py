@@ -8,8 +8,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
-from code_forge.mcp_server import forge_gate_check, forge_resolve_outlet, forge_review
-from mcp.server.fastmcp.exceptions import ToolError
+from code_forge.mcp_server import ToolError, forge_gate_check, forge_resolve_outlet, forge_review
 
 REMOVED = "sampling outlet was removed"
 

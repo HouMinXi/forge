@@ -20,7 +20,6 @@ import yaml
 
 from code_forge.workspace import resolve_workspace
 
-
 # -- Registry map ---------------------------------------------------------
 
 
@@ -247,7 +246,8 @@ def _check_handshake() -> tuple[bool, str]:
         async with stdio_client(params) as (read, write):
             async with ClientSession(read, write) as session:
                 result = await asyncio.wait_for(session.initialize(), 15)
-                name = result.serverInfo.name if result.serverInfo else "unknown"
+                info = getattr(result, "server_info", getattr(result, "serverInfo", None))
+                name = info.name if info else "unknown"
                 return (True, name)
 
     coro = _async()

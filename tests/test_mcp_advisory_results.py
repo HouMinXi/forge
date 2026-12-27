@@ -5,9 +5,9 @@
 from __future__ import annotations
 
 import asyncio
-from copy import deepcopy
 import socket
 import threading
+from copy import deepcopy
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -15,7 +15,7 @@ import pytest
 from mcp.types import CallToolResult, TextContent
 
 from code_forge import mcp_server as server
-
+from tests.mcp_sdk_helpers import wire_field
 
 TERMINAL_CASES = [
     pytest.param("completed", "PASS", 0, id="completed-pass-0"),
@@ -74,7 +74,7 @@ async def poll(sdk: bool) -> CallToolResult:
     assert isinstance(result, CallToolResult)
     assert len(result.content) == 1
     assert isinstance(result.content[0], TextContent)
-    assert result.isError is False
+    assert wire_field(result, "isError") is False
     return result
 
 
@@ -119,10 +119,13 @@ async def test_terminal_text_preserves_exact_structured_output(
         },
     }
     # IC-02 additive report_classification on ForgeResult (ignore for legacy shape).
-    assert "report_classification" in (result.structuredContent.get("result") or {})
-    assert _without_report_classification(result.structuredContent) == expected
+    assert "report_classification" in (wire_field(result, "structuredContent").get("result") or {})
+    assert _without_report_classification(wire_field(result, "structuredContent")) == expected
     header = f"Job job {status}: {verdict} (exit {exit_code})"
-    assert result.content[0].text == header + "\n" + result.structuredContent["result"]["output"]
+    assert (
+        result.content[0].text
+        == header + "\n" + wire_field(result, "structuredContent")["result"]["output"]
+    )
     assert entry == before
 
 
@@ -141,7 +144,7 @@ async def test_terminal_empty_and_whitespace_output(monkeypatch, status, verdict
 
     result = await poll(True)
 
-    assert result.structuredContent["result"]["output"] == output
+    assert wire_field(result, "structuredContent")["result"]["output"] == output
     header = f"Job job {status}: {verdict} (exit {exit_code})"
     assert result.content[0].text == header + ("\n" + output if output else "")
 
@@ -173,8 +176,8 @@ def test_immediate_result_keeps_current_text_format(exit_code, verdict, advisory
         "output": expected_output,
     }
     # IC-02 additive report_classification on immediate ForgeResult.
-    assert "report_classification" in result.structuredContent
-    assert _without_report_classification(result.structuredContent) == expected
+    assert "report_classification" in wire_field(result, "structuredContent")
+    assert _without_report_classification(wire_field(result, "structuredContent")) == expected
 
 
 @pytest.mark.asyncio
@@ -194,7 +197,7 @@ async def test_running_status_keeps_progress_format(monkeypatch, tmp_path, sdk, 
     if progress:
         expected_text += "\n--- progress ---\n" + progress.strip()
     assert result.content[0].text == expected_text
-    assert result.structuredContent == {
+    assert wire_field(result, "structuredContent") == {
         "job_id": "job",
         "status": "running",
         "poll_after_seconds": 10,
@@ -259,6 +262,6 @@ async def test_stdout_lost_note_is_visible_on_exit_zero(monkeypatch):
         },
     )
     result = await poll(False)
-    data = result.structuredContent["result"]
+    data = wire_field(result, "structuredContent")["result"]
     assert data["verdict"] == "UNRELIABLE"
     assert "stdout lost: process exited at timeout boundary" in data["output"]

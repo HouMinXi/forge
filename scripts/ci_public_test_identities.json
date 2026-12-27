@@ -24332,6 +24332,7 @@
     "tests/test_mcp_server.py::test_whole_file_escape_keeps_value_error",
     "tests/test_mcp_settings_resolution.py::test_import_probe_uses_its_source_root[False]",
     "tests/test_mcp_settings_resolution.py::test_import_probe_uses_its_source_root[True]",
+    "tests/test_mcp_settings_resolution.py::test_mcp_sdk_stdio_protocols",
     "tests/test_mcp_settings_resolution.py::test_server_import_with_warnings_as_errors",
     "tests/test_mcp_simple_cancel.py::test_anyio_cancel_shield_waits_cooperatively_for_cleanup",
     "tests/test_mcp_simple_cancel.py::test_anyio_scope_cancel_reaps_real_cli_child",

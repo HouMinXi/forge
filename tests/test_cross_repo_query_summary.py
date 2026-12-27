@@ -4,23 +4,24 @@
 
 from __future__ import annotations
 
-from contextlib import closing
 import hashlib
 import json
 import sqlite3
 import sys
+from contextlib import closing
 from pathlib import Path
 
 import pytest
 
 from code_forge import cross_repo_impact as impact
-from tests import test_cross_repo_capture as capture_tests
-from tests import test_cross_repo_immediate_diagnostic as immediate
-from tests.test_cross_repo_diagnostic_gate import native_ci_input as native_ci_input
-from tests import test_cross_repo_native_consumer_chain as native_consumer
-from tests import test_cross_repo_persistent_diagnostic as persistent
 from code_forge._sqlite_uri import readonly_uri
 from code_forge.source import compute_source_hash
+from tests import test_cross_repo_capture as capture_tests
+from tests import test_cross_repo_immediate_diagnostic as immediate
+from tests import test_cross_repo_native_consumer_chain as native_consumer
+from tests import test_cross_repo_persistent_diagnostic as persistent
+from tests.mcp_sdk_helpers import wire_field
+from tests.test_cross_repo_diagnostic_gate import native_ci_input as native_ci_input
 
 DIFF = immediate.DIFF
 graphs = immediate.graphs
@@ -492,7 +493,7 @@ async def test_actual_cli_mcp_child_transports_query_summary(
             ),
             timeout=45,
         )
-        job_id = response.structuredContent.get("job_id")
+        job_id = wire_field(response, "structuredContent").get("job_id")
         if job_id is not None:
             job = mcp_jobs.get_job(job_id)
         assert (job is not None) is background
@@ -507,11 +508,11 @@ async def test_actual_cli_mcp_child_transports_query_summary(
             (fixture.control / "release").touch()
             await asyncio.wait_for(asyncio.shield(job["wait_task"]), timeout=15)
             response = await mcp_server.forge_job_status(job_id)
-            result = response.structuredContent["result"]
+            result = wire_field(response, "structuredContent")["result"]
             assert job["comm_task"].done() and job["wait_task"].done()
             assert communication_tasks == [job["comm_task"]]
         else:
-            result = response.structuredContent
+            result = wire_field(response, "structuredContent")
         assert len(processes) == len(communication_tasks) == 1
         assert communication_tasks[0].done()
         assert processes[0].returncode == (0 if verdict == "PASS" else 1), result
@@ -596,12 +597,12 @@ def test_named_target_summary_preserves_natural_gate_and_receipt_bytes(
     The reviewed diff is docs-only; the deliberately named graph node makes the
     genuine direct-caller branch reachable. This is not mutation or HOLD proof.
     """
-    from contextlib import redirect_stderr, redirect_stdout
-    from copy import deepcopy
-    from dataclasses import replace
     import io
     import os
     import threading
+    from contextlib import redirect_stderr, redirect_stdout
+    from copy import deepcopy
+    from dataclasses import replace
     from unittest.mock import patch
 
     from code_forge import cli, cross_repo
