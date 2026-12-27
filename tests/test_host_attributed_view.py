@@ -9,12 +9,14 @@ share them.
 """
 
 import hashlib
+
 import pytest
 
 from code_forge.disposition import Disposition
 from code_forge.host_attributed_view import host_attributed_report
 from code_forge.state import Mode, State, StateFinding, Verdict
 from tests import _review_harness as _harness
+from tests.mcp_sdk_helpers import wire_field
 
 
 def _interrupt(pass_name, *, kind, is_timeout=False):
@@ -448,7 +450,7 @@ def _ci_round(fault):
         from code_forge.mcp_server import _make_result
 
         counts = json.loads(stdout)["runs"][0]["properties"]["hostAttribution"]
-        mcp = _make_result(stdout, 1, 0.0, stderr).structuredContent
+        mcp = wire_field(_make_result(stdout, 1, 0.0, stderr), "structuredContent")
         assert mcp["host_attribution"] == counts
         assert mcp["findings_count"] == 2
         assert mcp["verdict"] == "FAIL"
@@ -586,7 +588,7 @@ def test_ci_mixed_failure_keeps_the_receipt(tmp_path):
             "code-forge: host-attribution remaining-product-path=1 interrupts=1 receipt-blocks=1"
             in stderr.splitlines()
         )
-        mcp = _make_result(stdout, 1, 0.0, stderr).structuredContent
+        mcp = wire_field(_make_result(stdout, 1, 0.0, stderr), "structuredContent")
         assert mcp["host_attribution"] == {
             "version": 1,
             "remainingProductPathCount": 1,
@@ -596,7 +598,7 @@ def test_ci_mixed_failure_keeps_the_receipt(tmp_path):
         assert mcp["findings_count"] == 3
         assert mcp["verdict"] == "FAIL"
         without_binding, _ = _once_more(state_path)
-        unavailable = _make_result(without_binding, 1, 0.0).structuredContent
+        unavailable = wire_field(_make_result(without_binding, 1, 0.0), "structuredContent")
         assert "host_attribution" not in unavailable
         assert unavailable["findings_count"] == 3
     finally:
@@ -871,7 +873,7 @@ def test_earned_credit_and_live_attribution_agree(
     assert f"code-forge: {verdict} findings={legacy_count}" in stderr
     if mixed:
         assert any("constructed product defect" in row["message"]["text"] for row in run["results"])
-    mcp = _make_result(stdout, verdict_to_exit(result), 0.0, stderr).structuredContent
+    mcp = wire_field(_make_result(stdout, verdict_to_exit(result), 0.0, stderr), "structuredContent")
     assert mcp["host_attribution"] == expected
     assert mcp["findings_count"] == legacy_count
     assert mcp["verdict"] == verdict
@@ -1032,8 +1034,8 @@ def test_truncation_recovery_does_not_transfer_limit_evidence_between_records():
 def test_real_l1_receipts_report_only_recorded_recovery(
     offline_workspace, monkeypatch, response_evidence
 ):
-    from dataclasses import replace
     import json
+    from dataclasses import replace
 
     from code_forge import llm_invoke
     from code_forge.cli import _local_terminal_summary
@@ -1100,8 +1102,8 @@ def test_recovery_capture_rejects_wrong_receipt_identity(fault):
 def test_terminal_summary_omits_previous_cycle_checklist_without_final_receipt_batch(
     offline_workspace, monkeypatch
 ):
-    from dataclasses import replace
     import json
+    from dataclasses import replace
 
     from code_forge import llm_invoke, receipt
     from code_forge.cli import _local_terminal_summary

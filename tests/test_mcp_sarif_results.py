@@ -5,20 +5,21 @@
 from __future__ import annotations
 
 import asyncio
-from copy import deepcopy
 import hashlib
 import json
 import socket
+from copy import deepcopy
 from unittest.mock import Mock
 
 import pytest
-from mcp.types import JSONRPCMessage, JSONRPCResponse
+from mcp.types import JSONRPCResponse
 
 from code_forge import mcp_server as server
 from code_forge.disposition import Disposition
 from code_forge.llm_invoke import LLMInvokeError
 from code_forge.sarif import build_sarif_log
 from code_forge.state import Mode, State, StateFinding, Verdict, record_provider_failure
+from tests.mcp_sdk_helpers import rpc_message, wire_field
 
 
 @pytest.fixture(autouse=True)
@@ -82,7 +83,7 @@ def test_inline_public_result_preserves_sarif_projection(report):
     stdout = " \n" + json.dumps(report) + "\n\t"
     stderr = " diagnostic\n\n"
     result = server._make_result(stdout, 1, 12.345, stderr)
-    data = result.structuredContent
+    data = wire_field(result, "structuredContent")
     assert data["findings_count"] == 2, "published SARIF findings must be counted"
     assert data["findings"] == report["runs"][0]["results"]
     assert data["receipt_audit"] == report["runs"][0]["properties"]["receiptAudit"]
@@ -107,7 +108,7 @@ async def consume(
 ):
     if route == "inline":
         result = server._make_result(stdout, exit_code, duration, stderr, report_version)
-        return result, result.structuredContent
+        return result, wire_field(result, "structuredContent")
     entry = {
         "status": status,
         "result": {
@@ -129,9 +130,9 @@ async def consume(
         if route == "sdk"
         else await server.forge_job_status("job")
     )
-    assert result.isError is False
+    assert wire_field(result, "isError") is False
     assert entry == before
-    return result, result.structuredContent["result"]
+    return result, wire_field(result, "structuredContent")["result"]
 
 
 ROUTES = ["inline", "handler", "sdk"]
@@ -170,7 +171,7 @@ async def test_actual_sarif_routes_keep_text_and_metadata(
         assert result.content[0].text == expected
     else:
         assert result.content[0].text == f"Job job {status}: {verdict} (exit {exit_code})\n" + expected
-    assert result.model_dump_json().encode("utf-8")
+    assert result.model_dump_json(by_alias=True).encode("utf-8")
 
 
 @pytest.mark.asyncio
@@ -191,7 +192,7 @@ async def test_known_results_and_independent_audit(monkeypatch, report, route, c
     assert data["receipt_audit"] == run["properties"].get("receiptAudit")
     assert "disposition" not in data["findings"][0] if count else data["findings"] == []
     assert "providerDiagnostics" not in data
-    assert result.model_dump_json().encode("utf-8")
+    assert result.model_dump_json(by_alias=True).encode("utf-8")
 
 
 def damaged_report(report, damage):
@@ -281,7 +282,7 @@ async def test_malformed_reports_remain_unknown(monkeypatch, report, route, dama
     assert data["findings_count"] is None
     assert data["findings"] is None and data["receipt_audit"] is None
     assert data["output"] == stdout + "\n--- stderr ---\n original stderr\n"
-    assert result.model_dump_json().encode("utf-8")
+    assert result.model_dump_json(by_alias=True).encode("utf-8")
 
 
 @pytest.mark.asyncio
@@ -325,7 +326,7 @@ async def test_invalid_json_is_not_extracted(monkeypatch, report, route, invalid
     assert data["findings_count"] is None
     assert data["findings"] is None and data["receipt_audit"] is None
     assert data["output"] == stdout
-    assert result.model_dump_json().encode("utf-8")
+    assert result.model_dump_json(by_alias=True).encode("utf-8")
 
 
 @pytest.mark.asyncio
@@ -343,8 +344,8 @@ def test_valid_utf8_and_finite_metadata_are_preserved(report):
     document["runs"][0]["results"][0]["message"]["text"] = "\U0001f600 caf\u00e9"
     document["runs"][0]["results"][0]["properties"]["number"] = 1.25
     result = server._make_result(json.dumps(document, ensure_ascii=False), 1, 0)
-    assert result.structuredContent["findings"] == document["runs"][0]["results"]
-    assert result.model_dump_json().encode("utf-8")
+    assert wire_field(result, "structuredContent")["findings"] == document["runs"][0]["results"]
+    assert result.model_dump_json(by_alias=True).encode("utf-8")
 
 
 @pytest.mark.parametrize("extra", [0, 1], ids=["exact-character-cap", "over-character-cap"])
@@ -352,11 +353,11 @@ def test_report_character_limit_keeps_original_text(report, extra):
     stdout = json.dumps(report)
     stdout += " " * (server._MAX_SARIF_REPORT_CHARS - len(stdout) + extra)
     result = server._make_result(stdout, 1, 0)
-    assert result.structuredContent["findings_count"] == (None if extra else 2)
-    assert result.structuredContent["output"] == stdout
+    assert wire_field(result, "structuredContent")["findings_count"] == (None if extra else 2)
+    assert wire_field(result, "structuredContent")["output"] == stdout
     if extra:
-        assert result.structuredContent["findings"] is None
-        assert result.structuredContent["receipt_audit"] is None
+        assert wire_field(result, "structuredContent")["findings"] is None
+        assert wire_field(result, "structuredContent")["receipt_audit"] is None
 
 
 @pytest.mark.parametrize("operation", ["loads", "dumps"])
@@ -382,7 +383,7 @@ def test_sdk_serialization_rejects_unpaired_structured_surrogate():
         Verdict.FAIL, 1, 0, findings=[{"message": {"text": "\ud800"}}]
     )
     with pytest.raises((UnicodeEncodeError, PydanticSerializationError)):
-        result.model_dump_json().encode("utf-8")
+        result.model_dump_json(by_alias=True).encode("utf-8")
 
 
 def full_wire_result(result):
@@ -392,7 +393,7 @@ def full_wire_result(result):
         id=1,
         result=result.model_dump(by_alias=True, mode="json", exclude_none=True),
     )
-    wire = JSONRPCMessage(response).model_dump_json(by_alias=True, exclude_none=True)
+    wire = rpc_message(response).model_dump_json(by_alias=True, exclude_none=True)
     return json.loads(wire.encode("utf-8"))["result"]
 
 
@@ -587,7 +588,7 @@ async def test_shallow_container_breadth_at_character_cap(monkeypatch, route, se
 def test_oversize_report_is_labelled_not_just_uncounted(report):
     stdout = json.dumps(report)
     stdout += " " * (server._MAX_SARIF_REPORT_CHARS - len(stdout) + 1)
-    data = server._make_result(stdout, 1, 0).structuredContent
+    data = wire_field(server._make_result(stdout, 1, 0), "structuredContent")
     assert data["findings_count"] is None
     assert data["findings_count_status"] == OVERSIZE
 
@@ -598,13 +599,13 @@ def test_oversize_report_is_labelled_not_just_uncounted(report):
     ids=["text", "truncated-json", "wrong-shape", "no-run"],
 )
 def test_unparseable_report_is_labelled_not_just_uncounted(stdout):
-    data = server._make_result(stdout, 0, 0).structuredContent
+    data = wire_field(server._make_result(stdout, 0, 0), "structuredContent")
     assert data["findings_count"] is None
     assert data["findings_count_status"] == UNPARSEABLE
 
 
 def test_readable_report_has_no_count_status(report):
-    data = server._make_result(json.dumps(report), 1, 0).structuredContent
+    data = wire_field(server._make_result(json.dumps(report), 1, 0), "structuredContent")
     assert data["findings_count"] == 2
     assert data["findings_count_status"] is None
 
@@ -640,35 +641,37 @@ def _other_driver_report(report):
 @pytest.mark.parametrize("stdout", ["", " \t\r\n"], ids=["empty", "whitespace"])
 @pytest.mark.parametrize("exit_code", REPORT_EXITS + NO_REPORT_EXITS)
 def test_blank_stdout_is_no_report_for_every_exit_code(stdout, exit_code):
-    data = server._make_result(stdout, exit_code, 0).structuredContent
+    data = wire_field(server._make_result(stdout, exit_code, 0), "structuredContent")
     assert data["findings_count"] is None
     assert data["findings_count_status"] == NO_REPORT
 
 
 @pytest.mark.parametrize("exit_code", NO_REPORT_EXITS)
 def test_exit_that_never_reports_labels_text_stdout_no_report(exit_code):
-    data = server._make_result("partial output", exit_code, 0).structuredContent
+    data = wire_field(server._make_result("partial output", exit_code, 0), "structuredContent")
     assert data["findings_count_status"] == NO_REPORT
 
 
 @pytest.mark.parametrize("exit_code", REPORT_EXITS)
 def test_report_exit_with_invalid_stdout_is_unparseable(exit_code):
     for stdout in ("not a report", "{not json", "[]"):
-        data = server._make_result(stdout, exit_code, 0).structuredContent
+        data = wire_field(server._make_result(stdout, exit_code, 0), "structuredContent")
         assert data["findings_count"] is None
         assert data["findings_count_status"] == UNPARSEABLE, (exit_code, stdout)
 
 
 @pytest.mark.parametrize("exit_code", REPORT_EXITS)
 def test_report_exit_with_foreign_sarif_is_unparseable(report, exit_code):
-    data = server._make_result(_other_driver_report(report), exit_code, 0).structuredContent
+    data = wire_field(
+        server._make_result(_other_driver_report(report), exit_code, 0), "structuredContent"
+    )
     assert data["findings_count"] is None
     assert data["findings_count_status"] == UNPARSEABLE
 
 
 @pytest.mark.parametrize("exit_code", REPORT_EXITS + NO_REPORT_EXITS)
 def test_valid_report_is_counted_whatever_the_exit_code(report, exit_code):
-    data = server._make_result(json.dumps(report), exit_code, 0).structuredContent
+    data = wire_field(server._make_result(json.dumps(report), exit_code, 0), "structuredContent")
     assert data["findings_count"] == 2
     assert data["findings_count_status"] is None
 
@@ -677,7 +680,7 @@ def test_valid_report_is_counted_whatever_the_exit_code(report, exit_code):
 def test_oversize_label_wins_over_the_exit_code(report, exit_code):
     stdout = json.dumps(report)
     stdout += " " * (server._MAX_SARIF_REPORT_CHARS - len(stdout) + 1)
-    data = server._make_result(stdout, exit_code, 0).structuredContent
+    data = wire_field(server._make_result(stdout, exit_code, 0), "structuredContent")
     assert data["findings_count"] is None
     assert data["findings_count_status"] == OVERSIZE
 
@@ -693,7 +696,7 @@ async def test_job_status_signal_killed_result_is_labelled_no_report(monkeypatch
         },
     )
     result = await server.forge_job_status("job")
-    status = result.structuredContent["result"]["findings_count_status"]
+    status = wire_field(result, "structuredContent")["result"]["findings_count_status"]
     assert status == NO_REPORT
 
 
@@ -717,7 +720,7 @@ async def test_job_status_record_without_exit_code_is_not_a_signal(monkeypatch, 
         },
     )
     result = await server.forge_job_status("job")
-    assert result.structuredContent["result"]["findings_count_status"] == expected
+    assert wire_field(result, "structuredContent")["result"]["findings_count_status"] == expected
 
 
 @pytest.mark.asyncio
@@ -730,7 +733,7 @@ async def test_job_status_record_without_exit_code_still_counts_a_report(monkeyp
             "result": {"stdout": json.dumps(report), "stderr": ""},
         },
     )
-    data = (await server.forge_job_status("job")).structuredContent["result"]
+    data = wire_field((await server.forge_job_status("job")), "structuredContent")["result"]
     assert data["findings_count"] == 2
     assert data["findings_count_status"] is None
 
@@ -758,7 +761,9 @@ async def test_host_attribution_keeps_legacy_fields(monkeypatch, report, route):
         k: v for k, v in baseline.items() if k != "output"
     }
     assert data["output"] == stdout + "\n--- stderr ---\ninterrupted"
-    assert json.loads(result.model_dump_json())["structuredContent"] == result.structuredContent
+    assert json.loads(result.model_dump_json(by_alias=True))["structuredContent"] == wire_field(
+        result, "structuredContent"
+    )
 
 
 @pytest.mark.asyncio

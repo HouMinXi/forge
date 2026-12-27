@@ -25,6 +25,7 @@ import pytest
 from code_forge.cli import _emit_ci_output, _format_infra_lines
 from code_forge.disposition import Disposition
 from code_forge.state import Mode, State, StateFinding, Verdict, load_state, save_state
+from tests.mcp_sdk_helpers import wire_field
 
 
 def _make_finding(
@@ -724,7 +725,7 @@ class TestInfraErrorsSurfacedOnStderr:
         save_state(state, state_path)
         stdout, stderr = self._emit_saved(state_path, mock_registry)
         result = _make_result(stdout, 1, 0.0, stderr)
-        data = result.structuredContent
+        data = wire_field(result, "structuredContent")
         expected_output = stdout + "\n--- stderr ---\n" + stderr
         assert data["output"] == result.content[0].text == expected_output
         assert "hidden raw detail" not in expected_output

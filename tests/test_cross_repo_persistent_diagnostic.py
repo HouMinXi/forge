@@ -8,18 +8,19 @@ SQLite, the host, the runner, publication and consumption run in production.
 
 from __future__ import annotations
 
-from copy import deepcopy
-from dataclasses import replace
 import hashlib
 import json
 import sys
 import types
 import uuid
+from copy import deepcopy
+from dataclasses import replace
 
 import pytest
 
 from code_forge.state import Verdict
 from tests import test_cross_repo_immediate_diagnostic as immediate
+from tests.mcp_sdk_helpers import wire_field
 
 DIFF, MESSAGE, edit_graph = immediate.DIFF, immediate.MESSAGE, immediate.edit_graph
 graphs = immediate.graphs
@@ -89,14 +90,14 @@ def _payload(path, primary, *, diff=DIFF, state="no_named_targets", sequence=1):
 @pytest.fixture
 def persistent_cli(graphs, monkeypatch):
     """CLI dispatch → real host → real machine.run → native SQLite axis."""
+    # The historical fixture can run without the optional provider. When it is
+    # installed, exercise its actual default locator rather than the path stub.
+    from importlib.metadata import PackageNotFoundError, version
+
     from code_forge import cli, cross_repo
     from code_forge.baseline import GitRefBaseline
     from code_forge.machine import StateMachine
     from code_forge.state import Mode
-
-    # The historical fixture can run without the optional provider. When it is
-    # installed, exercise its actual default locator rather than the path stub.
-    from importlib.metadata import PackageNotFoundError, version
 
     try:
         version("code-review-graph")
@@ -385,8 +386,8 @@ def test_ordinary_output_failure_is_contained_after_publication(persistent_cli):
 
 @pytest.mark.parametrize("error_type", [RuntimeError, KeyboardInterrupt, SystemExit])
 def test_pre_axis_failure_has_no_fabricated_observation(persistent_cli, monkeypatch, error_type):
-    from code_forge.machine import StateMachine
     from code_forge._cross_repo_diagnostics import DiagnosticCapture
+    from code_forge.machine import StateMachine
 
     closed = []
     original_close = DiagnosticCapture.close
@@ -419,8 +420,8 @@ def test_pre_axis_failure_has_no_fabricated_observation(persistent_cli, monkeypa
 def test_machine_construction_failure_closes_created_capture_before_run(
     persistent_cli, worker_completion, monkeypatch, error_type
 ):
-    from code_forge.machine import StateMachine
     from code_forge._cross_repo_diagnostics import DiagnosticCapture
+    from code_forge.machine import StateMachine
 
     captures, closed = [], []
     original_capture_init = DiagnosticCapture.__init__
@@ -525,9 +526,9 @@ def test_uncached_branch_transitions_get_new_records_and_cache_reuses_publicatio
 def native_cli_subprocess(graphs, tmp_path, monkeypatch):
     """Real CLI subprocess inputs, isolated from any user/model configuration."""
     import os
-    from pathlib import Path
     import subprocess
     import sys
+    from pathlib import Path
 
     from code_forge.trust import record_trust
 
@@ -672,7 +673,7 @@ async def test_actual_mcp_cli_child_preserves_published_diagnostic(
             timeout=20,
         )
         if background:
-            job_id = response.structuredContent["job_id"]
+            job_id = wire_field(response, "structuredContent")["job_id"]
             job = mcp_jobs.get_job(job_id)
             assert job is not None and job["status"] == "running"
             assert len(processes) == 1 and job["proc"] is processes[0]
@@ -687,10 +688,10 @@ async def test_actual_mcp_cli_child_preserves_published_diagnostic(
             (fixture.control / "release").touch()
             await asyncio.wait_for(job["wait_task"], timeout=10)
             response = await mcp_server.forge_job_status(job_id)
-            result = response.structuredContent["result"]
+            result = wire_field(response, "structuredContent")["result"]
             assert _payload(paths[0], fixture.primary, diff=fixture.diff) == before
         else:
-            result = response.structuredContent
+            result = wire_field(response, "structuredContent")
         assert len(processes) == 1
         assert processes[0].returncode == (0 if verdict == "PASS" else 1)
         assert result["verdict"] == verdict

@@ -1,11 +1,11 @@
 # SPDX-License-Identifier: Apache-2.0
 """Unsupported staged/committed native subjects stop before review work starts."""
 
-from functools import partial
-from pathlib import Path
 import shutil
 import subprocess
 import sys
+from functools import partial
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -17,6 +17,7 @@ from code_forge.backend import BackendConfig
 from code_forge.baseline import GitRefBaseline, ResolvedReview, resolve_baseline
 from code_forge.falsify import StubFalsifier
 from code_forge.state import Mode, State, Verdict, load_state, save_state
+from tests.mcp_sdk_helpers import wire_field
 
 
 class ReachedWork(RuntimeError):
@@ -376,8 +377,8 @@ def test_cli_index_refuses_before_enrichment_and_mcp_preserves_error(
         assert "--baseline HEAD~1 --head WORKING" in output.err
     assert "unsupported" in output.err.lower()
     projected = _make_result(output.out, exit_code, 0.0, output.err)
-    assert projected.structuredContent["exit_code"] == 2
-    assert output.err in projected.structuredContent["output"]
+    assert wire_field(projected, "structuredContent")["exit_code"] == 2
+    assert output.err in wire_field(projected, "structuredContent")["output"]
     assert not (project.root / ".code-forge/receipts").exists()
 
 

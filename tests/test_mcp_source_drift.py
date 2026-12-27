@@ -23,6 +23,7 @@ import pytest
 
 import code_forge.mcp_server as srv
 from code_forge.mcp_server import ToolError, _null_coerce_call_tool
+from tests.mcp_sdk_helpers import manager_call, wire_field
 
 
 def test_digest_changes_when_a_source_file_changes(tmp_path, monkeypatch):
@@ -199,12 +200,12 @@ def status_package(tmp_path, monkeypatch):
 
 
 async def _status():
-    result = await srv.mcp._tool_manager.call_tool("forge_server_status", {})
-    assert result.isError is False
+    result = await manager_call(srv.mcp, "forge_server_status", {})
+    assert wire_field(result, "isError") is False
     wire = result.model_dump_json(by_alias=True, exclude_none=True).encode("utf-8")
-    assert json.loads(wire)["structuredContent"] == result.structuredContent
-    assert json.loads(result.content[0].text) == result.structuredContent
-    return result.structuredContent
+    assert json.loads(wire)["structuredContent"] == wire_field(result, "structuredContent")
+    assert json.loads(result.content[0].text) == wire_field(result, "structuredContent")
+    return wire_field(result, "structuredContent")
 
 
 @pytest.mark.asyncio
@@ -447,7 +448,7 @@ async def test_only_exact_status_name_bypasses_source_guard(status_package, monk
 @pytest.mark.asyncio
 async def test_healthy_unknown_tool_still_uses_normal_dispatch(status_package):
     with pytest.raises(ToolError, match="Unknown tool"):
-        await srv.mcp._tool_manager.call_tool("unknown_tool", {})
+        await manager_call(srv.mcp, "unknown_tool", {})
 
 
 @pytest.mark.asyncio
@@ -457,7 +458,7 @@ async def test_server_status_does_not_swallow_cancellation(status_package, monke
 
     monkeypatch.setattr(srv, "_source_digest", interrupted)
     with pytest.raises(asyncio.CancelledError):
-        await srv.mcp._tool_manager.call_tool("forge_server_status", {})
+        await manager_call(srv.mcp, "forge_server_status", {})
 
 
 def test_package_directory_is_captured_before_later_calls(monkeypatch):

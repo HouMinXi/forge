@@ -220,7 +220,7 @@ class TestCheckBackendMergedView:
     def test_zero_project_zero_user_raises(self, tmp_path):
         """No backends anywhere -> _check_backend raises ToolError."""
         import code_forge.mcp_server as mod
-        from mcp.server.fastmcp.exceptions import ToolError
+        from code_forge.mcp_server import ToolError
 
         gate_dir = tmp_path / ".code-forge"
         gate_dir.mkdir()

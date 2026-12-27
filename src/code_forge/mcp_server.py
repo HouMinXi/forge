@@ -32,17 +32,14 @@ from collections.abc import Callable, Mapping
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from datetime import datetime, timezone
+from importlib.metadata import version
 from pathlib import Path
 from typing import TYPE_CHECKING, Annotated, Any, AsyncIterator
 
 import anyio
 from anyio import BrokenResourceError, ClosedResourceError, EndOfStream
 from anyio.abc import ObjectReceiveStream, ObjectSendStream
-from mcp.server.fastmcp import Context, FastMCP
-from mcp.server.fastmcp import server as _fastmcp_server
-from mcp.server.fastmcp.exceptions import ToolError
 from mcp.server.stdio import stdio_server
-from mcp.shared.exceptions import McpError
 from mcp.shared.message import SessionMessage
 from mcp.types import (
     INVALID_PARAMS,
@@ -68,7 +65,6 @@ from code_forge.assertion_outcome import (
 )
 from code_forge.exit_codes import EXIT_CLI_ERROR, EXIT_TIMEOUT
 from code_forge.llm_invoke import effective_invoke_timeout_s
-from code_forge.mutation_config import mutation_step_timeouts
 from code_forge.local_review_report import LOCAL_REPORT_VERSIONS
 from code_forge.mcp_jobs import (
     UNKNOWN_EXIT_CODE,
@@ -84,7 +80,24 @@ from code_forge.mcp_jobs import (
     snapshot_tempfile_paths,
     start_job,
 )
+from code_forge.mutation_config import mutation_step_timeouts
 from code_forge.runtime_identity import CAPTURE_ENV, ReviewIdentityCapture
+
+# MCP 2 changes native Python types but retains the legacy stdio wire protocol.
+_MCP_V2 = version("mcp").split(".", 1)[0] == "2"
+if _MCP_V2:
+    from mcp.server.mcpserver import Context
+    from mcp.server.mcpserver import MCPServer as FastMCP
+    from mcp.server.mcpserver.exceptions import ToolError
+    from mcp.server.session import ServerSession as _V2ServerSession
+    from mcp.shared.exceptions import MCPError as McpError
+    from mcp_types.version import MODERN_PROTOCOL_VERSIONS
+else:
+    from mcp.server.fastmcp import Context, FastMCP
+    from mcp.server.fastmcp import server as _fastmcp_server
+    from mcp.server.fastmcp.exceptions import ToolError
+    from mcp.shared.exceptions import McpError
+
 
 log = logging.getLogger(__name__)
 
@@ -123,12 +136,19 @@ class _TimeoutReceiveStream(ObjectReceiveStream[SessionMessage | Exception]):
     def extra_attributes(self) -> Mapping[object, Callable[[], Any]]:
         return self._incoming.extra_attributes
 
+    @property
+    def last_context(self):
+        # SDK 2's dispatcher reads the context of the message just received.
+        # The adapter skips invalid messages but must not drop the accepted
+        # message's context; SDK 1 streams need not expose this attribute.
+        return getattr(self._incoming, "last_context", None)
+
     async def receive(self) -> SessionMessage | Exception:
         while True:
             message = await self._incoming.receive()
             if isinstance(message, Exception):
                 return message
-            request = message.message.root
+            request = message.message if _MCP_V2 else message.message.root
             if (
                 not isinstance(request, JSONRPCRequest)
                 or request.method != "tools/call"
@@ -145,7 +165,9 @@ class _TimeoutReceiveStream(ObjectReceiveStream[SessionMessage | Exception]):
                     id=request.id,
                     error=ErrorData(code=INVALID_PARAMS, message=str(exc)),
                 )
-                await self._outgoing.send(SessionMessage(message=JSONRPCMessage(error)))
+                await self._outgoing.send(
+                    SessionMessage(message=error if _MCP_V2 else JSONRPCMessage(error))
+                )
             else:
                 return message
 
@@ -158,10 +180,11 @@ class _ForgeFastMCP(FastMCP):
         # Keep the SDK transport, initialization and lifespan; only intercept
         # parsed input before ServerSession's lossy JSON-mode serialization.
         async with stdio_server() as (read_stream, write_stream):
-            await self._mcp_server.run(
+            server = self._lowlevel_server if _MCP_V2 else self._mcp_server
+            await server.run(
                 _TimeoutReceiveStream(read_stream, write_stream),
                 write_stream,
-                self._mcp_server.create_initialization_options(),
+                server.create_initialization_options(),
             )
 
 
@@ -418,11 +441,20 @@ async def _workspace_for(ctx, project_dir: str = "") -> Path:
         return await asyncio.to_thread(_resolve_workspace)
 
     session = ctx.session
+    params = session.client_params
+    identity = session
+    if _MCP_V2 and isinstance(session, _V2ServerSession):
+        # v2 creates a fresh ServerSession proxy for each request. The legacy
+        # initialize params belong to the connection, not the request. Modern
+        # requests have no roots back-channel and no shared workspace identity.
+        if session.protocol_version in MODERN_PROTOCOL_VERSIONS or params is None:
+            return await asyncio.to_thread(_resolve_workspace)
+        identity = params
     cached = _workspace_cache.value
-    if cached is not None and cached[0] is session:
+    if cached is not None and cached[0] is identity:
         return cached[1]
 
-    if session.client_params.capabilities.roots:
+    if params is not None and params.capabilities.roots:
         try:
             result = await session.list_roots()
         except (
@@ -441,11 +473,11 @@ async def _workspace_for(ctx, project_dir: str = "") -> Path:
             _workspace_from_roots, tuple(str(root.uri) for root in result.roots)
         )
         if workspace is not None:
-            _workspace_cache.value = (session, workspace)
+            _workspace_cache.value = (identity, workspace)
             return workspace
 
     workspace = await asyncio.to_thread(_resolve_workspace)
-    _workspace_cache.value = (session, workspace)
+    _workspace_cache.value = (identity, workspace)
     return workspace
 
 
@@ -627,7 +659,8 @@ async def lifespan(server: FastMCP) -> AsyncIterator[dict[str, Any]]:
 
 # The SDK defines Settings before FastMCP. Resolve its forward references
 # before pydantic-settings inspects environment-backed fields.
-_fastmcp_server.Settings.model_rebuild(_types_namespace=vars(_fastmcp_server))
+if not _MCP_V2:
+    _fastmcp_server.Settings.model_rebuild(_types_namespace=vars(_fastmcp_server))
 
 mcp = _ForgeFastMCP(
     "code-forge-mcp",
@@ -649,13 +682,13 @@ mcp = _ForgeFastMCP(
 # params. Pydantic's str type rejects null, but our schema uses str=""
 # for display cleanliness. Coerce None -> "" before validation.
 #
-# TECHNICAL DEBT: uses private mcp._tool_manager.call_tool because SDK
-# FastMCP exposes no middleware/call-interceptor hook. Coerces all None
+# TECHNICAL DEBT: the manager is the shared prevalidation hook on both
+# SDK majors (v1 FastMCP has no public middleware hook; v2's is provisional).
+# Coerces all None
 # values except the nullable timeout_s on review/gate tools. Pydantic
-# rejects "" for bool/int exactly as it rejects None. Mitigations: pin mcp<2 in
-# pyproject.toml; test_null_coercion_* tests act as a tripwire if a
-# future mcp 1.x renames _tool_manager (import-time crash, suite RED).
-# Upstream FR for middleware support would let us drop this entirely.
+# rejects "" for bool/int exactly as it rejects None. The SDK major-version
+# contracts exercise the private manager before either version is admitted.
+# Keep the real wire contracts when replacing this hook.
 _original_tc = mcp._tool_manager.call_tool
 _package_import_file = Path(code_forge.__file__).absolute()
 _loaded_package_dir = _package_import_file.resolve().parent
@@ -700,7 +733,7 @@ def _refuse_if_source_moved() -> None:
     )
 
 
-async def _null_coerce_call_tool(name, arguments, **kw):
+async def _null_coerce_call_tool(name, arguments, *args, **kw):
     if name != "forge_server_status":
         _refuse_if_source_moved()
     if name in {"forge_review", "forge_gate_check"}:
@@ -708,7 +741,7 @@ async def _null_coerce_call_tool(name, arguments, **kw):
     for k, v in list(arguments.items()):
         if v is None and not (k == "timeout_s" and name in {"forge_review", "forge_gate_check"}):
             arguments[k] = ""
-    return await _original_tc(name, arguments, **kw)
+    return await _original_tc(name, arguments, *args, **kw)
 
 
 mcp._tool_manager.call_tool = _null_coerce_call_tool
@@ -1803,7 +1836,8 @@ async def forge_supplement_l1(
         and document.get("l1Supplement") == {0: "received", 1: "outcome-unknown", 2: "refused"}.get(code)
         and document["reviewCredit"] is False
     ):
-        result.structuredContent["supplement"] = document
+        structured = result.structured_content if _MCP_V2 else result.structuredContent
+        structured["supplement"] = document
     return result
 
 
@@ -1924,9 +1958,10 @@ async def forge_resolve_outlet(project_dir: str = "", ctx: Context = None) -> Ca
     # -- T1: capability diagnostics --
     outlet = os.environ.get("FORGE_OUTLET")
     if ctx is not None:
-        caps = ctx.session.client_params.capabilities
-        context += "client sampling: %s\n" % ("yes" if caps.sampling else "NO")
-        context += "client roots:    %s\n" % ("yes" if caps.roots else "NO")
+        params = ctx.session.client_params
+        caps = params.capabilities if params is not None else None
+        context += "client sampling: %s\n" % ("yes" if caps and caps.sampling else "NO")
+        context += "client roots:    %s\n" % ("yes" if caps and caps.roots else "NO")
 
         # MISCONFIG: outlet resolved to sampling but client cannot do it.
         # Read outlet the same way forge_review does (env first, gate.yaml

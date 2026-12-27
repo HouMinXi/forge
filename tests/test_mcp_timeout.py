@@ -5,24 +5,25 @@
 from __future__ import annotations
 
 import asyncio
-from contextlib import asynccontextmanager
 import json
 import os
-from pathlib import Path
 import sys
+from contextlib import asynccontextmanager
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
+import anyio
 import pytest
 import pytest_asyncio
-import anyio
 from anyio import EndOfStream
-from mcp.server.fastmcp.exceptions import ToolError
 from mcp.shared.message import SessionMessage
-from mcp.types import JSONRPCMessage, JSONRPCNotification, JSONRPCRequest, JSONRPCResponse
+from mcp.types import JSONRPCNotification, JSONRPCRequest, JSONRPCResponse
 
-from code_forge import mcp_jobs, mcp_server as server
-
+from code_forge import mcp_jobs
+from code_forge import mcp_server as server
+from code_forge.mcp_server import ToolError
+from tests.mcp_sdk_helpers import manager_call, parse_rpc, rpc_message, rpc_root, wire_field
 
 TOOLS = ("forge_review", "forge_gate_check")
 SOURCE_ROOT = Path(__file__).resolve().parents[1] / "src"
@@ -63,7 +64,7 @@ def preflight(tmp_path, monkeypatch):
 @pytest.mark.parametrize("name", TOOLS)
 async def test_registered_timeout_schema(name):
     tools = {tool.name: tool for tool in await server.mcp.list_tools()}
-    schema = tools[name].inputSchema
+    schema = wire_field(tools[name], "inputSchema")
     field = schema["properties"]["timeout_s"]
     assert field["default"] is None
     numeric, null = field["anyOf"]
@@ -157,7 +158,7 @@ async def test_dispatch_handoff_uses_one_deadline(tmp_path, monkeypatch, limit, 
     assert start.call_args.args == (marker, proc)
     assert start.call_args.kwargs["max_lifetime_s"] == pytest.approx(remaining)
     assert start.call_args.kwargs["deadline"] == 100.0 + limit
-    assert result.structuredContent["poll_after_seconds"] == 10
+    assert wire_field(result, "structuredContent")["poll_after_seconds"] == 10
 
 
 @pytest.mark.asyncio
@@ -250,18 +251,21 @@ async def test_real_sdk_deadline_reaps_and_cleans(owned_cli, name):
     arguments = {"timeout_s": 0.3}
     if name == "forge_review":
         arguments.update(contract="scope", focus="focus")
-    result = await server.mcp._tool_manager.call_tool(name, arguments)
-    ref = result.structuredContent
+    result = await manager_call(server.mcp, name, arguments)
+    ref = wire_field(result, "structuredContent")
     assert ref["status"] == "running" and ref["poll_after_seconds"] == 10
     job = mcp_jobs.get_job(ref["job_id"])
     assert job["max_lifetime_s"] == 0.0
     await asyncio.wait_for(asyncio.shield(job["wait_task"]), timeout=3)
     status = await server.forge_job_status(ref["job_id"])
-    assert status.structuredContent["status"] == "failed"
-    assert status.structuredContent["result"]["verdict"] == "TIMEOUT"
-    assert "progress" in status.structuredContent["result"]["output"]
-    assert "job exceeded" in status.structuredContent["result"]["output"]
-    assert "job exceeded CLI deadline\nprogress\n" in status.structuredContent["result"]["output"]
+    assert wire_field(status, "structuredContent")["status"] == "failed"
+    assert wire_field(status, "structuredContent")["result"]["verdict"] == "TIMEOUT"
+    assert "progress" in wire_field(status, "structuredContent")["result"]["output"]
+    assert "job exceeded" in wire_field(status, "structuredContent")["result"]["output"]
+    assert (
+        "job exceeded CLI deadline\nprogress\n"
+        in wire_field(status, "structuredContent")["result"]["output"]
+    )
     assert len(processes) == 1
     process = processes[0]
     assert asyncio.get_running_loop().time() - ready_times[process.pid] < 2
@@ -280,10 +284,10 @@ async def test_real_sdk_deadline_reaps_and_cleans(owned_cli, name):
 @pytest.mark.parametrize("name", TOOLS)
 async def test_real_sdk_inline_with_timeout(owned_cli, name):
     _, processes, paths, _, _ = owned_cli
-    result = await server.mcp._tool_manager.call_tool(name, {"timeout_s": 2, "baseline": "finish"})
-    assert result.structuredContent["verdict"] == "PASS"
-    assert result.structuredContent["output"] == "finished\n"
-    assert "job_id" not in result.structuredContent
+    result = await manager_call(server.mcp, name, {"timeout_s": 2, "baseline": "finish"})
+    assert wire_field(result, "structuredContent")["verdict"] == "PASS"
+    assert wire_field(result, "structuredContent")["output"] == "finished\n"
+    assert "job_id" not in wire_field(result, "structuredContent")
     assert processes[0].returncode == 0
     assert paths and all(not path.exists() for path in paths)
 
@@ -301,10 +305,12 @@ async def test_real_legacy_relative_cap_keeps_diagnostic(owned_cli):
     await asyncio.wait_for(asyncio.shield(job["wait_task"]), timeout=3)
     status = await server.forge_job_status(job_id)
     assert job["deadline"] is None
-    assert status.structuredContent["status"] == "failed"
-    assert status.structuredContent["result"]["verdict"] == "TIMEOUT"
+    assert wire_field(status, "structuredContent")["status"] == "failed"
+    assert wire_field(status, "structuredContent")["result"]["verdict"] == "TIMEOUT"
     assert job["result"]["stderr"] == "job exceeded 1s cap\nprogress\n"
-    assert "job exceeded 1s cap\nprogress\n" in status.structuredContent["result"]["output"]
+    assert (
+        "job exceeded 1s cap\nprogress\n" in wire_field(status, "structuredContent")["result"]["output"]
+    )
     assert processes[0].returncode is not None and process.stdout.at_eof()
     assert paths and all(not path.exists() for path in paths)
 
@@ -341,7 +347,7 @@ async def test_real_delayed_watchdog_uses_absolute_deadline(owned_cli, monkeypat
     result = await server._dispatch_cli(
         ["review"], root, 99, timeout_s=1, contract="scope", focus="focus"
     )
-    job = mcp_jobs.get_job(result.structuredContent["job_id"])
+    job = mcp_jobs.get_job(wire_field(result, "structuredContent")["job_id"])
     captured["communication"] = job["comm_task"]
     assert job["max_lifetime_s"] > 0
     if expired:
@@ -506,20 +512,27 @@ async def test_stdio_rejects_nonfinite_before_sdk_dump(wire_server, name):
 )
 async def test_timeout_stream_preserves_request_and_metadata(params):
     message = SessionMessage(
-        message=JSONRPCMessage(
+        message=rpc_message(
             JSONRPCRequest(jsonrpc="2.0", id="same-id", method="tools/call", params=params)
         ),
         metadata=object(),
     )
     attributes = {object(): lambda: "original attribute"}
+    from contextvars import copy_context
+
+    context = copy_context()
     incoming = SimpleNamespace(
-        receive=AsyncMock(return_value=message), aclose=AsyncMock(), extra_attributes=attributes
+        receive=AsyncMock(return_value=message),
+        aclose=AsyncMock(),
+        extra_attributes=attributes,
+        last_context=context,
     )
     outgoing = SimpleNamespace(send=AsyncMock())
     stream = server._TimeoutReceiveStream(incoming, outgoing)
     assert stream.extra_attributes is attributes
     async with stream:
         assert await stream.receive() is message
+        assert stream.last_context is context
     incoming.aclose.assert_awaited_once()
     outgoing.send.assert_not_called()
 
@@ -535,7 +548,7 @@ async def test_timeout_stream_preserves_request_and_metadata(params):
     ],
 )
 async def test_timeout_stream_preserves_other_messages(root):
-    message = root if isinstance(root, Exception) else SessionMessage(message=JSONRPCMessage(root))
+    message = root if isinstance(root, Exception) else SessionMessage(message=rpc_message(root))
     incoming = SimpleNamespace(receive=AsyncMock(return_value=message))
     outgoing = SimpleNamespace(send=AsyncMock())
     assert await server._TimeoutReceiveStream(incoming, outgoing).receive() is message
@@ -556,7 +569,7 @@ async def test_timeout_stream_propagates_receive_interruption(exception):
 @pytest.mark.parametrize("name", TOOLS)
 async def test_timeout_stream_consumes_rejection_then_returns_next_message(name):
     invalid = SessionMessage(
-        message=JSONRPCMessage(
+        message=rpc_message(
             JSONRPCRequest(
                 jsonrpc="2.0",
                 id="invalid-id",
@@ -566,13 +579,13 @@ async def test_timeout_stream_consumes_rejection_then_returns_next_message(name)
         )
     )
     accepted = SessionMessage(
-        message=JSONRPCMessage(JSONRPCRequest(jsonrpc="2.0", id=9, method="tools/list"))
+        message=rpc_message(JSONRPCRequest(jsonrpc="2.0", id=9, method="tools/list"))
     )
     incoming = SimpleNamespace(receive=AsyncMock(side_effect=[invalid, accepted]))
     outgoing = SimpleNamespace(send=AsyncMock())
     assert await server._TimeoutReceiveStream(incoming, outgoing).receive() is accepted
     outgoing.send.assert_awaited_once()
-    error = outgoing.send.call_args.args[0].message.root
+    error = rpc_root(outgoing.send.call_args.args[0].message)
     assert error.id == "invalid-id" and error.error.code == -32602
     assert "finite positive" in error.error.message
 
@@ -597,8 +610,8 @@ async def test_stdio_adapter_runs_real_session_and_exits_on_eof(monkeypatch):
         return "accepted"
 
     async def exchange(raw):
-        await incoming_send.send(SessionMessage(message=JSONRPCMessage.model_validate_json(raw)))
-        return (await asyncio.wait_for(outgoing_receive.receive(), timeout=3)).message.root
+        await incoming_send.send(SessionMessage(message=parse_rpc(raw)))
+        return rpc_root((await asyncio.wait_for(outgoing_receive.receive(), timeout=3)).message)
 
     task = asyncio.create_task(instance.run_stdio_async())
     try:
@@ -619,7 +632,7 @@ async def test_stdio_adapter_runs_real_session_and_exits_on_eof(monkeypatch):
         assert initialized.id == 0
         await incoming_send.send(
             SessionMessage(
-                message=JSONRPCMessage(
+                message=rpc_message(
                     JSONRPCNotification(
                         jsonrpc="2.0",
                         method="notifications/initialized",

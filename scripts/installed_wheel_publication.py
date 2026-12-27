@@ -12,13 +12,13 @@ import hashlib
 import io
 import json
 import os
-from pathlib import Path
 import stat
 import subprocess
 import sys
 import time
 import tomllib
 import zipfile
+from pathlib import Path
 
 WHEEL_NAME = "code_review_forge-2.10.0-py3-none-any.whl"
 DIST_INFO = "code_review_forge-2.10.0.dist-info"
@@ -39,7 +39,7 @@ REQUIREMENTS = {
     "ruamel.yaml==0.19.1": "ruamel.yaml==0.19.1",
     "google-auth>=2.35.0": "google-auth>=2.35.0",
     "requests>=2.20.0": "requests>=2.20.0",
-    "mcp>=1.27,<2": "mcp<2,>=1.27",
+    "mcp>=1.27,<3": "mcp<3,>=1.27",
     "datasets>=5.0,<6": "datasets<6,>=5.0",
 }
 # Exact platform-qualified metadata from the reviewed backend. Keep these

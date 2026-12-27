@@ -17,6 +17,7 @@ from code_forge.falsify import StubFalsifier
 from code_forge.outlet_c import run_outlet_c
 from code_forge.sarif import format_summary
 from code_forge.state import Disposition, StateFinding, Verdict, load_state
+from tests.mcp_sdk_helpers import wire_field
 from tests.test_resume_receipt_provenance import (
     CONTENT,
     DIFF,
@@ -25,8 +26,8 @@ from tests.test_resume_receipt_provenance import (
     _machine,
     _receipts,
     _verify,
-    review_workspace as review_workspace,
 )
+from tests.test_resume_receipt_provenance import review_workspace as review_workspace
 
 
 def _capacity(machine, prompt):
@@ -460,6 +461,7 @@ def test_third_capacity_breaker_truthful_cli(review_workspace, monkeypatch):
 @pytest.mark.parametrize("kind", ["truncated", "conn"])
 def test_ci_real_terminal_and_mcp_report_relay(review_workspace, monkeypatch, kind):
     import asyncio
+
     from code_forge import mcp_server
     from code_forge.state import Mode
 
@@ -512,7 +514,7 @@ def test_ci_real_terminal_and_mcp_report_relay(review_workspace, monkeypatch, ki
         ),
     )
     response = asyncio.run(mcp_server.forge_job_status("owned-capacity"))
-    result = response.structuredContent["result"]
+    result = wire_field(response, "structuredContent")["result"]
     assert result["exit_code"] == 1 and result["verdict"] == "FAIL"
     if kind == "truncated":
         # #221 decision: a capacity-incomplete FAIL's count is unknown and
@@ -2144,6 +2146,7 @@ def test_acquisition_authority_requires_current_strict_frozen_facts(
     review_workspace, monkeypatch, mode, damage
 ):
     from dataclasses import replace
+
     from code_forge.state import Mode
 
     def payload(machine, prompt):

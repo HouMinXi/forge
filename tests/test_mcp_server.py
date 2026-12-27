@@ -12,11 +12,11 @@ from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
-from mcp.server.fastmcp.exceptions import ToolError
 from mcp.types import CallToolResult, TextContent
 
 from code_forge import mcp_server
 from code_forge.mcp_server import (
+    ToolError,
     _check_backend,
     _job_cap_s,
     _job_idle_s,
@@ -37,6 +37,7 @@ from code_forge.user_config import (
     load_user_backends,
     user_config_path,
 )
+from tests.mcp_sdk_helpers import wire_field
 
 
 @pytest.fixture(autouse=True)
@@ -89,21 +90,21 @@ def test_tool_list_contains_seven_tools():
 
 def test_tool_annotations_resolve_outlet_readonly():
     tool = mcp._tool_manager._tools["forge_resolve_outlet"]
-    assert tool.annotations.readOnlyHint is True
+    assert wire_field(tool.annotations, "readOnlyHint") is True
 
 
 def test_server_status_is_readonly_and_takes_no_arguments():
     tool = mcp._tool_manager._tools["forge_server_status"]
-    assert tool.annotations.readOnlyHint is True
-    assert tool.annotations.destructiveHint is False
-    assert tool.annotations.idempotentHint is True
+    assert wire_field(tool.annotations, "readOnlyHint") is True
+    assert wire_field(tool.annotations, "destructiveHint") is False
+    assert wire_field(tool.annotations, "idempotentHint") is True
     assert tool.parameters.get("properties", {}) == {}
     assert not tool.parameters.get("required")
 
 
 def test_tool_annotations_init_idempotent():
     tool = mcp._tool_manager._tools["forge_init"]
-    assert tool.annotations.idempotentHint is True
+    assert wire_field(tool.annotations, "idempotentHint") is True
 
 
 # -- pre-flight --
@@ -553,8 +554,8 @@ def test_make_result_returns_call_tool_result():
     assert isinstance(result, CallToolResult)
     assert isinstance(result.content[0], TextContent)
     assert result.content[0].text == "findings here"
-    assert result.structuredContent["verdict"] == "FAIL"
-    assert result.structuredContent["findings_count"] is None
+    assert wire_field(result, "structuredContent")["verdict"] == "FAIL"
+    assert wire_field(result, "structuredContent")["findings_count"] is None
 
 
 def test_make_result_merges_stderr_on_nonzero_exit():
@@ -563,12 +564,12 @@ def test_make_result_merges_stderr_on_nonzero_exit():
     text = result.content[0].text
     assert "--- stderr ---" in text
     assert "CliError: no backend" in text
-    assert result.structuredContent["output"] == text
+    assert wire_field(result, "structuredContent")["output"] == text
 
 
 def test_make_result_explains_signal_killed_child_with_empty_output():
     result = _make_result("", -9, 1.0, "")
-    data = result.structuredContent
+    data = wire_field(result, "structuredContent")
     assert data["verdict"] == "SIGNALED(SIGKILL)"
     assert "killed by SIGKILL" in data["output"]
     assert "killed by SIGKILL" in result.content[0].text
@@ -578,14 +579,14 @@ def test_make_result_omits_stderr_on_zero_exit():
     """Zero exit = success; stderr (warnings) should not pollute output."""
     result = _make_result("all good", 0, 1.0, stderr="deprecation warning\n")
     assert "stderr" not in result.content[0].text
-    assert result.structuredContent["output"] == "all good"
+    assert wire_field(result, "structuredContent")["output"] == "all good"
 
 
 def test_make_simple_result_returns_call_tool_result():
     result = _make_simple_result("ok", 0)
     assert isinstance(result, CallToolResult)
     assert result.content[0].text == "ok"
-    assert result.structuredContent["exit_code"] == 0
+    assert wire_field(result, "structuredContent")["exit_code"] == 0
 
 
 # -- handler tests --
@@ -824,9 +825,9 @@ async def test_forge_review_timeout_returns_job_ref():
     ):
         result = await forge_review()
         assert isinstance(result, CallToolResult)
-        assert result.structuredContent["job_id"] == "test-job-id"
-        assert result.structuredContent["status"] == "running"
-        assert result.structuredContent["poll_after_seconds"] == 10
+        assert wire_field(result, "structuredContent")["job_id"] == "test-job-id"
+        assert wire_field(result, "structuredContent")["status"] == "running"
+        assert wire_field(result, "structuredContent")["poll_after_seconds"] == 10
 
 
 @pytest.mark.asyncio
@@ -911,8 +912,8 @@ async def test_forge_gate_check_timeout_returns_job_ref():
     ):
         result = await forge_gate_check()
         assert isinstance(result, CallToolResult)
-        assert result.structuredContent["job_id"] == "test-job-id"
-        assert result.structuredContent["status"] == "running"
+        assert wire_field(result, "structuredContent")["job_id"] == "test-job-id"
+        assert wire_field(result, "structuredContent")["status"] == "running"
         mock_start.assert_called_once_with(
             mock_task,
             mock_proc,
@@ -1024,7 +1025,7 @@ async def test_forge_resolve_outlet_appends_workspace_context():
         return_value=("subprocess", "", 0),
     ):
         result = await forge_resolve_outlet()
-        text = result.structuredContent["output"]
+        text = wire_field(result, "structuredContent")["output"]
         assert "subprocess" in text
         assert "workspace:" in text
         assert "gate.yaml:" in text
@@ -1051,7 +1052,7 @@ async def test_forge_job_status_known_completed():
     ):
         result = await forge_job_status(job_id="abc")
         assert isinstance(result, CallToolResult)
-        assert result.structuredContent["status"] == "completed"
+        assert wire_field(result, "structuredContent")["status"] == "completed"
 
 
 @pytest.mark.asyncio
@@ -1065,7 +1066,7 @@ async def test_forge_job_status_known_running():
         },
     ):
         result = await forge_job_status(job_id="abc")
-        assert result.structuredContent["status"] == "running"
+        assert wire_field(result, "structuredContent")["status"] == "running"
 
 
 @pytest.mark.asyncio
@@ -1084,7 +1085,7 @@ async def test_forge_job_status_explains_signal_killed_job(stdout):
         },
     ):
         result = await forge_job_status(job_id="abc")
-    data = result.structuredContent["result"]
+    data = wire_field(result, "structuredContent")["result"]
     assert data["verdict"] == "SIGNALED(SIGKILL)"
     assert "killed by SIGKILL" in data["output"]
     assert "killed by SIGKILL" in result.content[0].text
@@ -1122,7 +1123,7 @@ async def test_forge_job_status_signal_output_is_exact(stdout, stderr, expected_
         return_value=_job_entry(stdout, stderr, -9, "SIGNALED(SIGKILL)"),
     ):
         result = await forge_job_status(job_id="abc")
-    assert result.structuredContent["result"]["output"] == expected_output
+    assert wire_field(result, "structuredContent")["result"]["output"] == expected_output
     assert result.content[0].text == ("Job abc failed: SIGNALED(SIGKILL) (exit -9)\n" + expected_output)
 
 
@@ -1141,7 +1142,7 @@ def test_make_result_signal_output_is_exact(stdout, stderr, expected_output):
     # Same exact strings as the forge_job_status path: no leading newline
     # when the output is empty, and the note comes after any stderr block.
     result = _make_result(stdout, -9, 1.0, stderr)
-    assert result.structuredContent["output"] == expected_output
+    assert wire_field(result, "structuredContent")["output"] == expected_output
     assert result.content[0].text == expected_output
 
 
@@ -1153,7 +1154,7 @@ async def test_forge_job_status_real_sighup_kill_is_named():
         return_value=_job_entry("", "", -1, "SIGNALED(SIGHUP)"),
     ):
         result = await forge_job_status(job_id="abc")
-    assert result.structuredContent["result"]["output"] == (
+    assert wire_field(result, "structuredContent")["result"]["output"] == (
         "code-forge was killed by SIGHUP (exit -1) before it produced a report"
     )
 
@@ -1165,7 +1166,7 @@ async def test_forge_job_status_unknown_exit_is_not_called_a_signal():
         return_value=_job_entry("", "oops", -1, "UNKNOWN(-1)"),
     ):
         result = await forge_job_status(job_id="abc")
-    data = result.structuredContent["result"]
+    data = wire_field(result, "structuredContent")["result"]
     assert data["verdict"] == "UNKNOWN(-1)"
     assert data["output"] == "\n--- stderr ---\noops"
     assert result.content[0].text == "Job abc failed: UNKNOWN(-1) (exit -1)\n\n--- stderr ---\noops"
@@ -1178,7 +1179,7 @@ async def test_forge_job_status_missing_exit_fields_is_not_called_a_signal():
         return_value={"status": "failed", "result": {"stdout": "x", "stderr": ""}},
     ):
         result = await forge_job_status(job_id="abc")
-    data = result.structuredContent["result"]
+    data = wire_field(result, "structuredContent")["result"]
     assert (data["verdict"], data["exit_code"], data["output"]) == ("UNKNOWN(-1)", -1, "x")
 
 
@@ -1193,7 +1194,7 @@ async def test_forge_job_status_signaled_verdict_without_exit_code_gets_no_note(
         },
     ):
         result = await forge_job_status(job_id="abc")
-    assert result.structuredContent["result"]["output"] == ""
+    assert wire_field(result, "structuredContent")["result"]["output"] == ""
 
 
 @pytest.mark.asyncio
@@ -1206,7 +1207,7 @@ async def test_forge_job_status_adds_no_signal_note_for_other_verdicts():
         },
     ):
         result = await forge_job_status(job_id="abc")
-    assert "killed by" not in result.structuredContent["result"]["output"]
+    assert "killed by" not in wire_field(result, "structuredContent")["result"]["output"]
 
 
 @pytest.mark.asyncio
@@ -2224,7 +2225,7 @@ class TestInprocessResultFindings:
             elapsed=1.0,
             findings=findings,
         )
-        data = result.structuredContent
+        data = wire_field(result, "structuredContent")
         assert data["findings_count"] == 1
         assert data["findings"] == findings
 
@@ -2238,7 +2239,7 @@ class TestInprocessResultFindings:
             findings_count=0,
             elapsed=0.5,
         )
-        data = result.structuredContent
+        data = wire_field(result, "structuredContent")
         assert data["findings_count"] == 0
         assert data["findings"] is None
 
@@ -2366,7 +2367,7 @@ async def test_resolve_outlet_capability_lines_with_sampling():
         ),
     ):
         result = await forge_resolve_outlet(ctx=ctx)
-        text = result.structuredContent["output"]
+        text = wire_field(result, "structuredContent")["output"]
         assert "client sampling: yes" in text
         assert "client roots:    yes" in text
         assert "MISCONFIG" not in text
@@ -2389,7 +2390,7 @@ async def test_resolve_outlet_capability_lines_without_sampling():
         ),
     ):
         result = await forge_resolve_outlet(ctx=ctx)
-        text = result.structuredContent["output"]
+        text = wire_field(result, "structuredContent")["output"]
         assert "client sampling: NO" in text
         assert "client roots:    NO" in text
 
@@ -2403,7 +2404,7 @@ async def test_resolve_outlet_no_ctx_shows_unknown():
         return_value=("subprocess", "", 0),
     ):
         result = await forge_resolve_outlet(ctx=None)
-        text = result.structuredContent["output"]
+        text = wire_field(result, "structuredContent")["output"]
         assert "client capabilities: unknown" in text
 
 
@@ -2433,7 +2434,7 @@ async def test_resolve_outlet_no_misconfig_when_capable():
             ),
         ):
             result = await forge_resolve_outlet(ctx=ctx)
-            text = result.structuredContent["output"]
+            text = wire_field(result, "structuredContent")["output"]
             assert "MISCONFIG" not in text
             assert "client sampling: yes" in text
     finally:
@@ -2620,7 +2621,7 @@ async def test_dispatch_cli_job_success_keeps_contract():
             cap=900.0,
             contract="my spec",
         )
-        assert result.structuredContent["job_id"] == "job-123"
+        assert wire_field(result, "structuredContent")["job_id"] == "job-123"
         # start_job received a tempfile_path (not None)
         tmp_arg = mock_start.call_args.kwargs.get("tempfile_path")
         assert tmp_arg is not None
@@ -2770,7 +2771,7 @@ async def test_dispatch_cli_no_contract_no_tmpfile():
             Path("/tmp"),
             cap=900.0,
         )
-        assert result.structuredContent["job_id"] == "job-456"
+        assert wire_field(result, "structuredContent")["job_id"] == "job-456"
         tmp_arg = mock_start.call_args.kwargs.get("tempfile_path")
         assert tmp_arg is None
 
