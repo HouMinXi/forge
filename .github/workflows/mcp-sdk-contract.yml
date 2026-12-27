@@ -51,9 +51,16 @@ jobs:
         run: |
           python -m venv "$RUNNER_TEMP/forge-mcp"
           "$RUNNER_TEMP/forge-mcp/bin/python" -m pip install '.[dev,mcp]' "mcp==$MCP_VERSION"
+          # Semgrep is a subprocess tool and pins its own MCP SDK.
+          # A separate environment keeps the contract SDK exact.
+          python -m venv "$RUNNER_TEMP/forge-semgrep"
+          "$RUNNER_TEMP/forge-semgrep/bin/python" -m pip install '.[semgrep]'
+          "$RUNNER_TEMP/forge-semgrep/bin/python" -m pip check
+          "$RUNNER_TEMP/forge-semgrep/bin/python" -c 'import importlib.metadata as m; print("Semgrep:", m.version("semgrep"))'
           "$RUNNER_TEMP/forge-mcp/bin/python" -c 'import os, importlib.metadata as m; assert m.version("mcp") == os.environ["MCP_VERSION"]; print(m.version("mcp"))'
       - name: Exercise SDK, real stdio, cancellation and report contracts
         run: |
+          export PATH="$RUNNER_TEMP/forge-mcp/bin:$RUNNER_TEMP/forge-semgrep/bin:$PATH"
           "$RUNNER_TEMP/forge-mcp/bin/python" -m pytest -q \
             tests/test_mcp_server.py tests/test_mcp_timeout.py tests/test_mcp_async_io.py \
             tests/test_mcp_settings_resolution.py tests/test_mcp_source_drift.py \
