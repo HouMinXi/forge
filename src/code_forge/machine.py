@@ -2128,80 +2128,64 @@ class StateMachine:
             )
         )
 
+    def _same_hold_scope(self, row: dict) -> bool:
+        window = self._state.earned_clean_window
+        scope = window.get("reviewed_repositories") if isinstance(window, dict) else None
+        return (
+            is_host_round(row)
+            and row.get("source_hash") == self.source_hash
+            and row.get("reviewed_repositories") == scope
+        )
+
+    def _uncertain_hold_slices(self, row: dict | None) -> set[str]:
+        """Only these observed claims can receive a human dismissal on the next attempt."""
+        if row is None or not self._same_hold_scope(row):
+            return set()
+        return {
+            identity
+            for identity, disp in self._slice_snapshot(row).items()
+            if disp == Disposition.UNCERTAIN.value
+        }
+
     def _hold_dismissed_slices_for_attempt(self) -> list[str]:
         """Exact sliced claims a HOLD changed from UNCERTAIN to DISMISSED."""
         history = self._product_history()
-        if not history:
-            return []
-        previous = history[-1]
-        window = self._state.earned_clean_window
-        scope = window.get("reviewed_repositories") if isinstance(window, dict) else None
-        if (
-            not is_host_round(previous)
-            or previous.get("source_hash") != self.source_hash
-            or previous.get("reviewed_repositories") != scope
-        ):
-            return []
-        previous_slices = self._slice_snapshot(previous)
-        if not previous_slices:
+        eligible = self._uncertain_hold_slices(history[-1] if history else None)
+        if not eligible:
             return []
         dismissed = {
             identity
             for finding in reporting_product_findings(self._state.findings)
             if finding.disposition == Disposition.DISMISSED
-            and (identity := self._slice_history_identity(finding)) is not None
-            and previous_slices.get(identity) == Disposition.UNCERTAIN.value
+            and (identity := self._slice_history_identity(finding)) in eligible
         }
         return sorted(dismissed)
 
-    def _validated_hold_dismissed_slices(self) -> list[tuple[int, list[str]]]:
-        """Return prior host carries only when the previous snapshot was UNCERTAIN."""
-        carries: list[tuple[int, list[str]]] = []
+    def _validated_hold_dismissed_slices(self) -> dict[str, int]:
+        """Map each claim to its latest HOLD dismissal after an UNCERTAIN snapshot."""
+        dismissed_at: dict[str, int] = {}
         previous_product: dict | None = None
-        window = self._state.earned_clean_window
-        scope = window.get("reviewed_repositories") if isinstance(window, dict) else None
         for row in self._state.round_history:
-            if not isinstance(row, dict):
-                continue
-            row_round = row.get("round")
-            if isinstance(row_round, int) and row_round >= self._state.round:
-                break
-            if "hold_dismissed_slices" in row:
-                raw = row.get("hold_dismissed_slices")
-                valid_shape = (
-                    isinstance(raw, list)
-                    and bool(raw)
-                    and all(isinstance(identity, str) and identity for identity in raw)
-                    and len(raw) == len(set(raw))
-                )
-                if (
-                    valid_shape
-                    and is_host_round(row)
-                    and isinstance(row_round, int)
-                    and row.get("source_hash") == self.source_hash
-                    and previous_product is not None
-                    and is_host_round(previous_product)
-                    and previous_product.get("source_hash") == self.source_hash
-                    and previous_product.get("reviewed_repositories")
-                    == row.get("reviewed_repositories")
-                    == scope
-                    and isinstance(previous_product.get("slice_candidate_dispositions"), dict)
-                ):
-                    previous_slices = self._slice_snapshot(previous_product)
-                    admitted = [
-                        identity
-                        for identity in raw
-                        if previous_slices.get(identity) == Disposition.UNCERTAIN.value
-                    ]
-                    if admitted:
-                        carries.append((row_round, admitted))
             if not is_host_round(row):
                 previous_product = row
-            elif row.get("clean_credit_action") != "pending" and isinstance(
-                row.get("dispositions"), dict
+                continue
+            # product_round_history already validated host IDs and snapshots.
+            # Pending reservations may carry a decision but have no observations.
+            if row["round"] >= self._state.round:
+                break
+            raw = row.get("hold_dismissed_slices")
+            if (
+                isinstance(raw, list)
+                and raw
+                and all(isinstance(identity, str) and identity for identity in raw)
+                and len(raw) == len(set(raw))
+                and self._same_hold_scope(row)
             ):
+                for identity in self._uncertain_hold_slices(previous_product).intersection(raw):
+                    dismissed_at[identity] = row["round"]
+            if "dispositions" in row:
                 previous_product = row
-        return carries
+        return dismissed_at
 
     def _begin_host_attempt(self, round_index: int) -> None:
         self._settled_preserve_round = None
@@ -7295,21 +7279,15 @@ class StateMachine:
                     latest_disps.pop(fp, None)
             latest_disps.update(self._unsliced_snapshot(snapshot))
         latest_slices: dict[str, str] = {}
-        latest_slice_rounds: dict[str, object] = {}
+        dismissed_at = self._validated_hold_dismissed_slices()
         for snapshot in history:
-            row_round = snapshot.get("round")
             for identity, disp in self._slice_snapshot(snapshot).items():
+                # Apply a HOLD only to a prior observation. The same round's
+                # snapshot and later observations override the decision.
+                carry_round = dismissed_at.get(identity)
+                if carry_round is not None and snapshot["round"] < carry_round:
+                    disp = Disposition.DISMISSED.value
                 latest_slices[identity] = disp
-                latest_slice_rounds[identity] = row_round
-        for carry_round, identities in self._validated_hold_dismissed_slices():
-            for identity in identities:
-                observed_round = latest_slice_rounds.get(identity)
-                if observed_round is not None and (
-                    not isinstance(observed_round, int) or observed_round >= carry_round
-                ):
-                    continue
-                latest_slices[identity] = Disposition.DISMISSED.value
-                latest_slice_rounds[identity] = carry_round
         # HOLD decisions are persisted after the last review snapshot.
         # Sliced candidates share a bucket with distinct claims and must
         # not leak into the bucket map. An acquired singleton is one exact

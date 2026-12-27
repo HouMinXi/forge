@@ -365,16 +365,12 @@ _SUPPRESSIBLE_TERMINAL_STATES: Final[frozenset[str]] = frozenset(
 
 
 def known_terminal_fingerprints(root: Path) -> set[str]:
-    """Return fingerprints whose LATEST row is FIXED, DISPROVED, or DUPLICATE.
+    """Return fingerprints last marked FIXED, DISPROVED or DUPLICATE.
 
-    Latest = last in iteration order (append-only file -> last write wins).
-    UNADJUDICATED and ESCAPED do NOT suppress (D-23, D-25).
-    Missing ledger or empty ledger -> empty set (no crash).
+    Ignore rows with non-string keys. A missing or empty ledger grants nothing.
     """
-    latest: dict[str, tuple[str, str]] = {}  # fp -> (terminal_state, _)
-    for r in iter_rows(root):
-        latest[r.fingerprint] = (r.terminal_state.value, r.ts)
-    return {fp for fp, (state, _) in latest.items() if state in _SUPPRESSIBLE_TERMINAL_STATES}
+    legacy, _ = ci_suppression_authority(root)
+    return legacy
 
 
 def ci_suppression_authority(root: Path) -> tuple[set[str], set[tuple[str, str]]]:
@@ -382,7 +378,8 @@ def ci_suppression_authority(root: Path) -> tuple[set[str], set[tuple[str, str]]
 
     Exact decisions are last-write-wins per nonempty key. Without a key,
     ESCAPED reopens the whole bucket; other legacy rows cannot authorize L1
-    suppression or overrule an exact decision.
+    suppression or overrule an exact decision. A non-string key grants and
+    revokes nothing. Valid rows on either side still apply in append order.
     """
     latest_by_fp: dict[str, str] = {}
     exact_by_fp: dict[str, dict[str, str]] = {}
