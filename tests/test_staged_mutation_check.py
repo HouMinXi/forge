@@ -15,7 +15,7 @@ import yaml
 
 from code_forge import cli, mutation
 from code_forge.disposition import Disposition
-from code_forge.exit_codes import EXIT_FAIL, EXIT_PASS
+from code_forge.exit_codes import EXIT_CLI_ERROR, EXIT_FAIL, EXIT_PASS
 from code_forge.git import git_diff, write_tree
 from code_forge.install_hooks import generate_hook_content
 from code_forge.receipt import write_receipts
@@ -286,6 +286,77 @@ def test_index_changed_by_another_process_cannot_pass(staged, monkeypatch):
 
     monkeypatch.setattr(mutation, "run_mutation", run)
     assert invoke_staged(monkeypatch) == EXIT_FAIL
+
+
+@pytest.mark.parametrize(
+    "argv",
+    [
+        pytest.param(("mutation-check", "--head", "INDEX"), id="mutation-index"),
+        pytest.param(("mutation-check", "--head", "WORKING"), id="mutation-working"),
+        pytest.param(("verify", "--head", "INDEX"), id="verify-index"),
+        pytest.param(("verify", "--head", "WORKING"), id="verify-working"),
+    ],
+)
+def test_missing_git_is_a_cli_error_for_index_working_and_verify(
+    staged, tmp_path, monkeypatch, capsys, argv
+):
+    """A missing git binary is an invocation error, not a failed measurement."""
+    empty = tmp_path / "no-git"
+    empty.mkdir()
+    monkeypatch.setenv("PATH", str(empty))
+
+    monkeypatch.setattr(sys, "argv", ["code-forge", *argv])
+    assert cli.main() == EXIT_CLI_ERROR
+    output = capsys.readouterr()
+    assert output.out == ""
+    assert "git" in output.err.lower()
+
+
+def test_non_git_oserror_during_index_measurement_is_still_fail(staged, tmp_path, monkeypatch, capsys):
+    """An OSError other than a missing git binary stays a measurement failure."""
+    bin_dir = tmp_path / "blocked-git"
+    bin_dir.mkdir()
+    blocked = bin_dir / "git"
+    blocked.write_bytes(b"")
+    blocked.chmod(0o600)
+    monkeypatch.setenv("PATH", str(bin_dir))
+
+    assert invoke_staged(monkeypatch) == EXIT_FAIL
+    output = capsys.readouterr()
+    assert output.out == ""
+    assert "staged mutation completed" not in output.err
+
+
+def test_non_git_file_not_found_error_is_still_a_measurement_failure(staged, monkeypatch):
+    from code_forge import staged_mutation
+    from code_forge.staged_mutation import (
+        StagedGitUnavailable,
+        StagedMutationError,
+        measure_index,
+    )
+
+    def missing_other_file(*args, **kwargs):
+        raise FileNotFoundError(2, "No such file or directory", "not-git")
+
+    monkeypatch.setattr(staged_mutation, "resolve_git_ref", missing_other_file)
+    with pytest.raises(StagedMutationError) as caught:
+        measure_index(staged, config_root=None, timeout=60)
+    assert not isinstance(caught.value, StagedGitUnavailable)
+    assert invoke_staged(monkeypatch) == EXIT_FAIL
+
+
+def test_index_measurement_failure_with_git_available_is_still_fail(
+    staged, tmp_path, monkeypatch, capsys
+):
+    """A real INDEX failure with git present stays exit 1."""
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    monkeypatch.chdir(outside)
+
+    assert invoke_staged(monkeypatch) == EXIT_FAIL
+    output = capsys.readouterr()
+    assert output.out == ""
+    assert "staged mutation completed" not in output.err
 
 
 @pytest.mark.parametrize("declared", [False, True])

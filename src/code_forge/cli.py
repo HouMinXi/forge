@@ -211,7 +211,30 @@ def _load_report_state(state_path: Path, host_attribution: Any) -> tuple[Any, bo
     return load_state_snapshot(state_path, expected_sha256=expected)
 
 
-def _start_change_analysis(args, resolved, backend, context_text, graph_error):
+def _analysis_paths(raw_paths, resolved, cwd):
+    """Keep a trailing slash that Path() stripped before baseline resolution.
+
+    The slash is the only signal that the user named a directory. Compare the
+    paths the way baseline resolution spells them, from the checkout root, so
+    ./pkg/a.py/ and an absolute path keep the slash too.
+    """
+    spelled = [str(p) for p in resolved.source_files]
+    root = Path(resolved.repo_root)
+    wanted = set()
+    for raw in raw_paths or []:
+        text = str(raw)
+        if not text.endswith("/"):
+            continue
+        absolute = text if os.path.isabs(text) else os.path.join(cwd, text)
+        parent, leaf = os.path.split(os.path.normpath(absolute))
+        try:
+            wanted.add(os.path.relpath(os.path.join(os.path.realpath(parent), leaf), root))
+        except (OSError, ValueError):
+            continue
+    return [p + "/" if p in wanted else p for p in spelled]
+
+
+def _start_change_analysis(args, resolved, backend, context_text, graph_error, cwd):
     from .change_analysis import AnalysisError, analyse_changes
 
     try:
@@ -221,7 +244,7 @@ def _start_change_analysis(args, resolved, backend, context_text, graph_error):
             resolved.head_sha,
             repository=args.change_analysis,
             backend=backend,
-            paths=[str(p) for p in resolved.source_files] if args.paths else None,
+            paths=_analysis_paths(args.paths, resolved, cwd) if args.paths else None,
             context_text=context_text,
             graph_error=graph_error,
         )
@@ -1731,6 +1754,11 @@ def _build_parser() -> argparse.ArgumentParser:
         default=None,
         help="optional override for head SHA (must pair with --base-sha)",
     )
+    adjudicate_parser.add_argument(
+        "--suppression-key",
+        default=None,
+        help="exact suppression key of the claim to adjudicate when a fingerprint has multiple claims",
+    )
 
     # ledger list [--json] [--fingerprint FP] [--unadjudicated]
     list_parser = ledger_subs.add_parser(
@@ -1752,7 +1780,8 @@ def _build_parser() -> argparse.ArgumentParser:
         "--unadjudicated",
         dest="unadjudicated_only",
         action="store_true",
-        help="filter to fingerprints whose latest state is UNADJUDICATED",
+        help="filter to specific claim scopes whose latest state is UNADJUDICATED "
+        "(per fingerprint and suppression key)",
     )
 
     # ledger export-eval [--out DIR] [--repo-root DIR] [--force]
@@ -3017,6 +3046,20 @@ def _run_ledger(args, cwd: Path) -> int:
         )
         return EXIT_CLI_ERROR
 
+    _INVALID_KEY = object()
+
+    def _claim_scopes(rows):
+        """Latest valid row per (fingerprint, claim key); unkeyed ESCAPED clears prior keys."""
+        scopes = {}
+        for row in rows:
+            key = row.suppression_key if type(row.suppression_key) is str else _INVALID_KEY
+            fp_scopes = scopes.setdefault(row.fingerprint, {})
+            fp_scopes[key] = row
+            if key == "" and row.terminal_state == TerminalState.ESCAPED:
+                for prior in [k for k in fp_scopes if type(k) is str and k]:
+                    del fp_scopes[prior]
+        return scopes
+
     ledger_root = resolve_ledger_root(cwd)
 
     if args.ledger_command == "mark":
@@ -3229,15 +3272,43 @@ def _run_ledger(args, cwd: Path) -> int:
             )
             return EXIT_CLI_ERROR
 
-        rows = [r for r in iter_rows(ledger_root) if r.fingerprint == args.fingerprint]
-        if not rows:
-            print(
-                "code-forge ledger adjudicate: fingerprint %r not in ledger" % args.fingerprint,
-                file=sys.stderr,
-            )
+        def _adjudicate_error(message):
+            print("code-forge ledger adjudicate: %s" % message, file=sys.stderr)
             return EXIT_CLI_ERROR
 
-        latest_row = rows[-1]
+        rows = [r for r in iter_rows(ledger_root) if r.fingerprint == args.fingerprint]
+        if not rows:
+            return _adjudicate_error("fingerprint %r not in ledger" % args.fingerprint)
+
+        scopes = _claim_scopes(rows)
+        fp_scopes = scopes[args.fingerprint]
+        exact_keys = [key for key in fp_scopes if type(key) is str and key]
+        has_unkeyed = "" in fp_scopes
+        selected_key = args.suppression_key
+        if _INVALID_KEY in fp_scopes:
+            return _adjudicate_error("%r has a non-string suppression_key row" % args.fingerprint)
+        if selected_key is not None:
+            if not selected_key:
+                return _adjudicate_error("--suppression-key must be a nonempty exact key")
+            if selected_key not in fp_scopes:
+                if any(r.suppression_key == selected_key for r in rows):
+                    return _adjudicate_error(
+                        "suppression key %r for %r invalidated by unkeyed ESCAPED"
+                        % (selected_key, args.fingerprint)
+                    )
+                return _adjudicate_error("suppression key %r not in ledger" % selected_key)
+            latest_row = fp_scopes[selected_key]
+        elif exact_keys and (has_unkeyed or len(exact_keys) > 1):
+            note = " (unkeyed legacy claim cannot be selected safely)" if has_unkeyed else ""
+            return _adjudicate_error(
+                "%r has multiple claim scopes; pass --suppression-key from `ledger list --json`%s"
+                % (args.fingerprint, note)
+            )
+        elif exact_keys:
+            latest_row = fp_scopes[exact_keys[0]]
+        else:
+            latest_row = fp_scopes[""]
+
         if latest_row.terminal_state != TerminalState.UNADJUDICATED:
             print(
                 "code-forge ledger adjudicate: latest state for %r is %s (already terminal)"
@@ -3269,6 +3340,10 @@ def _run_ledger(args, cwd: Path) -> int:
             base_sha = latest_row.base_sha
             head_sha = latest_row.head_sha
 
+        same_review = (base_sha, head_sha) == (latest_row.base_sha, latest_row.head_sha)
+        if latest_row.suppression_key and not same_review and (len(exact_keys) > 1 or has_unkeyed):
+            return _adjudicate_error("cannot change review SHAs for keyed claim with siblings")
+
         file_value = latest_row.file
         line_value = latest_row.line
         axis_claim_value = latest_row.axis_claim
@@ -3297,11 +3372,7 @@ def _run_ledger(args, cwd: Path) -> int:
                 ctx_contract=latest_row.ctx_contract,
                 ctx_whole_file=latest_row.ctx_whole_file,
                 ctx_canary=latest_row.ctx_canary,
-                suppression_key=(
-                    latest_row.suppression_key
-                    if (base_sha, head_sha) == (latest_row.base_sha, latest_row.head_sha)
-                    else ""
-                ),
+                suppression_key=latest_row.suppression_key if same_review else "",
             ),
         )
         print(
@@ -3324,10 +3395,13 @@ def _run_ledger(args, cwd: Path) -> int:
         if args.fingerprint:
             rows = [r for r in rows if r.fingerprint == args.fingerprint]
         if getattr(args, "unadjudicated_only", False):
-            latest_by_fp = {}
-            for r in rows:
-                latest_by_fp[r.fingerprint] = r
-            rows = [r for r in latest_by_fp.values() if r.terminal_state == TerminalState.UNADJUDICATED]
+            scopes = _claim_scopes(rows)
+            rows = [
+                row
+                for fp_scopes in scopes.values()
+                for key, row in fp_scopes.items()
+                if type(key) is str and row.terminal_state == TerminalState.UNADJUDICATED
+            ]
 
         if args.as_json:
             payload = [
@@ -3718,7 +3792,7 @@ def main() -> int:
                         file=sys.stderr,
                     )
                     return EXIT_CLI_ERROR
-                from .staged_mutation import StagedMutationError, measure_index
+                from .staged_mutation import StagedGitUnavailable, StagedMutationError, measure_index
 
                 try:
                     cwd = Path.cwd()
@@ -3734,7 +3808,7 @@ def main() -> int:
                     )
                 except StagedMutationError as exc:
                     print(f"code-forge: mutation-check: {exc}", file=sys.stderr)
-                    return EXIT_FAIL
+                    return EXIT_CLI_ERROR if isinstance(exc, StagedGitUnavailable) else EXIT_FAIL
                 if result.measured:
                     print("code-forge: staged mutation completed", file=sys.stderr)
                 else:
@@ -5789,7 +5863,7 @@ def _run(args, env, cwd: Path, *, audit_diagnostics=None) -> Verdict:
     analysis_session = None
     if analysis_requested:
         analysis_session = _start_change_analysis(
-            args, resolved, backend, _context_sources_text, _graph_problem
+            args, resolved, backend, _context_sources_text, _graph_problem, cwd
         )
     _change_analysis_text = analysis_session.review_text() if analysis_session is not None else ""
 

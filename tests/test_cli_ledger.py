@@ -10,8 +10,19 @@ import subprocess
 import sys
 from pathlib import Path
 
+import pytest
+
 from code_forge.cli import _build_parser
-from code_forge.ledger import LedgerRow, TerminalState, append_row, iter_rows
+from code_forge.ledger import LedgerRow, TerminalState, append_row, ci_suppression_authority, iter_rows
+
+_KEY_A = "a" * 64
+_KEY_B = "b" * 64
+_KEY_C = "c" * 64
+_BASE_SHA = "1" * 40
+_HEAD_SHA = "2" * 40
+_PASS_PROVENANCE = "CI"
+_EVIDENCE_CLASS = "ci"
+_TS = "2026-08-20T00:00:00Z"
 
 
 def _worktree_src():
@@ -140,6 +151,12 @@ def test_parser_ledger_adjudicate_args():
     assert args.evidence == "fix-verified"
     assert args.base_sha == "a" * 40
     assert args.head_sha == "b" * 40
+
+
+def test_parser_ledger_adjudicate_suppression_key_args():
+    args = _parse(["ledger", "adjudicate", "fp-adj-key", "FIXED", "--suppression-key", _KEY_A])
+    assert args.suppression_key == _KEY_A
+    assert _parse(["ledger", "adjudicate", "fp-adj-key", "FIXED"]).suppression_key is None
 
 
 def test_parser_ledger_list_unadjudicated_args():
@@ -964,6 +981,418 @@ def test_adjudicate_and_list_from_linked_worktree(tmp_path):
     assert main_rows[-1].fingerprint == "fp-wt-read"
     assert main_rows[-1].terminal_state == TerminalState.FIXED
     assert main_rows[-1].repo_root == str(main_repo.resolve())
+
+
+def _append_ledger(
+    tmp_path,
+    fingerprint,
+    *,
+    state=TerminalState.UNADJUDICATED,
+    key="",
+    file="a.py",
+    line=1,
+    axis_claim="claim",
+    backend="",
+    pass_provenance=_PASS_PROVENANCE,
+    evidence_class=_EVIDENCE_CLASS,
+):
+    append_row(
+        tmp_path,
+        LedgerRow(
+            fingerprint=fingerprint,
+            repo_root=str(tmp_path.resolve()),
+            base_sha=_BASE_SHA,
+            head_sha=_HEAD_SHA,
+            file=file,
+            line=line,
+            axis_claim=axis_claim,
+            pass_provenance=pass_provenance,
+            terminal_state=state,
+            evidence_class=evidence_class,
+            ts=_TS,
+            backend=backend,
+            suppression_key=key,
+        ),
+    )
+
+
+def _write_raw_ledger_row(tmp_path, fingerprint, suppression_key):
+    path = tmp_path / ".code-forge" / "ledger.jsonl"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    row = {
+        "fingerprint": fingerprint,
+        "repo_root": str(tmp_path.resolve()),
+        "base_sha": _BASE_SHA,
+        "head_sha": _HEAD_SHA,
+        "file": "a.py",
+        "line": 1,
+        "axis_claim": "claim",
+        "pass_provenance": _PASS_PROVENANCE,
+        "terminal_state": "UNADJUDICATED",
+        "evidence_class": _EVIDENCE_CLASS,
+        "ts": _TS,
+        "suppression_key": suppression_key,
+    }
+    path.write_text(json.dumps(row) + "\n", encoding="utf-8")
+
+
+def _adjudicate(tmp_path, fingerprint, state, *extra):
+    return _run(tmp_path, "ledger", "adjudicate", fingerprint, state, *extra)
+
+
+def _unadjudicated_json(tmp_path):
+    return _run(tmp_path, "ledger", "list", "--unadjudicated", "--json")
+
+
+@pytest.mark.parametrize(
+    ("first_state", "second_state"),
+    [
+        (TerminalState.UNADJUDICATED, TerminalState.UNADJUDICATED),
+        (TerminalState.FIXED, TerminalState.UNADJUDICATED),
+        (TerminalState.UNADJUDICATED, TerminalState.FIXED),
+    ],
+)
+def test_adjudicate_refuses_ambiguous_exact_keys_without_flag(tmp_path, first_state, second_state):
+    """Two exact keys under one fingerprint must not silently pick the last row."""
+    _git_init(tmp_path)
+    _append_ledger(tmp_path, "fp-ambiguous", key=_KEY_A, state=first_state, file="a.py")
+    _append_ledger(tmp_path, "fp-ambiguous", key=_KEY_B, state=second_state, file="b.py")
+
+    result = _adjudicate(tmp_path, "fp-ambiguous", "DISPROVED")
+    assert result.returncode != 0
+    assert "--suppression-key" in result.stderr
+    assert "unrecognized arguments" not in result.stderr
+    assert len(list(iter_rows(tmp_path))) == 2
+
+
+@pytest.mark.parametrize(
+    ("selected_key", "other_key"),
+    [(_KEY_A, _KEY_B), (_KEY_B, _KEY_A)],
+    ids=["a-first", "b-first"],
+)
+def test_adjudicate_explicit_suppression_key_changes_only_that_claim(tmp_path, selected_key, other_key):
+    """An explicit full key selects its claim regardless of row order and leaves the sibling alone."""
+    _git_init(tmp_path)
+    # The selected claim is written first so a last-row implementation would pick the sibling.
+    _append_ledger(
+        tmp_path,
+        "fp-scoped",
+        key=selected_key,
+        file="src/selected.py",
+        line=11,
+        axis_claim="selected claim",
+        backend="backend-selected",
+    )
+    _append_ledger(
+        tmp_path,
+        "fp-scoped",
+        key=other_key,
+        file="src/other.py",
+        line=22,
+        axis_claim="other claim",
+        backend="backend-other",
+    )
+
+    result = _adjudicate(
+        tmp_path,
+        "fp-scoped",
+        "FIXED",
+        "--evidence",
+        "ruled-selected",
+        "--suppression-key",
+        selected_key,
+    )
+    assert result.returncode == 0, result.stderr
+    rows = list(iter_rows(tmp_path))
+    assert len(rows) == 3
+    latest = rows[-1]
+    assert latest.fingerprint == "fp-scoped"
+    assert latest.terminal_state == TerminalState.FIXED
+    assert latest.suppression_key == selected_key
+    assert latest.file == "src/selected.py"
+    assert latest.line == 11
+    assert latest.axis_claim == "selected claim"
+    assert latest.backend == "backend-selected"
+    assert latest.evidence_class == "ruled-selected"
+    assert latest.pass_provenance == "adjudicated"
+    sibling = rows[1]
+    assert sibling.suppression_key == other_key
+    assert sibling.terminal_state == TerminalState.UNADJUDICATED
+    assert sibling.file == "src/other.py"
+    assert sibling.line == 22
+    assert sibling.axis_claim == "other claim"
+
+
+def test_adjudicate_explicit_suppression_key_requires_exact_existing_key(tmp_path):
+    _git_init(tmp_path)
+    _append_ledger(tmp_path, "fp-key-check", key=_KEY_A, file="a.py")
+    _append_ledger(tmp_path, "fp-key-check", key=_KEY_B, file="b.py")
+    for bad_key in (_KEY_A[:12], _KEY_C, ""):
+        result = _adjudicate(tmp_path, "fp-key-check", "FIXED", "--suppression-key", bad_key)
+        assert result.returncode != 0
+        assert "unrecognized arguments" not in result.stderr
+        assert "--suppression-key" in result.stderr or "suppression key" in result.stderr
+    assert len(list(iter_rows(tmp_path))) == 2
+
+
+@pytest.mark.parametrize(
+    "bad_key",
+    [["not-a-string"], {"nested": "key"}, 7, None],
+    ids=["list", "dict", "int", "null"],
+)
+def test_adjudicate_rejects_non_string_suppression_key_rows(tmp_path, bad_key):
+    _git_init(tmp_path)
+    _write_raw_ledger_row(tmp_path, "fp-bad-key", bad_key)
+    ledger_path = tmp_path / ".code-forge" / "ledger.jsonl"
+    before = ledger_path.read_text(encoding="utf-8")
+    result = _adjudicate(tmp_path, "fp-bad-key", "FIXED")
+    assert result.returncode != 0
+    assert "Traceback" not in result.stderr
+    assert "suppression_key" in result.stderr or "suppression key" in result.stderr
+    assert ledger_path.read_text(encoding="utf-8") == before
+
+
+def test_non_string_suppression_key_is_not_a_suppression_authority(tmp_path):
+    """A corrupted key is skipped; it neither dismisses nor erases a real ruling."""
+    _git_init(tmp_path)
+    path = tmp_path / ".code-forge" / "ledger.jsonl"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    good = {
+        "fingerprint": "fp-bad-key",
+        "repo_root": str(tmp_path.resolve()),
+        "base_sha": _BASE_SHA,
+        "head_sha": _HEAD_SHA,
+        "file": "a.py",
+        "line": 1,
+        "axis_claim": "claim",
+        "pass_provenance": _PASS_PROVENANCE,
+        "terminal_state": "FIXED",
+        "evidence_class": _EVIDENCE_CLASS,
+        "ts": _TS,
+        "suppression_key": _KEY_A,
+    }
+    bad = dict(good, suppression_key=["not-a-string"], terminal_state="UNADJUDICATED")
+    path.write_text(json.dumps(good) + "\n" + json.dumps(bad) + "\n", encoding="utf-8")
+    legacy, scoped = ci_suppression_authority(tmp_path)
+    assert ("fp-bad-key", _KEY_A) in scoped
+    assert "fp-bad-key" in legacy
+
+
+def test_adjudicate_rejects_non_string_key_even_with_explicit_key(tmp_path):
+    _git_init(tmp_path)
+    _write_raw_ledger_row(tmp_path, "fp-bad-key", ["not-a-string"])
+    _append_ledger(tmp_path, "fp-bad-key", key=_KEY_A, file="keyed.py")
+    ledger_path = tmp_path / ".code-forge" / "ledger.jsonl"
+    before = ledger_path.read_text(encoding="utf-8")
+    result = _adjudicate(tmp_path, "fp-bad-key", "FIXED", "--suppression-key", _KEY_A)
+    assert result.returncode != 0
+    assert "Traceback" not in result.stderr
+    assert "suppression_key" in result.stderr or "suppression key" in result.stderr
+    assert ledger_path.read_text(encoding="utf-8") == before
+
+
+def test_adjudicate_single_exact_key_without_flag_retains_key(tmp_path):
+    """One exact key is unambiguous, so the legacy no-flag form keeps working."""
+    _git_init(tmp_path)
+    _append_ledger(tmp_path, "fp-single-key", key=_KEY_A, file="single.py", line=7)
+    result = _adjudicate(tmp_path, "fp-single-key", "DISPROVED")
+    assert result.returncode == 0, result.stderr
+    rows = list(iter_rows(tmp_path))
+    assert len(rows) == 2
+    assert rows[-1].terminal_state == TerminalState.DISPROVED
+    assert rows[-1].suppression_key == _KEY_A
+    assert rows[-1].file == "single.py"
+
+
+def test_adjudicate_legacy_unkeyed_row_without_flag_still_works(tmp_path):
+    _git_init(tmp_path)
+    _append_ledger(tmp_path, "fp-legacy-single", file="legacy.py", line=3)
+    result = _adjudicate(tmp_path, "fp-legacy-single", "FIXED")
+    assert result.returncode == 0, result.stderr
+    rows = list(iter_rows(tmp_path))
+    assert len(rows) == 2
+    assert rows[-1].terminal_state == TerminalState.FIXED
+    assert rows[-1].suppression_key == ""
+
+
+@pytest.mark.parametrize("keyed_first", [True, False], ids=["keyed-first", "legacy-first"])
+def test_adjudicate_refuses_mixed_unkeyed_and_keyed_without_flag(tmp_path, keyed_first):
+    _git_init(tmp_path)
+    keyed = {"key": _KEY_A, "file": "keyed.py", "line": 11, "axis_claim": "keyed claim"}
+    legacy = {"file": "legacy.py", "line": 22, "axis_claim": "legacy claim"}
+    for row in (keyed, legacy) if keyed_first else (legacy, keyed):
+        _append_ledger(tmp_path, "fp-mixed", **row)
+
+    result = _adjudicate(tmp_path, "fp-mixed", "FIXED")
+    assert result.returncode != 0
+    assert "--suppression-key" in result.stderr
+    assert "--json" in result.stderr
+    assert "unrecognized arguments" not in result.stderr
+    assert len(list(iter_rows(tmp_path))) == 2
+
+
+def test_adjudicate_explicit_key_in_mixed_rows_changes_only_that_claim(tmp_path):
+    _git_init(tmp_path)
+    _append_ledger(tmp_path, "fp-mixed-scoped", file="legacy.py", line=22)
+    _append_ledger(tmp_path, "fp-mixed-scoped", key=_KEY_A, file="keyed.py", line=11)
+    result = _adjudicate(tmp_path, "fp-mixed-scoped", "FIXED", "--suppression-key", _KEY_A)
+    assert result.returncode == 0, result.stderr
+    rows = list(iter_rows(tmp_path))
+    assert len(rows) == 3
+    assert rows[-1].suppression_key == _KEY_A
+    assert rows[-1].file == "keyed.py"
+    assert rows[-1].terminal_state == TerminalState.FIXED
+    assert rows[0].suppression_key == ""
+    assert rows[0].terminal_state == TerminalState.UNADJUDICATED
+
+
+def test_adjudicate_refuses_to_revive_key_invalidated_by_legacy_escaped(tmp_path):
+    _git_init(tmp_path)
+    _append_ledger(tmp_path, "fp-escaped", key=_KEY_A, file="keyed.py", line=11)
+    _append_ledger(tmp_path, "fp-escaped", state=TerminalState.ESCAPED, file="legacy.py", line=22)
+    result = _adjudicate(tmp_path, "fp-escaped", "FIXED", "--suppression-key", _KEY_A)
+    assert result.returncode != 0
+    assert "unrecognized arguments" not in result.stderr
+    assert "ESCAPED" in result.stderr or "invalidat" in result.stderr
+    assert len(list(iter_rows(tmp_path))) == 2
+
+
+def test_adjudicate_key_after_legacy_escaped_is_valid(tmp_path):
+    _git_init(tmp_path)
+    _append_ledger(tmp_path, "fp-requalified", key=_KEY_A, file="old.py", line=1)
+    _append_ledger(tmp_path, "fp-requalified", state=TerminalState.ESCAPED, file="legacy.py", line=2)
+    _append_ledger(tmp_path, "fp-requalified", key=_KEY_A, file="new.py", line=3)
+    result = _adjudicate(tmp_path, "fp-requalified", "FIXED", "--suppression-key", _KEY_A)
+    assert result.returncode == 0, result.stderr
+    rows = list(iter_rows(tmp_path))
+    assert len(rows) == 4
+    assert rows[-1].suppression_key == _KEY_A
+    assert rows[-1].file == "new.py"
+
+
+@pytest.mark.parametrize(
+    "variant",
+    ["two-keys", "mixed", "legacy-first"],
+)
+def test_adjudicate_explicit_key_override_refuses_to_widen_to_sibling(tmp_path, variant):
+    _git_init(tmp_path)
+    if variant == "legacy-first":
+        _append_ledger(tmp_path, "fp-override", file="legacy.py", line=2)
+        _append_ledger(tmp_path, "fp-override", key=_KEY_A, file="a.py", line=1)
+    else:
+        _append_ledger(tmp_path, "fp-override", key=_KEY_A, file="a.py", line=1)
+        if variant == "two-keys":
+            _append_ledger(tmp_path, "fp-override", key=_KEY_B, file="b.py", line=2)
+        else:
+            _append_ledger(tmp_path, "fp-override", file="legacy.py", line=2)
+    result = _adjudicate(
+        tmp_path,
+        "fp-override",
+        "FIXED",
+        "--suppression-key",
+        _KEY_A,
+        "--base-sha",
+        "3" * 40,
+        "--head-sha",
+        "4" * 40,
+    )
+    assert result.returncode != 0
+    assert "unrecognized arguments" not in result.stderr
+    rows = list(iter_rows(tmp_path))
+    assert len(rows) == 2
+    expected = {_KEY_A, _KEY_B} if variant == "two-keys" else {_KEY_A, ""}
+    assert {row.suppression_key for row in rows} == expected
+    assert {row.terminal_state for row in rows} == {TerminalState.UNADJUDICATED}
+
+
+def test_adjudicate_explicit_key_refuses_already_terminal_claim(tmp_path):
+    _git_init(tmp_path)
+    _append_ledger(
+        tmp_path,
+        "fp-double",
+        key=_KEY_A,
+        state=TerminalState.FIXED,
+        file="a.py",
+        line=1,
+        axis_claim="claim a",
+        pass_provenance="adjudicated",
+        evidence_class="ruled-a",
+    )
+    _append_ledger(tmp_path, "fp-double", key=_KEY_B, file="b.py", line=2, axis_claim="claim b")
+
+    result = _adjudicate(tmp_path, "fp-double", "DISPROVED", "--suppression-key", _KEY_A)
+    assert result.returncode != 0
+    assert "already terminal" in result.stderr
+    assert "unrecognized arguments" not in result.stderr
+    assert len(list(iter_rows(tmp_path))) == 2
+
+    sibling_result = _adjudicate(tmp_path, "fp-double", "FIXED", "--suppression-key", _KEY_B)
+    assert sibling_result.returncode == 0, sibling_result.stderr
+    rows = list(iter_rows(tmp_path))
+    assert len(rows) == 3
+    assert rows[-1].suppression_key == _KEY_B
+    assert rows[-1].terminal_state == TerminalState.FIXED
+    assert rows[0].suppression_key == _KEY_A
+    assert rows[0].terminal_state == TerminalState.FIXED
+
+
+def test_list_unadjudicated_skips_non_string_suppression_key_rows(tmp_path):
+    _git_init(tmp_path)
+    _write_raw_ledger_row(tmp_path, "fp-bad-key", {"nested": "key"})
+    _append_ledger(tmp_path, "fp-list-ok", key=_KEY_A, file="ok.py")
+    result = _unadjudicated_json(tmp_path)
+    assert result.returncode == 0, result.stderr
+    assert "Traceback" not in result.stderr
+    payload = json.loads(result.stdout)
+    assert [row["fingerprint"] for row in payload] == ["fp-list-ok"]
+
+
+def test_list_unadjudicated_keeps_exact_key_siblings(tmp_path):
+    _git_init(tmp_path)
+    _append_ledger(tmp_path, "fp-list-keys", key=_KEY_A, file="a.py", line=1)
+    _append_ledger(tmp_path, "fp-list-keys", key=_KEY_B, file="b.py", line=2)
+    result = _unadjudicated_json(tmp_path)
+    assert result.returncode == 0, result.stderr
+    payload = json.loads(result.stdout)
+    assert len(payload) == 2
+    assert {(row["file"], row["suppression_key"]) for row in payload} == {
+        ("a.py", _KEY_A),
+        ("b.py", _KEY_B),
+    }
+
+
+def test_list_unadjudicated_keeps_unkeyed_and_keyed_siblings(tmp_path):
+    _git_init(tmp_path)
+    _append_ledger(tmp_path, "fp-list-mixed", file="legacy.py", line=1)
+    _append_ledger(tmp_path, "fp-list-mixed", key=_KEY_A, file="keyed.py", line=2)
+    result = _unadjudicated_json(tmp_path)
+    assert result.returncode == 0, result.stderr
+    payload = json.loads(result.stdout)
+    assert len(payload) == 2
+    assert {(row["file"], row["suppression_key"]) for row in payload} == {
+        ("legacy.py", ""),
+        ("keyed.py", _KEY_A),
+    }
+
+
+@pytest.mark.parametrize(
+    ("first_state", "second_state", "expected_key"),
+    [
+        (TerminalState.UNADJUDICATED, TerminalState.FIXED, _KEY_A),
+        (TerminalState.FIXED, TerminalState.UNADJUDICATED, _KEY_B),
+    ],
+    ids=["a-unadj-b-fixed", "a-fixed-b-unadj"],
+)
+def test_list_unadjudicated_does_not_hide_keyed_sibling_behind_terminal_row(
+    tmp_path, first_state, second_state, expected_key
+):
+    _git_init(tmp_path)
+    _append_ledger(tmp_path, "fp-list-states", key=_KEY_A, state=first_state, file="a.py", line=1)
+    _append_ledger(tmp_path, "fp-list-states", key=_KEY_B, state=second_state, file="b.py", line=2)
+    result = _unadjudicated_json(tmp_path)
+    assert result.returncode == 0, result.stderr
+    payload = json.loads(result.stdout)
+    assert [row["suppression_key"] for row in payload] == [expected_key]
 
 
 def test_mark_evidence_is_truncated(tmp_path):

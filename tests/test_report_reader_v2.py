@@ -430,3 +430,33 @@ def test_inherited_field_depth_remains_a_schema_domain_limit():
     result = read(raw(document(candidate)), limits=ReaderLimits(10000, 100, 10))
     assert result.envelope_condition == "accepted"
     assert result.selection_reason == "invalid-block"
+
+
+@pytest.mark.parametrize("version", ["v1", "v2"])
+def test_unknown_sibling_properties_are_ignored(version):
+    from code_forge import mcp_server
+
+    doc = document(block(version))
+    properties = doc["runs"][0]["properties"]
+    properties["future_extension"] = {"schema": "forge-report-classification/v3"}
+    properties["report_classification_v3"] = {"schema": "forge-report-classification/v3"}
+    text = raw(doc).decode()
+    result = read(text.encode())
+    assert result.block == block(version)
+    assert (result.selected_version, result.selection_reason) == (
+        ("v1", "v2-absent") if version == "v1" else ("v2", "selected")
+    )
+    if version == "v1":
+        old = mcp_server._report_classification_from_stdout(text)
+        assert old == block("v1")
+
+
+def test_old_reader_on_v2_artifact_degrades_without_losing_legacy_projection():
+    from code_forge import mcp_server
+
+    text = raw(document(mutation_block())).decode()
+    old = mcp_server._report_classification_from_stdout(text)
+    assert old["schema"] == "forge-report-classification/v1"
+    assert old["availability"] == "unavailable"
+    assert old["unavailable_reason"] == "unsupported-schema"
+    assert mcp_server._sarif_projection_with_status(text) == (0, [], None, None)

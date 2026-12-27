@@ -7,9 +7,11 @@ explains behavior; it cannot supply evidence or change native judgments.
 
 from __future__ import annotations
 
+from bisect import bisect_left
 from copy import deepcopy
 from dataclasses import dataclass
 import hashlib
+from itertools import islice
 import json
 from pathlib import Path
 import re
@@ -90,6 +92,77 @@ def _path(path):
     return path
 
 
+def _selection_entry(value):
+    raw = str(value)
+    entry = re.sub(r"^(?:\./)+", "", raw)
+    directory = raw.endswith("/")
+    if entry in ("", ".") and (raw == "." or raw.startswith("./")):
+        return ".", True
+    if entry in ("", ".") or set(entry) == {"/"}:
+        raise AnalysisError("change analysis requires precise relative file paths")
+    return _path(entry.rstrip("/")), directory
+
+
+def _selection_scope(changed, paths, *, repo=None, base=None, head=None, limits=None):
+    """Resolve exact files or lexical directory prefixes within changed paths."""
+    if paths is None:
+        return changed
+    changed_set = set(changed)
+    selected = set()
+    limit = "analysis selection exceeds 64 files; select a smaller review"
+    total_bytes = 0
+    for entries, raw in enumerate(islice(paths, 65), 1):
+        text = str(raw)
+        try:
+            total_bytes += len(text.encode("utf-8"))
+        except UnicodeError as exc:
+            raise AnalysisError("analysis selection path is not UTF-8") from exc
+        if total_bytes > 8192:
+            raise AnalysisError("analysis selection paths exceed byte bound")
+        entry, directory = _selection_entry(text)
+        if entry == ".":
+            candidates = list(islice(changed, 65))
+        else:
+            start = bisect_left(changed, entry + "/")
+            end = bisect_left(changed, entry + "0")
+            children = list(islice(changed, start, min(end, start + 65)))
+            # A trailing slash names the directory. Without one, a path that
+            # is a file on either side stays that file: replacing it with a
+            # same-named directory must not pull the directory's children in.
+            kinds = {_tree_entry_kind(repo, revision, entry, limits) for revision in (base, head)}
+            named_file = "blob" in kinds and not directory
+            candidates = [entry] if entry in changed_set else []
+            if not named_file:
+                candidates.extend(children)
+        if not candidates:
+            raise AnalysisError("analysis selection must contain changed files in this range")
+        selected.update(candidates)
+        if entries > 64 or len(candidates) > 64 or len(selected) > 64:
+            raise AnalysisError(limit)
+    return sorted(selected)
+
+
+def _tree_entry_kind(repo, revision, path, limits):
+    """Return blob or tree for one exact path, or None when it is absent."""
+    if repo is None or revision is None:
+        return None
+    listing, clipped = _git(
+        repo, ["ls-tree", "-z", revision, "--", path], 4096, (limits or Limits()).timeout_s
+    )
+    if clipped or not listing:
+        return None
+    wanted = path.encode("utf-8")
+    for row in listing.split(b"\0"):
+        if not row:
+            continue
+        metadata, _, spelling = row.partition(b"\t")
+        if spelling != wanted:
+            continue
+        kind = metadata.split()[1] if len(metadata.split()) >= 2 else b""
+        return kind.decode("ascii") if kind in (b"blob", b"tree") else None
+    return None
+
+
 def _revision(repo, value, limits):
     if not isinstance(value, str) or not value or value.startswith("-"):
         raise AnalysisError("change analysis requires two commit revisions")
@@ -155,8 +228,8 @@ def collect_packet(
     limits = limits or Limits()
     base, head = _revision(repo, base, limits), _revision(repo, head, limits)
     changed = _changed_paths(repo, base, head, limits)
-    scope = sorted({_path(str(p)) for p in paths}) if paths is not None else changed
-    if not scope or not set(scope) <= set(changed):
+    scope = _selection_scope(changed, paths, repo=repo, base=base, head=head, limits=limits)
+    if not scope:
         raise AnalysisError("analysis selection must contain changed files in this range")
     if not isinstance(repository, str) or not repository.strip():
         raise AnalysisError("canonical analysis repository name is required")
@@ -620,7 +693,10 @@ class AnalysisSession:
             identifiers.add(identifier)
             disposition = finding.disposition.value.lower()
             if disposition not in ("confirmed", "uncertain", "dismissed", "fixed"):
-                raise AnalysisError("native disposition not representable in analysis 1.0")
+                raise AnalysisError(
+                    "native disposition not representable in analysis 1.0: %s; "
+                    "analysis unavailable, native findings preserved" % finding.disposition.value
+                )
             native.append(
                 {
                     "id": identifier,

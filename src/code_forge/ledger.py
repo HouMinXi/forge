@@ -388,6 +388,10 @@ def ci_suppression_authority(root: Path) -> tuple[set[str], set[tuple[str, str]]
     exact_by_fp: dict[str, dict[str, str]] = {}
     for row in iter_rows(root):
         fp, key, state = row.fingerprint, row.suppression_key, row.terminal_state.value
+        if type(key) is not str:
+            # A corrupted key is not a claim. Skip the row; do not erase a
+            # string-keyed ruling already recorded for this fingerprint.
+            continue
         latest_by_fp[fp] = state
         if key:
             exact_by_fp.setdefault(fp, {})[key] = state

@@ -1,12 +1,10 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright (c) 2026, Minxi Hou <houminxi@gmail.com>
-"""Experimental, unwired report-v2 projection for #400 S1a.
+"""Opt-in report-v2 projection for #400.
 
-Version-specific fork keeps the frozen v1 classifier unchanged. No consumer
-enablement or resource-bound reader/preparation qualification is implied.
-
-No I/O by design and no production callers. Imports the unchanged state
-predicates, adding only the existing mutation diagnostic predicate.
+Version-specific fork keeps the frozen v1 classifier unchanged. No I/O by
+design; the opt-in report v2 path (report_runtime_v2 and report_orchestration_v2)
+consumes it, adding only the existing mutation diagnostic predicate.
 """
 
 from __future__ import annotations

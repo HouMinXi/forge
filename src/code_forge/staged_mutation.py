@@ -24,6 +24,10 @@ class StagedMutationError(ValueError):
     """A staged measurement cannot authorize this commit."""
 
 
+class StagedGitUnavailable(StagedMutationError):
+    """The git executable required for staged measurement is unavailable."""
+
+
 @dataclass(frozen=True)
 class StagedMeasurement:
     base: str
@@ -258,6 +262,10 @@ def measure_index(
         return StagedMeasurement(base, tree, root, True)
     except StagedMutationError:
         raise
+    except FileNotFoundError as exc:
+        if exc.filename == "git":
+            raise StagedGitUnavailable("git not found") from exc
+        raise StagedMutationError(str(exc)) from exc
     except (
         BaselineResolutionError,
         OSError,

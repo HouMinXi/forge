@@ -353,18 +353,7 @@ def test_changed_range_retains_prior_declarations_as_leads(tmp_path):
     assert [e["excerpt"] for e in packet["evidence"] if e["kind"] == "declaration"] == ["later"]
 
 
-@pytest.mark.parametrize(
-    "option,graph",
-    [
-        (False, "fail"),
-        (True, "fail"),
-        (True, "stale"),
-        (True, "ok"),
-        (True, "replaced"),
-        (True, "unbound"),
-    ],
-)
-def test_cli_connects_context_review_and_same_run_export(tmp_path, monkeypatch, capsys, option, graph):
+def run_cli_change_analysis(tmp_path, monkeypatch, capsys, option, graph, paths=()):
     from code_forge import backend, context_sources
     from code_forge.backend import BackendConfig
 
@@ -391,6 +380,7 @@ def test_cli_connects_context_review_and_same_run_export(tmp_path, monkeypatch, 
             "--head",
             head,
             *flags,
+            *paths,
         ]
     )
     requests = []
@@ -441,16 +431,17 @@ def test_cli_connects_context_review_and_same_run_export(tmp_path, monkeypatch, 
     cli._run(args, {"FORGE_PROJECT_DIR": str(repo)}, repo)
     captured = capsys.readouterr()
     run = json.loads(captured.out)["runs"][0]
+    result = (args, requests, drafts, captured, run, repo)
     if graph in ("replaced", "unbound"):
         assert len(requests) == 1
         assert "change_analysis" not in run.get("properties", {})
         assert "change-analysis unavailable" in captured.err
-        return
+        return result
     assert [r["ruleId"] for r in run["results"]] == ["current"]
     if not option:
         assert requests == [] and drafts == [""]
         assert "change_analysis" not in run.get("properties", {})
-        return
+        return result
     assert len(requests) == 2
     assert requests[0]["packet"] == requests[1]["packet"]
     assert "Returns n + 2" in drafts[0]
@@ -459,3 +450,283 @@ def test_cli_connects_context_review_and_same_run_export(tmp_path, monkeypatch, 
     assert analysis["status"] == ("complete" if graph == "ok" else "partial")
     if graph != "ok":
         assert any("graph" in g["reason_zh"].lower() for g in analysis["coverage"]["gaps"])
+    return result
+
+
+@pytest.mark.parametrize(
+    "option,graph",
+    [
+        (False, "fail"),
+        (True, "fail"),
+        (True, "stale"),
+        (True, "ok"),
+        (True, "replaced"),
+        (True, "unbound"),
+    ],
+)
+def test_cli_connects_context_review_and_same_run_export(tmp_path, monkeypatch, capsys, option, graph):
+    run_cli_change_analysis(tmp_path, monkeypatch, capsys, option, graph)
+
+
+@pytest.mark.parametrize(
+    "typed,cwd_rel",
+    [
+        ("pkg/a.py/", "."),
+        ("./pkg/a.py/", "."),
+        ("pkg/./a.py/", "."),
+        ("pkg/foo/../a.py/", "."),
+        ("a.py/", "pkg"),
+        ("./a.py/", "pkg"),
+        ("../pkg/a.py/", "other"),
+    ],
+)
+def test_cli_keeps_a_trailing_slash_that_path_stripped(tmp_path, monkeypatch, typed, cwd_rel):
+    repo, base, head = directory_repository(tmp_path)
+    (repo / "pkg" / "a.py").unlink()
+    (repo / "pkg" / "a.py").mkdir()
+    (repo / "pkg" / "a.py" / "child.py").write_text("def child():\n    return 2\n")
+    git(repo, "add", "-A")
+    git(repo, "-c", "commit.gpgsign=false", "commit", "-qm", "replace file with directory")
+    head = git(repo, "rev-parse", "HEAD")
+    seen = {}
+
+    def collect(repo, base, head, **kwargs):
+        seen["paths"] = kwargs.get("paths")
+        raise ca.AnalysisError("stop after path spelling")
+
+    monkeypatch.setattr(ca, "analyse_changes", collect)
+    args = cli._build_parser().parse_args(
+        ["review", "--baseline", base, "--head", head, "--change-analysis", "fixture/repo", typed]
+    )
+    from code_forge.baseline import GitRefBaseline, resolve_baseline
+
+    start = repo / cwd_rel
+    start.mkdir(exist_ok=True)
+    monkeypatch.chdir(start)
+    resolved = resolve_baseline(
+        GitRefBaseline(args.baseline), GitRefBaseline(args.head), cli._paths(args, start), start
+    )
+    cli._start_change_analysis(args, resolved, None, "", None, start)
+    assert seen["paths"] == ["pkg/a.py/"]
+
+
+def test_cli_change_analysis_accepts_root_directory_path(tmp_path, monkeypatch, capsys):
+    from code_forge.baseline import GitRefBaseline, resolve_baseline
+
+    args, requests, _, captured, run, repo = run_cli_change_analysis(
+        tmp_path, monkeypatch, capsys, True, "ok", paths=["."]
+    )
+    paths = cli._paths(args, repo)
+    assert paths == [Path(".")]
+    resolved = resolve_baseline(GitRefBaseline(args.baseline), GitRefBaseline(args.head), paths, repo)
+    assert resolved.source_files == [Path(".")]
+    assert "change-analysis unavailable" not in captured.err
+    assert requests[0]["packet"]["scope_paths"] == ["svc.py"]
+    assert run["properties"]["change_analysis"]["issues"][0]["source_ids"] == ["current"]
+
+
+def directory_repository(tmp_path):
+    repo = tmp_path / "subject"
+    repo.mkdir()
+    git(repo, "init", "-q")
+    git(repo, "config", "user.name", "Fixture")
+    git(repo, "config", "user.email", "fixture@example.invalid")
+    files = {
+        "pkg/a.py": "def alpha():\n    return 1\n",
+        "pkg/nested/b.py": "def beta():\n    return 1\n",
+        "pkg/unchanged.py": "def keep():\n    return 1\n",
+        "pkg2/c.py": "def gamma():\n    return 1\n",
+        "pkg_extra.py": "def extra():\n    return 1\n",
+        "unchanged_dir/note.py": "def note():\n    return 1\n",
+    }
+    for name, text in files.items():
+        path = repo / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text)
+    git(repo, "add", ".")
+    git(repo, "-c", "commit.gpgsign=false", "commit", "-qm", "base")
+    base = git(repo, "rev-parse", "HEAD")
+    changed = {
+        "pkg/a.py": "def alpha():\n    return 2\n",
+        "pkg/nested/b.py": "def beta():\n    return 2\n",
+        "pkg2/c.py": "def gamma():\n    return 2\n",
+        "pkg_extra.py": "def extra():\n    return 2\n",
+    }
+    for name, text in changed.items():
+        (repo / name).write_text(text)
+    git(repo, "add", ".")
+    git(repo, "-c", "commit.gpgsign=false", "commit", "-qm", "change")
+    return repo, base, git(repo, "rev-parse", "HEAD")
+
+
+def bounds_repository(tmp_path):
+    repo = tmp_path / "subject"
+    repo.mkdir()
+    git(repo, "init", "-q")
+    git(repo, "config", "user.name", "Fixture")
+    git(repo, "config", "user.email", "fixture@example.invalid")
+    many = [f"many/f{index:02d}.py" for index in range(65)]
+    long_names = ["long/" + "x" * 125 + f"{index:02d}.py" for index in range(64)]
+    for name in many + long_names:
+        path = repo / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("def value():\n    return 1\n")
+    git(repo, "add", ".")
+    git(repo, "-c", "commit.gpgsign=false", "commit", "-qm", "base")
+    base = git(repo, "rev-parse", "HEAD")
+    for name in many + long_names:
+        (repo / name).write_text("def value():\n    return 2\n")
+    git(repo, "add", ".")
+    git(repo, "-c", "commit.gpgsign=false", "commit", "-qm", "change")
+    return repo, base, git(repo, "rev-parse", "HEAD")
+
+
+@pytest.mark.parametrize(
+    "selection,scope",
+    [
+        (["pkg"], ["pkg/a.py", "pkg/nested/b.py"]),
+        (["pkg/nested"], ["pkg/nested/b.py"]),
+        (["pkg/a.py", "pkg", "pkg/nested"], ["pkg/a.py", "pkg/nested/b.py"]),
+        (["pkg/a.py"], ["pkg/a.py"]),
+        (["."], ["pkg/a.py", "pkg/nested/b.py", "pkg2/c.py", "pkg_extra.py"]),
+        (["pkg/"], ["pkg/a.py", "pkg/nested/b.py"]),
+        (["./pkg"], ["pkg/a.py", "pkg/nested/b.py"]),
+        (["./"], ["pkg/a.py", "pkg/nested/b.py", "pkg2/c.py", "pkg_extra.py"]),
+    ],
+)
+def test_directory_selection_expands_only_changed_files_under_it(tmp_path, selection, scope):
+    repo, base, head = directory_repository(tmp_path)
+    changed = ["pkg/a.py", "pkg/nested/b.py", "pkg2/c.py", "pkg_extra.py"]
+    packet = ca.collect_packet(repo, base, head, repository="fixture/repo", paths=selection)
+    assert packet["scope_paths"] == scope
+    assert packet["excluded_paths"] == sorted(set(changed) - set(scope))
+    source_paths = {e["path"] for e in packet["evidence"] if e["kind"] == "source"}
+    assert set(scope) <= source_paths
+
+
+def test_file_selection_does_not_expand_a_same_named_directory(tmp_path):
+    repo, base, head = directory_repository(tmp_path)
+    (repo / "pkg" / "a.py").unlink()
+    (repo / "pkg" / "a.py").mkdir()
+    (repo / "pkg" / "a.py" / "child.py").write_text("def child():\n    return 2\n")
+    git(repo, "add", "-A")
+    git(repo, "-c", "commit.gpgsign=false", "commit", "-qm", "replace file with directory")
+    head = git(repo, "rev-parse", "HEAD")
+    packet = ca.collect_packet(repo, base, head, repository="fixture/repo", paths=["pkg/a.py"])
+    assert packet["scope_paths"] == ["pkg/a.py"]
+    assert "pkg/a.py/child.py" in packet["excluded_paths"]
+
+
+def test_directory_selection_includes_exact_file_and_children_after_type_change(tmp_path):
+    repo = tmp_path / "subject"
+    repo.mkdir()
+    git(repo, "init", "-q")
+    git(repo, "config", "user.name", "Fixture")
+    git(repo, "config", "user.email", "fixture@example.invalid")
+    (repo / "pkg").write_text("def old():\n    return 1\n")
+    git(repo, "add", ".")
+    git(repo, "-c", "commit.gpgsign=false", "commit", "-qm", "base")
+    base = git(repo, "rev-parse", "HEAD")
+    (repo / "pkg").unlink()
+    (repo / "pkg").mkdir()
+    (repo / "pkg" / "a.py").write_text("def new():\n    return 2\n")
+    git(repo, "add", "-A")
+    git(repo, "-c", "commit.gpgsign=false", "commit", "-qm", "change")
+    head = git(repo, "rev-parse", "HEAD")
+    packet = ca.collect_packet(repo, base, head, repository="fixture/repo", paths=["pkg/"])
+    assert packet["scope_paths"] == ["pkg", "pkg/a.py"]
+    assert packet["excluded_paths"] == []
+
+
+@pytest.mark.parametrize(
+    "selection",
+    [
+        ["pkg/unchanged.py"],
+        ["unchanged_dir"],
+        ["untracked"],
+        ["pkg/../pkg"],
+        ["../pkg"],
+        ["pkg*"],
+        ["pkg", "missing"],
+        ["pkg/a.py", "pkg/unchanged.py"],
+    ],
+)
+def test_directory_selection_rejects_unchanged_or_unrepresentable_paths(
+    tmp_path, monkeypatch, selection
+):
+    repo, base, head = directory_repository(tmp_path)
+    (repo / "untracked").mkdir()
+    (repo / "untracked" / "new.py").write_text("def new():\n    return 1\n")
+    monkeypatch.setattr(ca, "llm_invoke", lambda *a, **k: pytest.fail("unexpected request"))
+    with pytest.raises(ca.AnalysisError, match="selection|relative"):
+        ca.analyse_changes(
+            repo, base, head, repository="fixture/repo", paths=selection, backend=object()
+        )
+
+
+def test_non_utf8_selection_is_rejected_before_model(tmp_path, monkeypatch):
+    repo, base, head = directory_repository(tmp_path)
+    monkeypatch.setattr(ca, "llm_invoke", lambda *a, **k: pytest.fail("unexpected request"))
+    with pytest.raises(ca.AnalysisError, match="UTF-8"):
+        ca.analyse_changes(
+            repo, base, head, repository="fixture/repo", paths=[chr(0xDCFF)], backend=object()
+        )
+
+
+def test_directory_selection_enforces_expanded_bounds(tmp_path):
+    repo, base, head = bounds_repository(tmp_path)
+    with pytest.raises(ca.AnalysisError, match="64 files"):
+        ca.collect_packet(repo, base, head, repository="fixture/repo", paths=["many"])
+    with pytest.raises(ca.AnalysisError, match="byte bound"):
+        ca.collect_packet(repo, base, head, repository="fixture/repo", paths=["long"])
+
+
+def test_directory_selection_bounds_selector_inputs(tmp_path):
+    repo, base, head = directory_repository(tmp_path)
+    with pytest.raises(ca.AnalysisError, match="64 files"):
+        ca.collect_packet(repo, base, head, repository="fixture/repo", paths=["pkg"] * 10000)
+    with pytest.raises(ca.AnalysisError, match="byte bound"):
+        ca.collect_packet(repo, base, head, repository="fixture/repo", paths=["a" * 8193])
+
+
+def test_style_disposition_is_unavailable_without_second_model_call(tmp_path, monkeypatch):
+    session = start(tmp_path, monkeypatch)
+    style = finding("style", disposition=Disposition.STYLE)
+    uncertain = finding("current", disposition=Disposition.UNCERTAIN)
+    state = State(mode=Mode.CI, findings=[style, uncertain])
+    original = deepcopy(state.findings)
+    with pytest.raises(ca.AnalysisError, match="STYLE.*preserved"):
+        session.finalize(state)
+    assert len(session.calls) == 1
+    assert state.findings == original
+
+
+def test_style_disposition_keeps_native_export_without_extension(tmp_path, monkeypatch, capsys):
+    session = start(tmp_path, monkeypatch)
+    style = finding("style", disposition=Disposition.STYLE)
+    uncertain = finding("current", disposition=Disposition.UNCERTAIN)
+    state = State(mode=Mode.CI, verdict=Verdict.PENDING, findings=[style, uncertain])
+    path = tmp_path / "state.json"
+    digest = save_state(state, path, capture_sha256=True)
+    cli._emit_ci_output(path, {})
+    ordinary = capsys.readouterr()
+    assert len(session.calls) == 1
+    cli._emit_ci_output(path, {}, change_analysis_session=session, summary_state_sha256=digest)
+    failed = capsys.readouterr()
+    assert len(session.calls) == 1
+    assert "change-analysis unavailable" in failed.err
+    assert "STYLE" in failed.err
+    assert "preserved" in failed.err
+    assert failed.out == ordinary.out
+    run = json.loads(failed.out)["runs"][0]
+    assert "change_analysis" not in run.get("properties", {})
+    assert {r["ruleId"] for r in run["results"]} == {"style", "current"}
+
+
+def test_model_cannot_reclassify_ordinary_finding_as_style(tmp_path, monkeypatch):
+    session = start(tmp_path, monkeypatch, lambda v: v["issues"][0].update(disposition="style"))
+    state = State(mode=Mode.CI, findings=[finding()])
+    original = deepcopy(state.findings)
+    with pytest.raises(ca.AnalysisError, match="schema violation"):
+        session.finalize(state)
+    assert state.findings == original

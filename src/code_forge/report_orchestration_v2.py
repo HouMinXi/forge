@@ -1,8 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Unwired #400 pure same-snapshot orchestration candidate.
+"""Pure same-snapshot orchestration for the opt-in report v2 path.
 
 No caller-supplied callbacks, baseline/projection pairs, filesystem, CLI,
-streams or status carriers. Context acquisition remains outside this layer.
+streams or status carriers. Context acquisition remains outside this layer;
+report_runtime_v2 uses its candidate renderer in production.
 """
 
 import json

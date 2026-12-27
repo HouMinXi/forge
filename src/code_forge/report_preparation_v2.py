@@ -1,10 +1,10 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Unwired low-level final-text boundary candidate for #400.
+"""Low-level final-text boundary for the opt-in report v2 path.
 
-NOT the same-snapshot orchestrator. The CLI currently has no pure complete
-baseline factory. Callers must not treat this helper as proof that baseline,
-candidate and State belong together, or as permission to publish. It prepares
-strings and derives selection metadata from those exact final bytes only.
+NOT the same-snapshot orchestrator: report_runtime_v2 and
+report_orchestration_v2 supply the owned baseline and candidate. This module
+prepares strings and derives selection metadata from those exact final bytes
+only; it does not prove baseline, candidate and State belong together.
 """
 
 from dataclasses import dataclass
