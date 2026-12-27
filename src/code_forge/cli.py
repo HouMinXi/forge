@@ -3397,7 +3397,9 @@ def _run_ledger(args, cwd: Path) -> int:
         if getattr(args, "unadjudicated_only", False):
             scopes = _claim_scopes(rows)
             rows = [
-                row for fp_scopes in scopes.values() for key, row in fp_scopes.items()
+                row
+                for fp_scopes in scopes.values()
+                for key, row in fp_scopes.items()
                 if type(key) is str and row.terminal_state == TerminalState.UNADJUDICATED
             ]
 

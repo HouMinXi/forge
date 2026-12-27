@@ -1070,9 +1070,7 @@ def test_adjudicate_refuses_ambiguous_exact_keys_without_flag(tmp_path, first_st
     [(_KEY_A, _KEY_B), (_KEY_B, _KEY_A)],
     ids=["a-first", "b-first"],
 )
-def test_adjudicate_explicit_suppression_key_changes_only_that_claim(
-    tmp_path, selected_key, other_key
-):
+def test_adjudicate_explicit_suppression_key_changes_only_that_claim(tmp_path, selected_key, other_key):
     """An explicit full key selects its claim regardless of row order and leaves the sibling alone."""
     _git_init(tmp_path)
     # The selected claim is written first so a last-row implementation would pick the sibling.
@@ -1262,9 +1260,7 @@ def test_adjudicate_refuses_to_revive_key_invalidated_by_legacy_escaped(tmp_path
 def test_adjudicate_key_after_legacy_escaped_is_valid(tmp_path):
     _git_init(tmp_path)
     _append_ledger(tmp_path, "fp-requalified", key=_KEY_A, file="old.py", line=1)
-    _append_ledger(
-        tmp_path, "fp-requalified", state=TerminalState.ESCAPED, file="legacy.py", line=2
-    )
+    _append_ledger(tmp_path, "fp-requalified", state=TerminalState.ESCAPED, file="legacy.py", line=2)
     _append_ledger(tmp_path, "fp-requalified", key=_KEY_A, file="new.py", line=3)
     result = _adjudicate(tmp_path, "fp-requalified", "FIXED", "--suppression-key", _KEY_A)
     assert result.returncode == 0, result.stderr

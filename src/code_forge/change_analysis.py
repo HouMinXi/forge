@@ -129,9 +129,7 @@ def _selection_scope(changed, paths, *, repo=None, base=None, head=None, limits=
             # A trailing slash names the directory. Without one, a path that
             # is a file on either side stays that file: replacing it with a
             # same-named directory must not pull the directory's children in.
-            kinds = {
-                _tree_entry_kind(repo, revision, entry, limits) for revision in (base, head)
-            }
+            kinds = {_tree_entry_kind(repo, revision, entry, limits) for revision in (base, head)}
             named_file = "blob" in kinds and not directory
             candidates = [entry] if entry in changed_set else []
             if not named_file:

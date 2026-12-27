@@ -518,9 +518,7 @@ def test_cli_change_analysis_accepts_root_directory_path(tmp_path, monkeypatch, 
     )
     paths = cli._paths(args, repo)
     assert paths == [Path(".")]
-    resolved = resolve_baseline(
-        GitRefBaseline(args.baseline), GitRefBaseline(args.head), paths, repo
-    )
+    resolved = resolve_baseline(GitRefBaseline(args.baseline), GitRefBaseline(args.head), paths, repo)
     assert resolved.source_files == [Path(".")]
     assert "change-analysis unavailable" not in captured.err
     assert requests[0]["packet"]["scope_paths"] == ["svc.py"]

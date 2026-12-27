@@ -813,9 +813,7 @@ def _hold_same_fingerprint_claims(root, monkeypatch, order):
     alpha_identity = StateMachine._slice_history_identity(
         decided_findings["[qodo] P3: quota claim alpha"]
     )
-    beta_identity = StateMachine._slice_history_identity(
-        decided_findings["[qodo] P3: audit claim beta"]
-    )
+    beta_identity = StateMachine._slice_history_identity(decided_findings["[qodo] P3: audit claim beta"])
     assert alpha_identity is not None and beta_identity is not None
     assert alpha_identity != beta_identity
     return alpha, beta, hold_row["round"], alpha_identity, beta_identity
@@ -827,9 +825,7 @@ def test_hold_same_fingerprint_confirmation_keeps_dismissed_sibling_across_gap_r
 ):
     root = review_workspace
     path = root / ".code-forge" / "state.json"
-    alpha, beta, hold_round, alpha_identity, _ = _hold_same_fingerprint_claims(
-        root, monkeypatch, order
-    )
+    alpha, beta, hold_round, alpha_identity, _ = _hold_same_fingerprint_claims(root, monkeypatch, order)
 
     def resume_payload(active, prompt):
         if not _qodo_prompt(prompt):
@@ -969,6 +965,7 @@ def test_hold_dismissed_slice_carry_requires_same_source_uncertain_snapshot(
     else:
         state.round_history[-2]["slice_candidate_dispositions"][beta_identity] = "CONFIRMED"
     save_state(state, path)
+
     def damaged_payload(active, prompt):
         if not _qodo_prompt(prompt):
             return _claim_payload([])
