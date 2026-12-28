@@ -1,0 +1,629 @@
+{
+  "total": 18,
+  "caught": 4,
+  "missed": 5,
+  "correct_pass": 5,
+  "false_positive": 4,
+  "skipped": 0,
+  "advisory_caught": 0,
+  "advisory_missed": 0,
+  "findings_expected": 23,
+  "findings_hit": 5.0,
+  "findings_misses": 18.0,
+  "findings_fp": 11.0,
+  "precision": 0.3125,
+  "recall": 0.21739130434782608,
+  "f1": 0.2564102564102564,
+  "signal_to_noise": 0.45454545454545453,
+  "findings_skipped_entries": 0,
+  "aggregation": "mean-of-n",
+  "results": [
+    {
+      "entry": {
+        "name": "django__django-14373-bug",
+        "diff_file": "diffs/django__django-14373-bug.diff",
+        "expected_verdict": "HOLD",
+        "axis_tags": [
+          "RUNTIME"
+        ],
+        "expected_advisory": [],
+        "expected_findings": [
+          {
+            "file": "django/utils/dateformat.py",
+            "description": "DateFormat.Y() is not zero-padded.",
+            "line_range": [
+              313,
+              320
+            ]
+          }
+        ]
+      },
+      "actual_verdict": "HOLD",
+      "runs": 1,
+      "caught_count": 1,
+      "skipped_reason": "",
+      "advisory_caught_count": 0,
+      "finding_hits": 1.0,
+      "finding_misses": 0.0,
+      "finding_fps": 1.0,
+      "finding_hits_se": 0.0,
+      "finding_fps_se": 0.0,
+      "finding_runs": 1
+    },
+    {
+      "entry": {
+        "name": "django__django-14373-clean",
+        "diff_file": "diffs/django__django-14373-clean.diff",
+        "expected_verdict": "PASS",
+        "axis_tags": [
+          "RUNTIME"
+        ],
+        "expected_advisory": [],
+        "expected_findings": []
+      },
+      "actual_verdict": "PASS",
+      "runs": 1,
+      "caught_count": 0,
+      "skipped_reason": "",
+      "advisory_caught_count": 0,
+      "finding_hits": 0.0,
+      "finding_misses": 0.0,
+      "finding_fps": 0.0,
+      "finding_hits_se": 0.0,
+      "finding_fps_se": 0.0,
+      "finding_runs": 1
+    },
+    {
+      "entry": {
+        "name": "matplotlib__matplotlib-21568-bug",
+        "diff_file": "diffs/matplotlib__matplotlib-21568-bug.diff",
+        "expected_verdict": "HOLD",
+        "axis_tags": [
+          "RUNTIME"
+        ],
+        "expected_advisory": [],
+        "expected_findings": [
+          {
+            "file": "lib/matplotlib/dates.py",
+            "description": "[Bug]: Datetime axis with usetex is unclear",
+            "line_range": [
+              595,
+              602
+            ]
+          }
+        ]
+      },
+      "actual_verdict": "HOLD",
+      "runs": 1,
+      "caught_count": 1,
+      "skipped_reason": "",
+      "advisory_caught_count": 0,
+      "finding_hits": 1.0,
+      "finding_misses": 0.0,
+      "finding_fps": 2.0,
+      "finding_hits_se": 0.0,
+      "finding_fps_se": 0.0,
+      "finding_runs": 1
+    },
+    {
+      "entry": {
+        "name": "matplotlib__matplotlib-21568-clean",
+        "diff_file": "diffs/matplotlib__matplotlib-21568-clean.diff",
+        "expected_verdict": "PASS",
+        "axis_tags": [
+          "RUNTIME"
+        ],
+        "expected_advisory": [],
+        "expected_findings": []
+      },
+      "actual_verdict": "PASS",
+      "runs": 1,
+      "caught_count": 0,
+      "skipped_reason": "",
+      "advisory_caught_count": 0,
+      "finding_hits": 0.0,
+      "finding_misses": 0.0,
+      "finding_fps": 0.0,
+      "finding_hits_se": 0.0,
+      "finding_fps_se": 0.0,
+      "finding_runs": 1
+    },
+    {
+      "entry": {
+        "name": "pydata__xarray-4687-bug",
+        "diff_file": "diffs/pydata__xarray-4687-bug.diff",
+        "expected_verdict": "HOLD",
+        "axis_tags": [
+          "RUNTIME"
+        ],
+        "expected_advisory": [],
+        "expected_findings": [
+          {
+            "file": "xarray/core/computation.py",
+            "description": "xr.where not preserving attributes",
+            "line_range": [
+              1727,
+              1733
+            ]
+          },
+          {
+            "file": "xarray/core/computation.py",
+            "description": "xr.where not preserving attributes",
+            "line_range": [
+              1743,
+              1748
+            ]
+          },
+          {
+            "file": "xarray/core/computation.py",
+            "description": "xr.where not preserving attributes",
+            "line_range": [
+              1808,
+              1813
+            ]
+          },
+          {
+            "file": "xarray/core/computation.py",
+            "description": "xr.where not preserving attributes",
+            "line_range": [
+              1817,
+              1822
+            ]
+          }
+        ]
+      },
+      "actual_verdict": "PASS",
+      "runs": 1,
+      "caught_count": 0,
+      "skipped_reason": "",
+      "advisory_caught_count": 0,
+      "finding_hits": 0.0,
+      "finding_misses": 4.0,
+      "finding_fps": 0.0,
+      "finding_hits_se": 0.0,
+      "finding_fps_se": 0.0,
+      "finding_runs": 1
+    },
+    {
+      "entry": {
+        "name": "pydata__xarray-4687-clean",
+        "diff_file": "diffs/pydata__xarray-4687-clean.diff",
+        "expected_verdict": "PASS",
+        "axis_tags": [
+          "RUNTIME"
+        ],
+        "expected_advisory": [],
+        "expected_findings": []
+      },
+      "actual_verdict": "HOLD",
+      "runs": 1,
+      "caught_count": 1,
+      "skipped_reason": "",
+      "advisory_caught_count": 0,
+      "finding_hits": 0.0,
+      "finding_misses": 0.0,
+      "finding_fps": 1.0,
+      "finding_hits_se": 0.0,
+      "finding_fps_se": 0.0,
+      "finding_runs": 1
+    },
+    {
+      "entry": {
+        "name": "pytest-dev__pytest-10051-bug",
+        "diff_file": "diffs/pytest-dev__pytest-10051-bug.diff",
+        "expected_verdict": "HOLD",
+        "axis_tags": [
+          "RUNTIME"
+        ],
+        "expected_advisory": [],
+        "expected_findings": [
+          {
+            "file": "src/_pytest/logging.py",
+            "description": "caplog.get_records and caplog.clear conflict",
+            "line_range": [
+              40,
+              46
+            ]
+          },
+          {
+            "file": "src/_pytest/logging.py",
+            "description": "caplog.get_records and caplog.clear conflict",
+            "line_range": [
+              345,
+              350
+            ]
+          },
+          {
+            "file": "src/_pytest/logging.py",
+            "description": "caplog.get_records and caplog.clear conflict",
+            "line_range": [
+              440,
+              446
+            ]
+          }
+        ]
+      },
+      "actual_verdict": "HOLD",
+      "runs": 1,
+      "caught_count": 1,
+      "skipped_reason": "",
+      "advisory_caught_count": 0,
+      "finding_hits": 1.0,
+      "finding_misses": 2.0,
+      "finding_fps": 1.0,
+      "finding_hits_se": 0.0,
+      "finding_fps_se": 0.0,
+      "finding_runs": 1
+    },
+    {
+      "entry": {
+        "name": "pytest-dev__pytest-10051-clean",
+        "diff_file": "diffs/pytest-dev__pytest-10051-clean.diff",
+        "expected_verdict": "PASS",
+        "axis_tags": [
+          "RUNTIME"
+        ],
+        "expected_advisory": [],
+        "expected_findings": []
+      },
+      "actual_verdict": "HOLD",
+      "runs": 1,
+      "caught_count": 1,
+      "skipped_reason": "",
+      "advisory_caught_count": 0,
+      "finding_hits": 0.0,
+      "finding_misses": 0.0,
+      "finding_fps": 1.0,
+      "finding_hits_se": 0.0,
+      "finding_fps_se": 0.0,
+      "finding_runs": 1
+    },
+    {
+      "entry": {
+        "name": "scikit-learn__scikit-learn-12973-bug",
+        "diff_file": "diffs/scikit-learn__scikit-learn-12973-bug.diff",
+        "expected_verdict": "HOLD",
+        "axis_tags": [
+          "RUNTIME"
+        ],
+        "expected_advisory": [],
+        "expected_findings": [
+          {
+            "file": "sklearn/linear_model/least_angle.py",
+            "description": "LassoLarsIC: unintuitive copy_X behaviour",
+            "line_range": [
+              1479,
+              1485
+            ]
+          },
+          {
+            "file": "sklearn/linear_model/least_angle.py",
+            "description": "LassoLarsIC: unintuitive copy_X behaviour",
+            "line_range": [
+              1490,
+              1496
+            ]
+          },
+          {
+            "file": "sklearn/linear_model/least_angle.py",
+            "description": "LassoLarsIC: unintuitive copy_X behaviour",
+            "line_range": [
+              1498,
+              1507
+            ]
+          }
+        ]
+      },
+      "actual_verdict": "HOLD",
+      "runs": 1,
+      "caught_count": 1,
+      "skipped_reason": "",
+      "advisory_caught_count": 0,
+      "finding_hits": 2.0,
+      "finding_misses": 1.0,
+      "finding_fps": 3.0,
+      "finding_hits_se": 0.0,
+      "finding_fps_se": 0.0,
+      "finding_runs": 1
+    },
+    {
+      "entry": {
+        "name": "scikit-learn__scikit-learn-12973-clean",
+        "diff_file": "diffs/scikit-learn__scikit-learn-12973-clean.diff",
+        "expected_verdict": "PASS",
+        "axis_tags": [
+          "RUNTIME"
+        ],
+        "expected_advisory": [],
+        "expected_findings": []
+      },
+      "actual_verdict": "PASS",
+      "runs": 1,
+      "caught_count": 0,
+      "skipped_reason": "",
+      "advisory_caught_count": 0,
+      "finding_hits": 0.0,
+      "finding_misses": 0.0,
+      "finding_fps": 0.0,
+      "finding_hits_se": 0.0,
+      "finding_fps_se": 0.0,
+      "finding_runs": 1
+    },
+    {
+      "entry": {
+        "name": "sphinx-doc__sphinx-8638-bug",
+        "diff_file": "diffs/sphinx-doc__sphinx-8638-bug.diff",
+        "expected_verdict": "HOLD",
+        "axis_tags": [
+          "RUNTIME"
+        ],
+        "expected_advisory": [],
+        "expected_findings": [
+          {
+            "file": "sphinx/domains/python.py",
+            "description": "Instance variables link to other variables of the same name in the project",
+            "line_range": [
+              354,
+              360
+            ]
+          }
+        ]
+      },
+      "actual_verdict": "PASS",
+      "runs": 1,
+      "caught_count": 0,
+      "skipped_reason": "",
+      "advisory_caught_count": 0,
+      "finding_hits": 0.0,
+      "finding_misses": 1.0,
+      "finding_fps": 0.0,
+      "finding_hits_se": 0.0,
+      "finding_fps_se": 0.0,
+      "finding_runs": 1
+    },
+    {
+      "entry": {
+        "name": "sphinx-doc__sphinx-8638-clean",
+        "diff_file": "diffs/sphinx-doc__sphinx-8638-clean.diff",
+        "expected_verdict": "PASS",
+        "axis_tags": [
+          "RUNTIME"
+        ],
+        "expected_advisory": [],
+        "expected_findings": []
+      },
+      "actual_verdict": "HOLD",
+      "runs": 1,
+      "caught_count": 1,
+      "skipped_reason": "",
+      "advisory_caught_count": 0,
+      "finding_hits": 0.0,
+      "finding_misses": 0.0,
+      "finding_fps": 1.0,
+      "finding_hits_se": 0.0,
+      "finding_fps_se": 0.0,
+      "finding_runs": 1
+    },
+    {
+      "entry": {
+        "name": "sympy__sympy-20154-bug",
+        "diff_file": "diffs/sympy__sympy-20154-bug.diff",
+        "expected_verdict": "HOLD",
+        "axis_tags": [
+          "RUNTIME"
+        ],
+        "expected_advisory": [],
+        "expected_findings": [
+          {
+            "file": "sympy/utilities/iterables.py",
+            "description": "partitions() reusing the output dictionaries",
+            "line_range": [
+              1738,
+              1758
+            ]
+          },
+          {
+            "file": "sympy/utilities/iterables.py",
+            "description": "partitions() reusing the output dictionaries",
+            "line_range": [
+              1802,
+              1810
+            ]
+          },
+          {
+            "file": "sympy/utilities/iterables.py",
+            "description": "partitions() reusing the output dictionaries",
+            "line_range": [
+              1842,
+              1850
+            ]
+          }
+        ]
+      },
+      "actual_verdict": "PASS",
+      "runs": 1,
+      "caught_count": 0,
+      "skipped_reason": "",
+      "advisory_caught_count": 0,
+      "finding_hits": 0.0,
+      "finding_misses": 3.0,
+      "finding_fps": 0.0,
+      "finding_hits_se": 0.0,
+      "finding_fps_se": 0.0,
+      "finding_runs": 1
+    },
+    {
+      "entry": {
+        "name": "sympy__sympy-20154-clean",
+        "diff_file": "diffs/sympy__sympy-20154-clean.diff",
+        "expected_verdict": "PASS",
+        "axis_tags": [
+          "RUNTIME"
+        ],
+        "expected_advisory": [],
+        "expected_findings": []
+      },
+      "actual_verdict": "PASS",
+      "runs": 1,
+      "caught_count": 0,
+      "skipped_reason": "",
+      "advisory_caught_count": 0,
+      "finding_hits": 0.0,
+      "finding_misses": 0.0,
+      "finding_fps": 0.0,
+      "finding_hits_se": 0.0,
+      "finding_fps_se": 0.0,
+      "finding_runs": 1
+    },
+    {
+      "entry": {
+        "name": "psf__requests-1724-bug",
+        "diff_file": "diffs/psf__requests-1724-bug.diff",
+        "expected_verdict": "HOLD",
+        "axis_tags": [
+          "RUNTIME"
+        ],
+        "expected_advisory": [],
+        "expected_findings": [
+          {
+            "file": "requests/sessions.py",
+            "description": "Unicode method names cause UnicodeDecodeError for some requests in Python 2.7.2",
+            "line_range": [
+              12,
+              18
+            ]
+          },
+          {
+            "file": "requests/sessions.py",
+            "description": "Unicode method names cause UnicodeDecodeError for some requests in Python 2.7.2",
+            "line_range": [
+              309,
+              314
+            ]
+          }
+        ]
+      },
+      "actual_verdict": "PASS",
+      "runs": 1,
+      "caught_count": 0,
+      "skipped_reason": "",
+      "advisory_caught_count": 0,
+      "finding_hits": 0.0,
+      "finding_misses": 2.0,
+      "finding_fps": 0.0,
+      "finding_hits_se": 0.0,
+      "finding_fps_se": 0.0,
+      "finding_runs": 1
+    },
+    {
+      "entry": {
+        "name": "psf__requests-1724-clean",
+        "diff_file": "diffs/psf__requests-1724-clean.diff",
+        "expected_verdict": "PASS",
+        "axis_tags": [
+          "RUNTIME"
+        ],
+        "expected_advisory": [],
+        "expected_findings": []
+      },
+      "actual_verdict": "HOLD",
+      "runs": 1,
+      "caught_count": 1,
+      "skipped_reason": "",
+      "advisory_caught_count": 0,
+      "finding_hits": 0.0,
+      "finding_misses": 0.0,
+      "finding_fps": 1.0,
+      "finding_hits_se": 0.0,
+      "finding_fps_se": 0.0,
+      "finding_runs": 1
+    },
+    {
+      "entry": {
+        "name": "pylint-dev__pylint-4661-bug",
+        "diff_file": "diffs/pylint-dev__pylint-4661-bug.diff",
+        "expected_verdict": "HOLD",
+        "axis_tags": [
+          "RUNTIME"
+        ],
+        "expected_advisory": [],
+        "expected_findings": [
+          {
+            "file": "pylint/config/__init__.py",
+            "description": "Make pylint XDG Base Directory Specification compliant",
+            "line_range": [
+              36,
+              41
+            ]
+          },
+          {
+            "file": "pylint/config/__init__.py",
+            "description": "Make pylint XDG Base Directory Specification compliant",
+            "line_range": [
+              63,
+              69
+            ]
+          },
+          {
+            "file": "setup.cfg",
+            "description": "Make pylint XDG Base Directory Specification compliant",
+            "line_range": [
+              42,
+              47
+            ]
+          },
+          {
+            "file": "setup.cfg",
+            "description": "Make pylint XDG Base Directory Specification compliant",
+            "line_range": [
+              74,
+              80
+            ]
+          },
+          {
+            "file": "setup.cfg",
+            "description": "Make pylint XDG Base Directory Specification compliant",
+            "line_range": [
+              82,
+              87
+            ]
+          }
+        ]
+      },
+      "actual_verdict": "PASS",
+      "runs": 1,
+      "caught_count": 0,
+      "skipped_reason": "",
+      "advisory_caught_count": 0,
+      "finding_hits": 0.0,
+      "finding_misses": 5.0,
+      "finding_fps": 0.0,
+      "finding_hits_se": 0.0,
+      "finding_fps_se": 0.0,
+      "finding_runs": 1
+    },
+    {
+      "entry": {
+        "name": "pylint-dev__pylint-4661-clean",
+        "diff_file": "diffs/pylint-dev__pylint-4661-clean.diff",
+        "expected_verdict": "PASS",
+        "axis_tags": [
+          "RUNTIME"
+        ],
+        "expected_advisory": [],
+        "expected_findings": []
+      },
+      "actual_verdict": "PASS",
+      "runs": 1,
+      "caught_count": 0,
+      "skipped_reason": "",
+      "advisory_caught_count": 0,
+      "finding_hits": 0.0,
+      "finding_misses": 0.0,
+      "finding_fps": 0.0,
+      "finding_hits_se": 0.0,
+      "finding_fps_se": 0.0,
+      "finding_runs": 1
+    }
+  ]
+}
