@@ -22,6 +22,7 @@ from .review_send_admission import (
     admission_lane,
     capture_admission,
     is_review_speculation_deferred,
+    reservation_blocked_check,
     run_with_admission,
 )
 from .state import _PASS_NAMES
@@ -109,7 +110,7 @@ _FALSIFIER_FIELD_DEFAULTS = {
     "observer": None,
     "local_fixture_context": None,
     "strict_single_reply": False,
-    "patch_boundaries": {},
+    "patch_boundaries": None,
 }
 
 
@@ -120,6 +121,10 @@ def _falsifier_fields(falsifier):
         value = _snapshot_field(snapshot, name, _MISSING)
         if value is _MISSING:
             value = getattr(falsifier, "_" + name, default)
+        if name == "patch_boundaries" and value is None:
+            value = {}
+        if name == "context_rows" and value is None:
+            value = ()
         result[name] = value
     return result
 
@@ -209,11 +214,23 @@ class SpeculativePipeline:
             if plain is not self._provider._body:
                 raise RuntimeError("speculative provider body changed before barrier")
 
+    def _check_context_blocked(self, finding_id):
+        # The blocked set is an immutable frozenset replaced under the pipeline
+        # lock. Reading it here must not take self._lock: reservation callbacks
+        # run under the controller condition lock while fold_group holds
+        # self._lock and calls into the controller (ABBA).
+        if finding_id in self._context_blocked_ids:
+            raise RuntimeError("context-blocked candidate cannot be sent")
+
     def _check_blocked_reserved(self, blocked):
         if not blocked:
             return
         for job in self._jobs.values():
-            if job.original.id in blocked and job.task is not None and job.task.reserved > 0:
+            if (
+                job.original.id in blocked
+                and job.task is not None
+                and self.controller.task_reserved(job.task)
+            ):
                 raise RuntimeError("context-blocked candidate already reserved a speculative send")
 
     def start_groups(self, count):
@@ -299,7 +316,8 @@ class SpeculativePipeline:
 
             def invoke(job=job):
                 with admission_lane("falsify", job.task):
-                    verdict = self._raw_falsifier.falsify(job.frozen)
+                    with reservation_blocked_check(lambda: self._check_context_blocked(job.original.id)):
+                        verdict = self._raw_falsifier.falsify(job.frozen)
                     # RealFalsifier's only candidate write is the reasoning.
                     # Do not publish it until the ordinary barrier consumer.
                     return verdict, job.frozen.falsify_reasoning
@@ -335,8 +353,9 @@ class SpeculativePipeline:
         """Admit exactly the final native sequence; no folded duplicate replay."""
         self.finish_acquisition()
         blocked = frozenset(context_blocked_ids)
-        self._context_blocked_ids |= blocked
-        self._check_blocked_reserved(blocked)
+        with self._lock:
+            self._context_blocked_ids |= blocked
+            self._check_blocked_reserved(blocked)
         self._check_configuration()
         if not self._jobs:
             return False
@@ -400,13 +419,14 @@ def make_pipeline(provider, falsifier, workers, invocation_audit):
     from .factories import _L1Call
     from .falsify_real import RealFalsifier
 
+    if type(falsifier) is not RealFalsifier:
+        return None
     fields = _falsifier_fields(falsifier)
     backend = fields["backend"]
     review_backend = getattr(provider, "ordered_group_backend", None)
     plain_prefix_body = getattr(provider, "ordered_group_plain_prefix_body", None)
     if (
         type(provider) is not _L1Call
-        or type(falsifier) is not RealFalsifier
         or invocation_audit is not None
         or fields["observer"] is not None
         or fields["local_fixture_context"] is not None

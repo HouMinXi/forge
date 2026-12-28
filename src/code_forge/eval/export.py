@@ -199,6 +199,8 @@ def _sha_format_ok(sha: object) -> bool:
 def _sha_is_resolvable(repo_root: Path, sha: str) -> bool:
     """Check whether ``sha`` resolves via ``git cat-file -e``."""
     try:
+        from ..git import git_subprocess_env
+
         res = subprocess.run(
             ["git", "cat-file", "-e", sha],
             cwd=str(repo_root),
@@ -208,6 +210,7 @@ def _sha_is_resolvable(repo_root: Path, sha: str) -> bool:
             errors="replace",
             timeout=30,
             check=False,
+            env=git_subprocess_env(),
         )
     except (OSError, subprocess.TimeoutExpired):
         # repo_root moved, was deleted, never existed, or git hung on a
@@ -228,6 +231,8 @@ def _materialize_diff(repo_root: Path, base_sha: str, head_sha: str) -> Optional
     hang); the caller counts that as stale-sha, never as empty-diff.
     """
     try:
+        from ..git import git_subprocess_env
+
         res = subprocess.run(
             ["git", "diff", base_sha + ".." + head_sha],
             cwd=str(repo_root),
@@ -237,6 +242,7 @@ def _materialize_diff(repo_root: Path, base_sha: str, head_sha: str) -> Optional
             errors="replace",
             timeout=120,
             check=False,
+            env=git_subprocess_env(),
         )
     except (OSError, subprocess.TimeoutExpired):
         return None

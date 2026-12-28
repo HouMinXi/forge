@@ -34,6 +34,7 @@ from .state_rows import (  # re-exported: host round-row shape, defined once
     HOST_ROUND_FIELDS as HOST_ROUND_FIELDS,
     _project_product_row as _project_product_row,
     is_host_round as is_host_round,
+    validate_product_row_fingerprints,
 )
 
 SCHEMA_VERSION: int = 1
@@ -657,6 +658,10 @@ def validate_round_history(history: list[dict], round_index: int | None = None) 
             continue
         if not HOST_ROUND_FIELDS.issubset(row):
             raise CorruptedStateError("incomplete host round authority")
+        try:
+            validate_product_row_fingerprints(row)
+        except (ValueError, TypeError) as exc:
+            raise CorruptedStateError(str(exc)) from exc
         if "local_contract_sha256" in row:
             contract_sha256 = row["local_contract_sha256"]
             if not isinstance(contract_sha256, str) or not re.fullmatch(
@@ -873,7 +878,10 @@ def product_round_history(history: list[dict], *, before_round: int | None = Non
     for row in history:
         if before_round is not None and row.get("round", -1) >= before_round:
             continue
-        row = _project_product_row(row)
+        try:
+            row = _project_product_row(row)
+        except (ValueError, TypeError) as exc:
+            raise CorruptedStateError("invalid round history row") from exc
         if row is not None:
             projected.append(row)
     return projected
@@ -978,8 +986,10 @@ def load_state_snapshot(path: Path, *, expected_sha256: str | None = None) -> tu
     original = path.read_bytes()
     try:
         data = json.loads(original.decode("utf-8"))
-    except json.JSONDecodeError as e:
+    except (UnicodeDecodeError, json.JSONDecodeError, RecursionError) as e:
         raise CorruptedStateError(f"cannot parse {path}: {e}") from e
+    if not isinstance(data, dict):
+        raise CorruptedStateError(f"state root is not an object (path={path})")
 
     sv = data.get("schema_version")
     if sv != SCHEMA_VERSION:
@@ -991,16 +1001,25 @@ def load_state_snapshot(path: Path, *, expected_sha256: str | None = None) -> tu
     if data.get("source_hash") is not None and not isinstance(data["source_hash"], str):
         raise CorruptedStateError(f"invalid source identity in {path}")
 
+    raw_findings = data.get("findings", [])
+    raw_dispositions = data.get("dispositions", {})
+    if not isinstance(raw_findings, list) or not all(isinstance(f, dict) for f in raw_findings):
+        raise CorruptedStateError(f"invalid findings list in {path}")
+    if not isinstance(raw_dispositions, dict):
+        raise CorruptedStateError(f"invalid dispositions map in {path}")
     try:
-        findings = [_finding_from_dict(f) for f in data.get("findings", [])]
-        dispositions = {k: Disposition(v) for k, v in data.get("dispositions", {}).items()}
-    except (KeyError, ValueError) as e:
+        findings = [_finding_from_dict(f) for f in raw_findings]
+        dispositions = {k: Disposition(v) for k, v in raw_dispositions.items()}
+        expected = {f.id: f.disposition for f in findings}
+    except (KeyError, ValueError, TypeError, AttributeError) as e:
         raise CorruptedStateError(f"invalid finding or disposition in {path}: {e}") from e
 
-    expected = {f.id: f.disposition for f in findings}
     if dispositions != expected:
         raise CorruptedStateError(f"dispositions cache out of sync with findings (path={path})")
 
+    raw_fix_attempts = data.get("fix_attempts", {})
+    if not isinstance(raw_fix_attempts, dict):
+        raise CorruptedStateError(f"invalid fix_attempts map in {path}")
     try:
         state = State(
             schema_version=data["schema_version"],
@@ -1010,11 +1029,11 @@ def load_state_snapshot(path: Path, *, expected_sha256: str | None = None) -> tu
             source_hash=data.get("source_hash"),
             findings=findings,
             dispositions=dispositions,
-            fix_attempts=dict(data.get("fix_attempts", {})),
+            fix_attempts=dict(raw_fix_attempts),
             verdict=Verdict(data["verdict"]),
             converged=bool(data["converged"]),
         )
-    except (KeyError, ValueError) as e:
+    except (KeyError, ValueError, TypeError) as e:
         raise CorruptedStateError(f"missing or invalid field in {path}: {e}") from e
 
     # 02-02 additions: backward-compat defaults for pre-02-02 state.json
@@ -1027,10 +1046,18 @@ def load_state_snapshot(path: Path, *, expected_sha256: str | None = None) -> tu
     ):
         raise CorruptedStateError(f"invalid round history in {path}")
     state.infra_errors = data.get("infra_errors", [])
+    if not isinstance(state.infra_errors, list):
+        raise CorruptedStateError(f"invalid infra_errors list in {path}")
 
     # 02-04 additions: backward-compat defaults for pre-02-04 state.json.
     state.hold_reason = data.get("hold_reason")
-    state.promoted_fingerprints = set(data.get("promoted_fingerprints", []))
+    raw_promoted = data.get("promoted_fingerprints", [])
+    if not isinstance(raw_promoted, list):
+        raise CorruptedStateError(f"invalid promoted_fingerprints list in {path}")
+    try:
+        state.promoted_fingerprints = set(raw_promoted)
+    except TypeError as e:
+        raise CorruptedStateError(f"invalid promoted_fingerprints list in {path}") from e
 
     # 02-02 additions: backward-compat defaults for pre-02-02 state.json.
     counter = data.get("consecutive_survivor_rounds", 0)
@@ -1099,6 +1126,8 @@ def load_state_snapshot(path: Path, *, expected_sha256: str | None = None) -> tu
 
     # 08-02 additions: backward-compat defaults for pre-08-02 state.json.
     cost_data = data.get("cost", {})
+    if not isinstance(cost_data, dict):
+        raise CorruptedStateError(f"invalid cost map in {path}")
     state.cost_total_input = cost_data.get("total_input_tokens", 0)
     state.cost_total_output = cost_data.get("total_output_tokens", 0)
     state.cost_total_cached = cost_data.get("total_cached_tokens", 0)

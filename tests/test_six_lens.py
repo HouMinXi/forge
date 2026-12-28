@@ -808,22 +808,34 @@ class TestReviewPolicyConfig:
         assert "presubmit" not in stderr.getvalue()
         assert not (tmp_path / ".git" / "hooks" / "pre-commit").exists()
 
-    @pytest.mark.parametrize("policy", ["forge", "six-lens", "either"])
-    def test_collect_hook_inputs_returns_complete_inputs_for_every_policy(
-        self, tmp_path, monkeypatch, policy
-    ):
+    def test_review_policy_from_config_rejects_invalid_value(self):
+        from code_forge.review_policy import review_policy_from_config
+
+        with pytest.raises(ValueError, match="review_policy"):
+            review_policy_from_config({"review_policy": "bogus"})
+
+    def test_collect_hook_inputs_rejects_non_forge_policy(self, tmp_path, monkeypatch):
         from code_forge import install_hooks as hooks
 
         _init_repo(tmp_path, monkeypatch)
         gate_dir = tmp_path / ".code-forge"
         gate_dir.mkdir()
         (gate_dir / "gate.yaml").write_text(
+            "test:\n  command: [pytest, -q]\nreview_policy: six-lens\n", encoding="utf-8"
+        )
+        with pytest.raises(ValueError, match="run_install_hooks"):
+            hooks.collect_hook_inputs(tmp_path)
+
+    @pytest.mark.parametrize("policy", ["forge", "six-lens", "either"])
+    def test_collect_hook_config_reports_policy(self, tmp_path, policy):
+        from code_forge import install_hooks as hooks
+
+        gate_dir = tmp_path / ".code-forge"
+        gate_dir.mkdir()
+        (gate_dir / "gate.yaml").write_text(
             "test:\n  command: [pytest, -q]\nreview_policy: %s\n" % policy, encoding="utf-8"
         )
-        monkeypatch.setattr(hooks, "resolve_forge_path", lambda: "/fixture/code-forge gate-check")
-        inputs = hooks.collect_hook_inputs(tmp_path)
-        assert inputs.forge_invocation == "/fixture/code-forge gate-check"
-        assert inputs.review_policy == policy
+        assert hooks.collect_hook_config(tmp_path).review_policy == policy
 
     def test_install_presubmit_error_keeps_original_message(self, tmp_path, monkeypatch):
         from code_forge.install_hooks import run_install_hooks

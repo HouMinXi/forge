@@ -237,10 +237,13 @@ def _make_git_restore(
     """Git mode revert: restore file to index version."""
 
     def _revert(finding: StateFinding) -> None:
+        from .git import git_subprocess_env
+
         subprocess.run(
             ["git", "restore", "--", finding.file],
             cwd=str(cwd),
             check=True,
+            env=git_subprocess_env(keep_index=True),
         )
 
     return _revert
@@ -1034,8 +1037,22 @@ def build_l1_provider(
                 )
                 for i in range(n_passes)
             ]
-            for t in threads:
-                t.start()
+            started_threads = []
+            for i, t in enumerate(threads):
+                try:
+                    t.start()
+                except BaseException as exc:  # noqa: BLE001 - report as pass failure
+                    slots[i] = exc
+                    kinds[i] = "err"
+                    done_passes.put(i)
+                    if not isinstance(exc, Exception):
+                        for rest in range(i + 1, n_passes):
+                            slots[rest] = exc
+                            kinds[rest] = "err"
+                            done_passes.put(rest)
+                        break
+                else:
+                    started_threads.append(t)
             settled = 0
             while settled < n_passes:
                 try:
@@ -1043,7 +1060,7 @@ def build_l1_provider(
                     settled += 1
                 except queue.Empty:
                     continue
-            for t in threads:
+            for t in started_threads:
                 t.join()
             for i in range(n_passes):
                 item = slots[i]

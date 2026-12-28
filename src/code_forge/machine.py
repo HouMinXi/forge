@@ -45,10 +45,10 @@ from .disposition import (
     MAX_FIX_ATTEMPTS_PER_FINGERPRINT,
     Disposition,
 )
-from .errors import CorruptedStateError
+from .errors import CorruptedStateError, SchemaVersionMismatchError
 from .falsify import Falsifier
 from .flow_contract import DEFAULT_CLEAN_ROUND_THRESHOLD
-from .git import INDEX, WORKING
+from .git import INDEX, WORKING, git_subprocess_env
 from .hold import check_escalated_frozen
 from .ledger import (
     LedgerRow,
@@ -676,8 +676,6 @@ def _tree_entry(root, tree: str, rel: str) -> tuple[int, bytes] | None:
     import subprocess
     from pathlib import Path
 
-    from .git import _git_subprocess_env
-
     root_path = Path(root)
     try:
         out = subprocess.run(
@@ -686,7 +684,7 @@ def _tree_entry(root, tree: str, rel: str) -> tuple[int, bytes] | None:
             capture_output=True,
             timeout=10,
             check=False,
-            env=_git_subprocess_env(),
+            env=git_subprocess_env(),
         )
         rows = [row for row in out.stdout.split(b"\0") if row.strip()]
         if out.returncode != 0 or len(rows) != 1:
@@ -702,7 +700,7 @@ def _tree_entry(root, tree: str, rel: str) -> tuple[int, bytes] | None:
             capture_output=True,
             timeout=10,
             check=False,
-            env=_git_subprocess_env(),
+            env=git_subprocess_env(),
         )
     except (OSError, ValueError, subprocess.TimeoutExpired):
         return None
@@ -716,8 +714,6 @@ def _tree_has_path(root, tree: str, rel: str) -> bool:
     import subprocess
     from pathlib import Path
 
-    from .git import _git_subprocess_env
-
     try:
         out = subprocess.run(
             ["git", "ls-tree", "-z", tree, "--", f":(literal){rel}"],
@@ -725,7 +721,7 @@ def _tree_has_path(root, tree: str, rel: str) -> bool:
             capture_output=True,
             timeout=10,
             check=False,
-            env=_git_subprocess_env(),
+            env=git_subprocess_env(),
         )
     except (OSError, subprocess.TimeoutExpired):
         return True
@@ -1421,7 +1417,7 @@ class StateMachine:
             return
         try:
             loaded = load_state(state_path)
-        except Exception:  # noqa: BLE001 - CI ignores unreadable or old prior state (STATE-09)
+        except (CorruptedStateError, SchemaVersionMismatchError, OSError):
             return
         if loaded is None:
             return
@@ -3695,8 +3691,6 @@ class StateMachine:
         if not gate.is_file():
             return None
 
-        from .git import _git_subprocess_env
-
         def git(*args):
             try:
                 return subprocess.run(
@@ -3705,7 +3699,7 @@ class StateMachine:
                     capture_output=True,
                     timeout=10,
                     check=False,
-                    env=_git_subprocess_env(keep_index=True),
+                    env=git_subprocess_env(keep_index=True),
                 ).returncode
             except (OSError, subprocess.TimeoutExpired):
                 return None
@@ -6620,6 +6614,7 @@ class StateMachine:
                 errors="replace",
                 check=False,
                 cwd=str(source_root),
+                env=git_subprocess_env(),
             )
             if result.returncode == 0:
                 path = Path(result.stdout.strip())
@@ -6640,6 +6635,7 @@ class StateMachine:
                 errors="replace",
                 check=False,
                 cwd=str(source_root),
+                env=git_subprocess_env(),
             )
             if result.returncode == 0:
                 return result.stdout.strip()

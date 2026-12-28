@@ -802,15 +802,52 @@ def test_ci_ignores_prior_gap_state_from_another_diff(tmp_path):
     "payload",
     [
         b"[]",
+        b"null",
         b"\xff\xfe",
         b'{"schema_version": 999}',
         b'{"schema_version": 1, "findings": "bad"}',
+        b'{"schema_version": 1, "findings": [1]}',
+        b'{"schema_version": 1, "dispositions": []}',
     ],
 )
 def test_ci_ignores_unreadable_or_old_prior_state(tmp_path, payload):
     state_path = tmp_path / ".code-forge" / "state.json"
     state_path.parent.mkdir(parents=True, exist_ok=True)
     state_path.write_bytes(payload)
+    machine = _machine(
+        tmp_path,
+        mode=Mode.CI,
+        provider=lambda: ([], _complete_excerpts(), Usage(), 0.0),
+    )
+    assert machine.run() is Verdict.PASS
+
+
+def test_ci_ignores_deeply_nested_prior_state(tmp_path):
+    state_path = tmp_path / ".code-forge" / "state.json"
+    state_path.parent.mkdir(parents=True, exist_ok=True)
+    state_path.write_bytes(b"[" * 10000)
+    machine = _machine(
+        tmp_path,
+        mode=Mode.CI,
+        provider=lambda: ([], _complete_excerpts(), Usage(), 0.0),
+    )
+    assert machine.run() is Verdict.PASS
+
+
+def test_ci_ignores_unreadable_prior_state_file(tmp_path, monkeypatch):
+    state_path = tmp_path / ".code-forge" / "state.json"
+    state_path.parent.mkdir(parents=True, exist_ok=True)
+    state_path.write_text('{"schema_version": 1}', encoding="utf-8")
+    original = Path.read_bytes
+    denied = []
+
+    def read_bytes(self):
+        if self == state_path and not denied:
+            denied.append(True)
+            raise PermissionError("denied")
+        return original(self)
+
+    monkeypatch.setattr(Path, "read_bytes", read_bytes)
     machine = _machine(
         tmp_path,
         mode=Mode.CI,

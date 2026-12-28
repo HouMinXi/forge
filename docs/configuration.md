@@ -176,9 +176,15 @@ This applies to `write_tree`, `git_output`, `run_git_diff`, `is_git_repo`,
 `resolve_git_ref`, `tree_of`, `read_diff_blob`, `git_diff`, `cached_diff`,
 `working_tree_diff`, `git_blame` and `repository_root`, so a caller always
 acts on the directory it names instead of an external repository selected by
-the environment. The gate-check staged-file query, `_git_out` and baseline pack
-reads, the untracked gate probe, `_tree_entry`/`_tree_has_path`, and baseline
-tree listing use the same environment. `run_git_diff` also passes
+the environment. Direct Git subprocesses across the package (CLI repository
+and diff queries, context sources, conventions resolver, e2e evidence/record,
+eval helpers, factories restore, fixval, install hooks, L2 snapshot reuse,
+ledger, MCP server, mutation guards, staged mutation, and gate-check) use the
+same environment; a few modules use a stricter custom environment (for example
+`install_hooks` also drops `GIT_CONFIG_COUNT`/`GIT_CONFIG_PARAMETERS`/
+`GIT_CONFIG_KEY_*`/`GIT_CONFIG_VALUE_*` injection while keeping
+`GIT_CONFIG_GLOBAL`/`GIT_CONFIG_NOSYSTEM`, and some read-only helpers strip all
+`GIT_*` variables). `run_git_diff` and the gate-check staged diff pass
 `--no-ext-diff --no-textconv` so preserved Git configuration cannot invoke an
 external diff driver. Diff and index reads preserve `GIT_INDEX_FILE` for
 partial commits; `write_tree` copies the caller's index to a private temporary

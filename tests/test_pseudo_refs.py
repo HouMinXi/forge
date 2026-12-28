@@ -11,7 +11,7 @@ import pytest
 
 from code_forge.errors import BaselineResolutionError
 from code_forge.git import (
-    _git_subprocess_env,
+    git_subprocess_env,
     INDEX,
     WORKING,
     _is_likely_binary,
@@ -100,7 +100,7 @@ class TestIsGitRepo:
             encoding="utf-8",
             errors="replace",
             check=False,
-            env=_git_subprocess_env(),
+            env=git_subprocess_env(),
         )
 
     @patch("code_forge.git.subprocess.run", side_effect=FileNotFoundError)
@@ -139,7 +139,7 @@ class TestResolveGitRef:
             encoding="utf-8",
             errors="replace",
             check=False,
-            env=_git_subprocess_env(),
+            env=git_subprocess_env(),
         )
 
 
@@ -322,7 +322,7 @@ class TestWorkingTreeDiff:
             encoding="utf-8",
             errors="replace",
             check=False,
-            env=_git_subprocess_env(keep_index=True),
+            env=git_subprocess_env(keep_index=True),
         )
         assert mock_run.call_args_list[1] == call(
             [
@@ -338,7 +338,7 @@ class TestWorkingTreeDiff:
             cwd=tmp_path,
             capture_output=True,
             check=True,
-            env=_git_subprocess_env(keep_index=True),
+            env=git_subprocess_env(keep_index=True),
         )
 
     @patch("code_forge.git._is_likely_binary", return_value=False)
@@ -376,7 +376,7 @@ class TestWorkingTreeDiff:
             encoding="utf-8",
             errors="replace",
             check=False,
-            env=_git_subprocess_env(keep_index=True),
+            env=git_subprocess_env(keep_index=True),
         )
         assert mock_run.call_args_list[3] == call(
             [
@@ -400,7 +400,7 @@ class TestWorkingTreeDiff:
             encoding="utf-8",
             errors="replace",
             check=False,
-            env=_git_subprocess_env(keep_index=True),
+            env=git_subprocess_env(keep_index=True),
         )
 
     @patch("code_forge.git._is_likely_binary", return_value=False)
@@ -495,7 +495,7 @@ class TestCachedDiff:
             encoding="utf-8",
             errors="replace",
             check=False,
-            env=_git_subprocess_env(keep_index=True),
+            env=git_subprocess_env(keep_index=True),
         )
 
     @patch("code_forge.git.subprocess.run")
@@ -570,7 +570,7 @@ class TestGitDiff:
             encoding="utf-8",
             errors="replace",
             check=False,
-            env=_git_subprocess_env(keep_index=True),
+            env=git_subprocess_env(keep_index=True),
         )
 
     @patch("code_forge.git.subprocess.run")

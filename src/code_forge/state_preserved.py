@@ -47,7 +47,10 @@ def _validate_preserved_dispositions(row: dict, prior: list[dict]) -> None:
     ]
     if not causes:
         raise CorruptedStateError("preserved host round lacks Q2=(iii) schema/coverage disposition")
-    history = [projected for past in prior if (projected := _project_product_row(past)) is not None]
+    try:
+        history = [projected for past in prior if (projected := _project_product_row(past)) is not None]
+    except (AttributeError, TypeError, ValueError) as exc:
+        raise CorruptedStateError("invalid preserved host round history") from exc
     previous = history[-1].get("dispositions", {}) if history else {}
     open_values = {Disposition.CONFIRMED.value, Disposition.UNCERTAIN.value}
     recurring = set()
@@ -58,7 +61,11 @@ def _validate_preserved_dispositions(row: dict, prior: list[dict]) -> None:
             continue
         if _RECEIPT_AUDIT_FP.match(fp) and disp == Disposition.UNCERTAIN.value:
             continue
-        if disp == Disposition.CONFIRMED.value and _recurring_confirmed(fp, history, previous):
+        try:
+            recurring_confirmed = _recurring_confirmed(fp, history, previous)
+        except (AttributeError, TypeError) as exc:
+            raise CorruptedStateError("invalid preserved host round history") from exc
+        if disp == Disposition.CONFIRMED.value and recurring_confirmed:
             recurring.add(fp)
             continue
         raise CorruptedStateError("preserved host round lacks (iii)-only product dispositions")

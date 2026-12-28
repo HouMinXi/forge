@@ -19,6 +19,7 @@ from .errors import BaselineResolutionError
 from .git import (
     INDEX,
     WORKING,
+    git_subprocess_env,
     tree_of,
     write_tree,
     cached_diff,
@@ -116,14 +117,12 @@ def resolve_baseline(
 
 
 def _list_tree_paths(root: Path, args: list[str], *, original_objects: bool = False) -> set[str]:
-    from .git import _git_subprocess_env
-
     try:
         result = subprocess.run(
             ["git", *(["--no-replace-objects"] if original_objects else []), "-C", str(root), *args],
             capture_output=True,
             timeout=120,
-            env=_git_subprocess_env(keep_index=True),
+            env=git_subprocess_env(keep_index=True),
         )
     except (OSError, subprocess.SubprocessError) as exc:
         raise BaselineResolutionError(

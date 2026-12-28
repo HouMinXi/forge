@@ -107,8 +107,9 @@ def run_git_diff(
 ) -> str:
     """Execute git diff and return raw diff text.
 
-    Validates diff_spec before use. Default: git diff -U0 HEAD
-    (working tree vs HEAD).
+    Validates diff_spec before use. Default: git diff -U0 --no-ext-diff
+    --no-textconv HEAD (working tree vs HEAD). The fixed safety options follow
+    extra_args so callers cannot re-enable external diff drivers or textconv.
 
     Supports: HEAD, --staged, commit..commit, commit ranges.
 
@@ -132,7 +133,13 @@ def run_git_diff(
     if shutil.which("git") is None:
         raise RuntimeError("git not found")
 
-    cmd = ["git", "diff", "--no-ext-diff", "--no-textconv", "-U0", diff_spec] + (extra_args or [])
+    extra = list(extra_args or [])
+    if any(
+        arg == "-" or not arg.startswith("-") or arg == "--" or arg in {"--ext-diff", "--textconv"}
+        for arg in extra
+    ):
+        raise ValueError("unsupported git diff extra_args")
+    cmd = ["git", "diff", "-U0", *extra, "--no-ext-diff", "--no-textconv", diff_spec]
 
     result = subprocess.run(
         cmd,
@@ -141,7 +148,7 @@ def run_git_diff(
         encoding="utf-8",
         errors="replace",
         check=False,
-        env=_git_subprocess_env(keep_index=True),
+        env=git_subprocess_env(keep_index=True),
     )
 
     if result.returncode not in (0, 1):
@@ -176,7 +183,7 @@ def is_git_repo(cwd: Path) -> bool:
             encoding="utf-8",
             errors="replace",
             check=False,
-            env=_git_subprocess_env(),
+            env=git_subprocess_env(),
         )
         return result.returncode == 0
     except (FileNotFoundError, OSError):
@@ -205,7 +212,7 @@ def resolve_git_ref(ref: str, cwd: Path, *, original_objects: bool = False) -> s
         encoding="utf-8",
         errors="replace",
         check=False,
-        env=_git_subprocess_env(),
+        env=git_subprocess_env(),
     )
     if result.returncode != 0:
         raise BaselineResolutionError(
@@ -232,7 +239,7 @@ def write_tree(cwd: Path) -> str | None:
         encoding="utf-8",
         errors="replace",
         check=False,
-        env=_git_subprocess_env(keep_index=True),
+        env=git_subprocess_env(keep_index=True),
     )
     if resolved.returncode != 0:
         return None
@@ -247,7 +254,7 @@ def write_tree(cwd: Path) -> str | None:
             shutil.copyfile(index, copy)
         except OSError:
             return None
-        env = _git_subprocess_env()
+        env = git_subprocess_env()
         env["GIT_INDEX_FILE"] = str(copy)
         # A split index keeps its shared base in the real object directory, and
         # write-tree may replace and expire that base: the user's index would
@@ -294,7 +301,7 @@ def tree_of(ref: str, cwd: Path, *, original_objects: bool = False) -> str | Non
         encoding="utf-8",
         errors="replace",
         check=False,
-        env=_git_subprocess_env(),
+        env=git_subprocess_env(),
     )
     if result.returncode != 0:
         return None
@@ -357,7 +364,7 @@ _GIT_REPOSITORY_ENV = {
 _GIT_COMMAND_ENV = {"GIT_EXTERNAL_DIFF"}
 
 
-def _git_subprocess_env(*, keep_index: bool = False) -> dict[str, str]:
+def git_subprocess_env(*, keep_index: bool = False) -> dict[str, str]:
     """Drop repository-selection and external-diff command Git environment.
 
     Git configuration variables (including GIT_CONFIG_*) are preserved by
@@ -382,7 +389,7 @@ def git_output(cwd: Path, *args: str) -> str | None:
             capture_output=True,
             check=False,
             timeout=10,
-            env=_git_subprocess_env(),
+            env=git_subprocess_env(),
         )
     except (OSError, subprocess.SubprocessError):
         return None
@@ -403,7 +410,7 @@ def repository_root(repo_root: Path) -> Path:
             ["git", "-C", str(repo_root), "rev-parse", "--show-toplevel"],
             capture_output=True,
             timeout=60,
-            env=_git_subprocess_env(),
+            env=git_subprocess_env(),
         )
     except (OSError, subprocess.SubprocessError):
         return repo_root
@@ -462,7 +469,7 @@ def git_diff(
         encoding="utf-8",
         errors="replace",
         check=False,
-        env=_git_subprocess_env(keep_index=True),
+        env=git_subprocess_env(keep_index=True),
     )
     if result.returncode not in (0, 1):
         raise BaselineResolutionError(
@@ -487,7 +494,7 @@ def read_diff_blob(oid: object, cwd: Path) -> str | None:
             encoding="utf-8",
             check=False,
             timeout=5,
-            env=_git_subprocess_env(),
+            env=git_subprocess_env(),
         )
         if size.returncode or not 0 <= int(size.stdout) <= 2_000_000:
             return None
@@ -497,7 +504,7 @@ def read_diff_blob(oid: object, cwd: Path) -> str | None:
             capture_output=True,
             check=False,
             timeout=5,
-            env=_git_subprocess_env(),
+            env=git_subprocess_env(),
         )
         if blob.returncode or b"\x00" in blob.stdout:
             return None
@@ -533,7 +540,7 @@ def cached_diff(
         encoding="utf-8",
         errors="replace",
         check=False,
-        env=_git_subprocess_env(keep_index=True),
+        env=git_subprocess_env(keep_index=True),
     )
     if result.returncode not in (0, 1):
         raise BaselineResolutionError(
@@ -581,7 +588,7 @@ def working_tree_diff(
         encoding="utf-8",
         errors="replace",
         check=False,
-        env=_git_subprocess_env(keep_index=True),
+        env=git_subprocess_env(keep_index=True),
     )
     if tracked_result.returncode not in (0, 1):
         raise BaselineResolutionError(
@@ -612,7 +619,7 @@ def working_tree_diff(
         cwd=repo_root,
         capture_output=True,
         check=True,
-        env=_git_subprocess_env(keep_index=True),
+        env=git_subprocess_env(keep_index=True),
     ).stdout
     untracked_paths = [name for name in listing.decode("utf-8", "surrogateescape").split("\0") if name]
 
@@ -658,7 +665,7 @@ def working_tree_diff(
             encoding="utf-8",
             errors="replace",
             check=False,
-            env=_git_subprocess_env(keep_index=True),
+            env=git_subprocess_env(keep_index=True),
         )
         if result.returncode not in (0, 1):
             raise BaselineResolutionError(
@@ -724,7 +731,7 @@ def git_blame(file_path: str, repo_root: Path) -> dict[int, dict]:
             errors="replace",
             check=False,
             timeout=60,
-            env=_git_subprocess_env(),
+            env=git_subprocess_env(),
         )
     except (subprocess.TimeoutExpired, OSError):
         return {}

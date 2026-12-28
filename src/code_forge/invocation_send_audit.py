@@ -360,7 +360,7 @@ class _SendOpener:
             # mutated request fails closed before either boundary is recorded.
             if budget is not None and (parent._active is None or parent.scope.disabled):
                 raise CaptureUnavailable("audit_send_unavailable")
-            if budget is not None and observer is not None:
+            if observer is not None:
                 observer(parent.backend_name, request, parent.cause)
             enter_reserved(grant, request)
             if remaining() <= 0:
@@ -379,10 +379,9 @@ class _SendOpener:
             except urllib.error.HTTPError as error:
                 self._observe_redirect(observer, parent, request, error)
                 raise
-        if parent._active is not None:
-            parent._active.enter()
-        # Both admission and entered controls can consume the shared budget.
-        # ENTERED is a local boundary, never proof that this call reached wire.
+        # Pre-check before the observer so an expired send never records an
+        # origin; re-check after enter() because it can consume budget or
+        # disable a best-effort audit host.
         left = remaining()
         if left <= 0:
             raise SendDeadlineBeforeNetwork()
@@ -390,13 +389,17 @@ class _SendOpener:
             # An opted-in send may not fall back to unrecorded I/O, even with
             # best-effort audit. No availability of the provider is inferred.
             raise CaptureUnavailable("audit_send_unavailable")
+        if observer is not None:
+            observer(parent.backend_name, request, parent.cause)
+        if parent._active is not None:
+            parent._active.enter()
+        left = remaining()
+        if left <= 0:
+            raise SendDeadlineBeforeNetwork()
+        if budget is not None and (parent._active is None or parent.scope.disabled):
+            raise CaptureUnavailable("audit_send_unavailable")
         parent._opens += 1
         opener = select_post_opener(parent._transport, budget)
-        if budget is None:
-            return opener(request, timeout=left)
-        if observer is None:
-            return opener(request, timeout=left)
-        observer(parent.backend_name, request, parent.cause)
         try:
             return opener(request, timeout=left)
         except urllib.error.HTTPError as error:

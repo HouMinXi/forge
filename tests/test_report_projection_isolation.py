@@ -19,7 +19,7 @@ PINNED_HELPER = {
     "is_provider_diagnostic": "e4b2a3ee37116704aa70bbfd112f3e5fd45ded8cb239b4104403687ccdf31f18",
     "is_provider_capacity": "5856e24d38543786fcde07e259c607503b3d0b1c3f3ca256622240aa12b09b52",
     "is_receipt_audit": "1842ab453651201431f675f2e2df0bc28e6fb4598fcb00e4cda73932ffa12d16",
-    "product_round_history": "11e483aa626bed3fb651073110642377d86cb12a256bbc7fbc09111ca2a82cbc",
+    "product_round_history": "3bd1be27aa56446910878709fbcd9dc2b855f73d8c2844ee809d99f67d682d79",
     "active_findings": "0f766a061520b338bd035d48c5032e701e9423804e3068fc068e733fb7330183",
     "_count": "2448527daca069c0d30704420e1f53257bc64d9180aa6bc65435c44a8d3ff7db",
     "_confirmed_hold_fingerprints": "6c5ad525554274f2677ae3998e46250acbb858e91243b9ca74c4a25889e1778a",
@@ -27,7 +27,9 @@ PINNED_HELPER = {
 }
 PINNED_DEPS = {
     "is_mutation_infra_diagnostic": "9c8209554cdeb290c180caecb8e9c4e0e4b642175af0517a30b9067af7b5e143",
-    "_project_product_row": "a49fa58238079766148ce92c52a29aa1292e0e59c27c02499a6b246a04a43c0f",
+    "_project_product_row": "403e7f27c33387c61287143386ac22fc0870ef6b61abbeec7d6d63bbc331c9f5",
+    "validate_product_row_fingerprints": "1134209d2eb9167f3ad6a341517cae0871209e9a962b49f3cb90ada4d1a2fb39",
+    "validate_product_row_shapes": "a8a4107e6cb7dc401c2ba6c83383ce16201584a86d90727dc3343e2aea7a55a6",
     "derive_pass_outcomes": "1b5a8bd634e9801c5120a7c116d1229837d86994648e87d71e957165d54fc9cd",
     "_host_diagnostic_shape": "67c3aafc3fecac3ca4e52b1cd68f1107f8cec0f47cf8c4d80b4ae4591fef3d1e",
     "PassOutcome": "95fe52e974f04a5ea2eb1987f31b3a454bf961aa6314e8513d5d4500317bca7e",
@@ -329,9 +331,18 @@ def test_frozen_dependencies_unchanged():
         )
     )
     got.update(_ast_hash_defs(disp_p, {"Disposition"}))
-    # Phase 7 (#346) moved this unchanged leaf into state_rows and re-exports
+    # Phase 7 (#346) moved this leaf into state_rows and re-exports
     # it from state. Pin both its body and the binding consumers actually use.
-    got.update(_ast_hash_defs(rows_p, {"_project_product_row"}))
+    got.update(
+        _ast_hash_defs(
+            rows_p,
+            {
+                "_project_product_row",
+                "validate_product_row_fingerprints",
+                "validate_product_row_shapes",
+            },
+        )
+    )
     assert st._project_product_row is rows._project_product_row
     for name, expect in PINNED_DEPS.items():
         assert got[name] == expect, (name, got[name], expect)

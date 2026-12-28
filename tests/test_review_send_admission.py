@@ -446,6 +446,113 @@ def test_reservation_before_host_control_failure_is_not_refunded(server, host_fa
             assert not host.attempts
 
 
+def test_non_grant_observer_not_called_after_deadline(server, host_factory, monkeypatch):  # noqa: F811
+    from types import SimpleNamespace
+
+    from code_forge import invocation_send_audit
+    from code_forge.invocation_send_audit import observe_original_send
+
+    calls = []
+
+    def observer(*args):
+        calls.append(args)
+
+    monkeypatch.setattr(invocation_send_audit, "time", SimpleNamespace(monotonic=lambda: 1e12))
+    with server(lambda *_: (200, GOOD)) as (be, wire):
+        backend = dataclasses.replace(be, openai_post_attempt_limit=1)
+        host = host_factory(strict=False)
+        token = observe_original_send.set(observer)
+        try:
+            with pytest.raises(invoke.SendDeadlineError):
+                invoke_once(backend, host_audit=host)
+        finally:
+            observe_original_send.reset(token)
+        assert not wire
+        assert calls == []
+
+
+def test_non_grant_observer_exception_does_not_enter_audit(server, host_factory):  # noqa: F811
+    from code_forge.invocation_send_audit import observe_original_send
+
+    def observer(*args):
+        raise RuntimeError("observer failed")
+
+    with server(lambda *_: (200, GOOD)) as (be, wire):
+        backend = dataclasses.replace(be, openai_post_attempt_limit=1)
+        host = host_factory(strict=True)
+        token = observe_original_send.set(observer)
+        try:
+            with pytest.raises(RuntimeError, match="observer failed"):
+                invoke_once(backend, host_audit=host)
+        finally:
+            observe_original_send.reset(token)
+        assert not wire
+        assert host.attempts and host.attempts[0].entered is False
+
+
+def test_grant_observer_called_without_post_budget(server, host_factory):  # noqa: F811
+    from code_forge.invocation_send_audit import observe_original_send
+
+    calls = []
+
+    def observer(*args):
+        calls.append(args)
+
+    with server(lambda *_: (200, GOOD)) as (be, wire), review_send_admission(limits(max_sends=1)) as ctl:
+        backend = dataclasses.replace(be, openai_post_attempt_limit=0)
+        host = host_factory(strict=True)
+        token = observe_original_send.set(observer)
+        try:
+            invoke_once(backend, host_audit=host)
+        finally:
+            observe_original_send.reset(token)
+        assert calls
+        assert len(wire) == 1
+        ctl.cancel()
+
+
+def test_grant_observer_exception_does_not_enter_audit(server, host_factory):  # noqa: F811
+    from code_forge.invocation_send_audit import observe_original_send
+
+    def observer(*args):
+        raise RuntimeError("observer failed")
+
+    with server(lambda *_: (200, GOOD)) as (be, wire), review_send_admission(limits(max_sends=1)) as ctl:
+        backend = dataclasses.replace(be, openai_post_attempt_limit=1)
+        host = host_factory(strict=True)
+        token = observe_original_send.set(observer)
+        try:
+            with pytest.raises(RuntimeError, match="observer failed"):
+                invoke_once(backend, host_audit=host)
+        finally:
+            observe_original_send.reset(token)
+        assert not wire
+        assert host.attempts and host.attempts[0].entered is False
+        ctl.cancel()
+
+
+def test_non_grant_observer_called_when_audit_disabled_without_budget(server, host_factory):  # noqa: F811
+    from code_forge.invocation_send_audit import observe_original_send
+
+    calls = []
+
+    def observer(*args):
+        calls.append(args)
+
+    with server(lambda *_: (200, GOOD)) as (be, wire):
+        backend = dataclasses.replace(be, openai_post_attempt_limit=0)
+        host = host_factory(strict=False)
+        host.fail_start = 1
+        token = observe_original_send.set(observer)
+        try:
+            result = invoke_once(backend, host_audit=host)
+        finally:
+            observe_original_send.reset(token)
+        assert result.content == GOOD
+        assert calls
+        assert len(wire) == 1
+
+
 def test_grant_best_effort_entered_failure_sends_nothing(server, host_factory):  # noqa: F811
     with server(lambda *_: (200, GOOD)) as (be, wire), review_send_admission(limits(max_sends=1)) as ctl:
         backend = dataclasses.replace(be, openai_post_attempt_limit=1)
@@ -454,8 +561,72 @@ def test_grant_best_effort_entered_failure_sends_nothing(server, host_factory): 
         with pytest.raises(invoke.AuditPersistenceError):
             invoke_once(backend, host_audit=host)
         assert not wire
+        snap = ctl.snapshot()
+        assert snap["reserved"] == snap["entered"] == snap["settled"] == 1
+        assert snap["post_cancel_entries"] == 0
+        assert host.warnings == ["audit_send_unavailable"]
         ctl.cancel()
         assert ctl.snapshot()["active"] == 0
+
+
+def test_grant_check_open_failure_does_not_enter_audit(server, host_factory, monkeypatch):  # noqa: F811
+    from code_forge import review_send_admission as admission
+
+    def fail(_self):
+        raise invoke.InvocationCancelledError()
+
+    monkeypatch.setattr(admission._Grant, "check_open", fail)
+    with server(lambda *_: (200, GOOD)) as (be, wire), review_send_admission(limits(max_sends=1)) as ctl:
+        backend = dataclasses.replace(be, openai_post_attempt_limit=1)
+        host = host_factory(strict=True)
+        with pytest.raises(invoke.InvocationCancelledError):
+            invoke_once(backend, host_audit=host)
+        assert not wire
+        assert host.attempts and host.attempts[0].entered is False
+        ctl.cancel()
+
+
+def test_non_grant_budget_observer_not_called_when_audit_disabled(server, host_factory):  # noqa: F811
+    from code_forge.invocation_send_audit import observe_original_send
+
+    calls = []
+
+    def observer(*args):
+        calls.append(args)
+
+    with server(lambda *_: (200, GOOD)) as (be, wire):
+        backend = dataclasses.replace(be, openai_post_attempt_limit=1)
+        host = host_factory(strict=False)
+        host.fail_start = 1
+        token = observe_original_send.set(observer)
+        try:
+            with pytest.raises(invoke.AuditPersistenceError):
+                invoke_once(backend, host_audit=host)
+        finally:
+            observe_original_send.reset(token)
+        assert not wire
+        assert calls == []
+
+
+def test_non_grant_observer_receives_redirect_response_without_budget(server, host_factory):  # noqa: F811
+    from code_forge.invocation_send_audit import observe_original_send
+
+    causes = []
+
+    def observer(_backend, _request, cause):
+        causes.append(cause)
+
+    with server(lambda *_: (302, None)) as (be, wire):
+        backend = dataclasses.replace(be, openai_post_attempt_limit=0)
+        host = host_factory(strict=False)
+        token = observe_original_send.set(observer)
+        try:
+            with pytest.raises(invoke.LLMInvokeError):
+                invoke_once(backend, host_audit=host)
+        finally:
+            observe_original_send.reset(token)
+        assert len(wire) >= 1
+        assert "redirect-response" in causes
 
 
 def test_wider_retry_must_fit_final_encoded_cap(server, monkeypatch):

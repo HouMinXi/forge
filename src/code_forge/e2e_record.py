@@ -47,11 +47,14 @@ _WRITE_REFUSAL = "the record could not be written"
 
 def _git(root: Path, *args: str) -> str | None:
     """Stripped stdout of one git command, or None when it cannot be read."""
+    from .git import git_subprocess_env
+
     try:
         result = subprocess.run(
             ["git", *args],
             cwd=str(root),
             capture_output=True,
+            env=git_subprocess_env(keep_index=True),
             # encoding puts the pipe in text mode on its own, and check
             # already defaults to False, so neither is repeated here.
             # A different encoding only changes a byte under a non-UTF-8

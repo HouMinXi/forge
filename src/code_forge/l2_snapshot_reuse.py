@@ -126,12 +126,15 @@ def enumerate_worktree_closure_paths(
     rel_set: set[str] = set()
     try:
         for kinds in (["--cached", "--others"], ["--others", "--ignored"]):
+            from .git import git_subprocess_env
+
             proc = subprocess.run(
                 ["git", "ls-files", "-z", *kinds, "--exclude-standard"],
                 cwd=source_root,
                 capture_output=True,
                 check=False,
                 timeout=30,
+                env=git_subprocess_env(keep_index=True),
             )
             if proc.returncode != 0:
                 return None

@@ -791,28 +791,258 @@ def test_pipeline_context_blocked_candidates_are_not_submitted_or_replayed(serve
         pipeline.close(aborted=False)
 
 
-def test_configuration_less_falsifier_snapshot_tracks_all_fields():
+def _configuration_less_falsifier(**overrides):
     from types import SimpleNamespace
 
+    from code_forge.backend import BackendConfig
+
+    observer = lambda observation: observation  # noqa: E731
+    values = dict(
+        _backend=BackendConfig(
+            name="fixture",
+            type="api",
+            model="fixture",
+            format="openai",
+            base_url="http://127.0.0.1:1",
+            stream=False,
+            max_tokens=64,
+            params={"gateway": "one"},
+            headers={"X-Fixture": "one"},
+        ),
+        _diff_text="one",
+        _context_rows=[{"source": "a"}],
+        _falsify_timeout_s=3,
+        _falsify_idle_timeout_s=4,
+        _observer=observer,
+        _local_fixture_context=None,
+        _strict_single_reply=True,
+        _patch_boundaries={"control.ts": "review scope"},
+    )
+    values.update(overrides)
+    return SimpleNamespace(**values)
+
+
+def test_configuration_less_falsifier_snapshot_tracks_all_fields():
     from code_forge.review_pipeline import SpeculativePipeline
 
-    fake = SimpleNamespace(
-        _backend=None,
-        _diff_text="one",
-        _context_rows=[],
-        _falsify_timeout_s=1,
-        _falsify_idle_timeout_s=2,
-        _observer=None,
-        _local_fixture_context=None,
-        _strict_single_reply=False,
-        _patch_boundaries={},
-    )
+    fake = _configuration_less_falsifier()
     before = SpeculativePipeline._configuration(fake)
-    fake._diff_text = "two"
-    assert SpeculativePipeline._configuration(fake) != before
+    mutations = {
+        "_backend": replace(fake._backend, model="other"),
+        "_diff_text": "two",
+        "_context_rows": [{"source": "b"}],
+        "_falsify_timeout_s": 5,
+        "_falsify_idle_timeout_s": 6,
+        "_observer": lambda observation: observation,
+        "_strict_single_reply": False,
+        "_patch_boundaries": {"control.ts": "other"},
+    }
+    for name, value in mutations.items():
+        original = getattr(fake, name)
+        setattr(fake, name, value)
+        assert SpeculativePipeline._configuration(fake) != before, name
+        setattr(fake, name, original)
+
+    fake2 = _configuration_less_falsifier(
+        _local_fixture_context=object(),
+        _strict_single_reply=False,
+        _patch_boundaries=None,
+    )
+    before2 = SpeculativePipeline._configuration(fake2)
+    fake2._local_fixture_context = object()
+    assert SpeculativePipeline._configuration(fake2) != before2
+    clone2 = SpeculativePipeline._clone_falsifier(fake2)
+    assert clone2.configuration()["local_fixture_context"] is fake2._local_fixture_context
+
     clone = SpeculativePipeline._clone_falsifier(fake)
-    assert clone.configuration()["diff_text"] == "two"
-    assert clone.configuration()["falsify_timeout_s"] == 1
+    conf = clone.configuration()
+    assert conf["diff_text"] == "one"
+    assert conf["falsify_timeout_s"] == 3
+    assert conf["falsify_idle_timeout_s"] == 4
+    assert conf["context_rows"] == ({"source": "a"},)
+    assert conf["observer"] is fake._observer
+    assert conf["local_fixture_context"] is None
+    assert conf["strict_single_reply"] is True
+    assert conf["patch_boundaries"] == {"control.ts": "review scope"}
+    assert conf["backend"] is not fake._backend
+    assert conf["backend"].params == {"gateway": "one"}
+    assert conf["backend"].headers == {"X-Fixture": "one"}
+    assert clone._context_rows is not fake._context_rows
+    assert clone._patch_boundaries is not fake._patch_boundaries
+    fake._context_rows[0]["source"] = "changed"
+    fake._patch_boundaries["control.ts"] = "changed"
+    fake._backend.params["gateway"] = "changed"
+    fake._backend.headers["X-Fixture"] = "changed"
+    assert clone.configuration()["context_rows"] == ({"source": "a"},)
+    assert clone.configuration()["patch_boundaries"] == {"control.ts": "review scope"}
+    assert clone.configuration()["backend"].params == {"gateway": "one"}
+    assert clone.configuration()["backend"].headers == {"X-Fixture": "one"}
+
+    with review_send_admission(_limits()) as ctl:
+        pipeline = SpeculativePipeline(ctl, fake, 1, None)
+        fake._diff_text = "changed"
+        with pytest.raises(RuntimeError, match="configuration changed"):
+            pipeline._check_configuration()
+
+
+def test_pipeline_blocked_before_reservation_is_refused_at_reserve():
+    import json
+    import urllib.request
+
+    from code_forge.review_pipeline import SpeculativePipeline
+    from code_forge.review_send_admission import (
+        physical_send_scope,
+        reserve_physical_send,
+    )
+
+    body = json.dumps({"model": "x", "messages": [], "max_tokens": 1}).encode()
+
+    def request():
+        return urllib.request.Request(
+            "http://127.0.0.1:1/v1/chat/completions",
+            data=body,
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+
+    with review_send_admission(_limits()) as ctl:
+        started = threading.Event()
+        allow = threading.Event()
+
+        class Falsifier:
+            def clone(self):
+                return self
+
+            def configuration(self):
+                return {
+                    "backend": None,
+                    "diff_text": "",
+                    "context_rows": (),
+                    "falsify_timeout_s": 0,
+                    "falsify_idle_timeout_s": 0,
+                    "observer": None,
+                    "local_fixture_context": None,
+                    "strict_single_reply": False,
+                    "patch_boundaries": {},
+                }
+
+            def falsify(self, finding):
+                @physical_send_scope
+                def send():
+                    started.set()
+                    assert allow.wait(5)
+                    grant = reserve_physical_send(request(), time.monotonic() + 10)
+                    grant.close()
+                    return "sent"
+
+                return send()
+
+        pipeline = SpeculativePipeline(ctl, Falsifier(), 1, None)
+        pipeline.start_groups(1)
+        finding = _finding("race")
+        pipeline._pending = [finding]
+        pipeline._replenish()
+        wait_for(started.is_set)
+        job = pipeline._jobs[id(finding)]
+        pipeline.fold_group(1, [], context_blocked_ids={finding.id})
+        allow.set()
+        with pytest.raises(RuntimeError, match="context-blocked candidate cannot be sent"):
+            job.future.result(timeout=5)
+        snap = ctl.snapshot()
+        assert snap["reserved"] == 0
+        assert snap["entered"] == 0
+        pipeline.close(aborted=True)
+
+
+def test_pipeline_blocked_check_does_not_deadlock_with_controller_lock_order():
+    import json
+    import urllib.request
+
+    from code_forge.review_pipeline import SpeculativePipeline
+    from code_forge.review_send_admission import (
+        physical_send_scope,
+        reserve_physical_send,
+    )
+
+    body = json.dumps({"model": "x", "messages": [], "max_tokens": 1}).encode()
+
+    def request():
+        return urllib.request.Request(
+            "http://127.0.0.1:1/v1/chat/completions",
+            data=body,
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+
+    with review_send_admission(_limits()) as ctl:
+        dummy = object()
+        with ctl._condition:
+            ctl._waiting["falsify"].append(dummy)
+        started = threading.Event()
+        allow = threading.Event()
+
+        class Falsifier:
+            def clone(self):
+                return self
+
+            def configuration(self):
+                return {
+                    "backend": None,
+                    "diff_text": "",
+                    "context_rows": (),
+                    "falsify_timeout_s": 0,
+                    "falsify_idle_timeout_s": 0,
+                    "observer": None,
+                    "local_fixture_context": None,
+                    "strict_single_reply": False,
+                    "patch_boundaries": {},
+                }
+
+            def falsify(self, finding):
+                @physical_send_scope
+                def send():
+                    started.set()
+                    assert allow.wait(5)
+                    grant = reserve_physical_send(request(), time.monotonic() + 10)
+                    grant.close()
+                    return "sent"
+
+                return send()
+
+        pipeline = SpeculativePipeline(ctl, Falsifier(), 1, None)
+        pipeline.start_groups(1)
+        finding = _finding("deadlock")
+        pipeline._pending = [finding]
+        pipeline._replenish()
+        wait_for(started.is_set)
+        job = pipeline._jobs[id(finding)]
+        job.task.reserved = 1
+        allow.set()
+        wait_for(lambda: ctl.snapshot()["waiting_by_lane"]["falsify"] == 2)
+        pipeline._context_blocked_ids = frozenset({finding.id})
+
+        finished = threading.Event()
+        outcome = []
+
+        def coordinator():
+            with pipeline._lock:
+                with ctl._condition:
+                    ctl._waiting["falsify"].remove(dummy)
+                    ctl._condition.notify_all()
+                time.sleep(0.05)
+                ctl.set_review_remaining(3)
+            finished.set()
+
+        thread = threading.Thread(target=coordinator, daemon=True)
+        thread.start()
+        assert finished.wait(5), "blocked check deadlocked with controller lock order"
+        thread.join(timeout=5)
+        with pytest.raises(RuntimeError, match="context-blocked candidate cannot be sent"):
+            job.future.result(timeout=5)
+        outcome.append(ctl.snapshot())
+        assert outcome[0]["reserved"] == 0
+        assert outcome[0]["entered"] == 0
+        pipeline.close(aborted=True)
 
 
 def test_pipeline_blocked_pending_candidate_is_filtered_before_replenish(server, tmp_path):  # noqa: F811

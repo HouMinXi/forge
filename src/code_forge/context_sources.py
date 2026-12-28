@@ -29,6 +29,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Callable, Optional, Protocol
 
+from .git import git_subprocess_env
+
 from .graph_triage import SemAcquisition
 from ._sqlite_uri import readonly_uri
 
@@ -450,6 +452,7 @@ class RemovedSymbolReaders:
             errors="replace",
             timeout=30,
             check=False,
+            env=git_subprocess_env(keep_index=True),
         )
         if proc.returncode not in (0, 1):
             raise RuntimeError(
@@ -489,6 +492,7 @@ class RemovedSymbolReaders:
             errors="replace",
             timeout=30,
             check=False,
+            env=git_subprocess_env(keep_index=True),
         )
         if proc.returncode not in (0, 1):
             raise RuntimeError(
@@ -959,6 +963,7 @@ class GitHistorySource:
                 capture_output=True,
                 timeout=self.timeout,
                 check=False,
+                env=git_subprocess_env(),
             )
             # Text mode would turn a subject's bare CR into a record boundary.
             out = proc.stdout.decode("utf-8", errors="replace")

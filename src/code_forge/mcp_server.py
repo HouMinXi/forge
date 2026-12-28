@@ -564,6 +564,8 @@ def _trusted_test_block(workspace: Path) -> dict:
 
     root = os.environ.get("FORGE_TEST_CONFIG_ROOT") or str(workspace)
     try:
+        from code_forge.git import git_subprocess_env
+
         head = (
             subprocess.run(
                 ["git", "rev-parse", "--verify", "-q", "HEAD"],
@@ -574,6 +576,7 @@ def _trusted_test_block(workspace: Path) -> dict:
                 timeout=10,
                 check=False,
                 stdin=subprocess.DEVNULL,
+                env=git_subprocess_env(),
             ).stdout.strip()
             or None
         )

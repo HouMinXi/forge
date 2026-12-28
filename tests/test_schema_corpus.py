@@ -64,31 +64,11 @@ def _schema_validate(doc: dict) -> None:
     Draft202012Validator(SCHEMA).validate(doc)
 
 
-def _loader_accepts(yaml_text: str) -> bool:
-    """Write yaml_text to a temp file, call load_gate_config, return True if ok.
-
-    Catches ValueError and returns False. Does NOT catch FileNotFoundError
-    (that would mask a path bug).
-    """
-    fd, path = tempfile.mkstemp(suffix=".yaml")
-    try:
-        os.write(fd, yaml_text.encode("utf-8"))
-        os.close(fd)
-        fd = -1
-        load_gate_config(pathlib.Path(path))
-        return True
-    except ValueError:
-        return False
-    finally:
-        if fd != -1:
-            os.close(fd)
-        try:
-            os.unlink(path)
-        except OSError:
-            pass
-
-
 def _loader_error(yaml_text: str) -> str | None:
+    """Write yaml_text to a temp file, call load_gate_config, return ValueError text.
+
+    Does NOT catch FileNotFoundError (that would mask a path bug).
+    """
     fd, path = tempfile.mkstemp(suffix=".yaml")
     try:
         os.write(fd, yaml_text.encode("utf-8"))
@@ -105,6 +85,10 @@ def _loader_error(yaml_text: str) -> str | None:
             os.unlink(path)
         except OSError:
             pass
+
+
+def _loader_accepts(yaml_text: str) -> bool:
+    return _loader_error(yaml_text) is None
 
 
 def _backends_accept(data: dict) -> bool:
@@ -1016,6 +1000,8 @@ def test_mutation_command_schema_loader_boundaries() -> None:
         assert error is not None
         if command[0] == "pytest":
             assert "metacharacter" in error
+        else:
+            assert "Unknown test runner" in error
 
 
 def test_integer_float_comment_lists_expected_fields() -> None:

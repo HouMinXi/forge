@@ -79,8 +79,9 @@ but set `max_speculative_sends=0, speculative_pipeline=False`.
   and `fold_group`/`prepare` recheck both the falsifier snapshot and the exact
   provider body identity. `RealFalsifier` exposes a named `configuration()`
   snapshot and an isolated `clone()`; the pipeline uses those public methods
-  instead of private fields, with a private-field fallback only for older
-  falsifier implementations.
+  instead of private fields. Direct ``SpeculativePipeline`` construction keeps
+  a private-field fallback for older falsifier objects; ``make_pipeline``
+  accepts only ``RealFalsifier``.
 * A task blocked before any reservation may be deferred and submitted once
   through the ordinary barrier. The first such deferral closes new initial
   speculative reservations for that generation; an untouched early job may

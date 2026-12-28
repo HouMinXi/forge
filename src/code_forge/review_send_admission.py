@@ -194,6 +194,10 @@ class ReviewSendController:
             self._review_started = True
             self._review_complete = False
 
+    def task_reserved(self, task):
+        with self._condition:
+            return task.reserved > 0
+
     def set_review_remaining(self, count):
         """Conservative physical capacity floor: three passes per unfolded group."""
         if type(count) is not int or count < 0:
@@ -573,6 +577,39 @@ def set_physical_deadline(deadline):
         scope.deadline = deadline
 
 
+_ACTIVE_RESERVATION_BLOCKED: ContextVar = ContextVar("_ACTIVE_RESERVATION_BLOCKED", default=None)
+
+
+@contextmanager
+def reservation_blocked_check(check):
+    """Recheck a caller-supplied block under the reservation condition lock."""
+    token = _ACTIVE_RESERVATION_BLOCKED.set(check)
+    try:
+        yield
+    finally:
+        _ACTIVE_RESERVATION_BLOCKED.reset(token)
+
+
+class _ReservationGate:
+    """Combine the send gate with a reservation-time block predicate."""
+
+    __slots__ = ("_gate", "_blocked")
+
+    def __init__(self, gate, blocked):
+        self._gate = gate
+        self._blocked = blocked
+
+    def check_open(self):
+        if self._gate is not None:
+            self._gate.check_open()
+        self._blocked()
+
+    def admit(self):
+        if self._gate is not None:
+            return self._gate.admit()
+        return None
+
+
 def reserve_physical_send(request, deadline, gate=None):
     binding = _ACTIVE.get()
     if binding is None:
@@ -580,6 +617,9 @@ def reserve_physical_send(request, deadline, gate=None):
     scope = _SCOPE.get()
     if scope is None or scope.grant is not None:
         raise _denied("physical send scope missing or already reserved")
+    blocked = _ACTIVE_RESERVATION_BLOCKED.get()
+    if blocked is not None:
+        gate = _ReservationGate(gate, blocked)
     end = min(deadline, scope.deadline) if scope.deadline is not None else deadline
     scope.grant = binding.controller.reserve(binding.lane, request, end, gate, binding.task)
     return scope.grant

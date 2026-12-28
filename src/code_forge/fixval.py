@@ -42,6 +42,7 @@ from code_forge.baseline_guard import (
 from code_forge.mutation_config import DEFAULT_TEST_TIMEOUT
 
 from . import progress
+from .git import git_subprocess_env
 from ._fixval_junit import AddedNames, added_names, red_witness
 from ._fixval_transaction import FixvalTransaction, TransactionError
 from ._mutation_process import child_sigint_options
@@ -829,6 +830,7 @@ def _is_tracked(root: str, path: str) -> bool:
             capture_output=True,
             timeout=30,
             check=False,
+            env=git_subprocess_env(keep_index=True),
         )
     except (OSError, subprocess.SubprocessError):
         return False

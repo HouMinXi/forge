@@ -32,6 +32,7 @@ from ._gate_pytest import (
     run_captured_pytest,
 )
 from .exit_codes import EXIT_FAIL, EXIT_PASS
+from .git import git_subprocess_env
 from .review_policy import validate_review_policy
 
 
@@ -367,8 +368,6 @@ _LINK_MODES = {"120000": "a symlink", "160000": "a submodule"}
 
 
 def _git_out(source_root, *args) -> subprocess.CompletedProcess:
-    from .git import _git_subprocess_env
-
     try:
         return subprocess.run(
             ["git", *args],
@@ -379,7 +378,7 @@ def _git_out(source_root, *args) -> subprocess.CompletedProcess:
             errors="surrogateescape",
             timeout=10,
             check=False,
-            env=_git_subprocess_env(keep_index=True),
+            env=git_subprocess_env(keep_index=True),
         )
     except (OSError, subprocess.TimeoutExpired) as exc:
         raise UntrustedGateConfigError(f"cannot inspect .code-forge/gate.yaml with git: {exc}") from exc
@@ -1575,15 +1574,22 @@ def run_gate_check(
     # Get staged files via git diff --cached --name-only -z. NUL-separated output
     # is never quoted, so names with non-ASCII or control characters stay literal.
     try:
-        from .git import _git_subprocess_env
-
         result = subprocess.run(
-            ["git", "diff", "--cached", "--no-relative", "--name-only", "-z"],
+            [
+                "git",
+                "diff",
+                "--cached",
+                "--no-relative",
+                "--no-ext-diff",
+                "--no-textconv",
+                "--name-only",
+                "-z",
+            ],
             capture_output=True,
             check=False,
             cwd=str(cwd),
             timeout=5,
-            env=_git_subprocess_env(keep_index=True),
+            env=git_subprocess_env(keep_index=True),
         )
         if result.returncode != 0:
             err = result.stderr.decode("utf-8", errors="replace").strip()
@@ -1805,8 +1811,6 @@ def _baseline_pack_files(source_root, base_sha: str, name: str) -> dict[str, byt
             )
     if pack not in modes:
         return None
-    from .git import _git_subprocess_env
-
     files = {}
     for fname in _PACK_FILES:
         path = f"{pack}/{fname}"
@@ -1819,7 +1823,7 @@ def _baseline_pack_files(source_root, base_sha: str, name: str) -> dict[str, byt
                 capture_output=True,
                 timeout=10,
                 check=False,
-                env=_git_subprocess_env(),
+                env=git_subprocess_env(),
             )
         except subprocess.TimeoutExpired as exc:
             # #177: a reported refusal (infra error), not a crash of the round.

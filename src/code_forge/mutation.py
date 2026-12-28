@@ -52,6 +52,7 @@ from ._mutation_process import (
 from ._mutation_workspace import MutationWorkspace, MutationWorkspaceError, OrphanMutationContainerError
 from .disposition import Disposition
 from .errors import BaselineResolutionError
+from .git import git_subprocess_env
 from .mutation_config import DEFAULT_MUTATION_TIMEOUT, DEFAULT_TEST_TIMEOUT, validate_mutation_timeout
 from .state import StateFinding
 
@@ -1296,6 +1297,7 @@ def _guard_head(root: Path) -> str:
         errors="strict",
         check=False,
         timeout=15,
+        env=git_subprocess_env(),
     )
     if result.returncode != 0:
         raise ValueError("mutation source guard cannot resolve HEAD")
@@ -1318,6 +1320,7 @@ def _guard_diff(root: Path, base_sha: str, paths: tuple[str, ...], selection: st
         errors="strict",
         check=False,
         timeout=15,
+        env=git_subprocess_env(keep_index=True),
     )
     if result.returncode != 0:
         raise ValueError("mutation source guard cannot repeat reviewed diff")
@@ -1765,6 +1768,7 @@ def _without_deleted_sources(py_files: list[str], cwd: Path) -> list[str]:
                 "--",
             ],
             cwd=str(cwd),
+            env=git_subprocess_env(keep_index=True),
             capture_output=True,
             text=True,
             encoding="utf-8",

@@ -26,6 +26,22 @@ from .gate_check import (
     load_gate_config,
 )
 from .review_policy import InvalidReviewPolicy, review_policy_from_config, validate_review_policy
+from .git import git_subprocess_env
+
+
+def _hook_git_env() -> dict[str, str]:
+    """Ignore inherited Git configuration injection for hook path resolution.
+
+    Drops GIT_CONFIG_COUNT, GIT_CONFIG_PARAMETERS, GIT_CONFIG_KEY_* and
+    GIT_CONFIG_VALUE_*. GIT_CONFIG_GLOBAL and GIT_CONFIG_NOSYSTEM stay: they
+    isolate configuration rather than inject entries.
+    """
+    return {
+        key: value
+        for key, value in git_subprocess_env().items()
+        if key not in {"GIT_CONFIG_COUNT", "GIT_CONFIG_PARAMETERS"}
+        and not key.startswith(("GIT_CONFIG_KEY_", "GIT_CONFIG_VALUE_"))
+    }
 
 
 def resolve_hooks_dir(
@@ -54,6 +70,7 @@ def resolve_hooks_dir(
             check=True,
             timeout=5,
             cwd=str(cwd),
+            env=_hook_git_env(),
         )
         hooks_path = result.stdout.strip()
     except subprocess.CalledProcessError as e:
@@ -75,6 +92,7 @@ def resolve_hooks_dir(
                 check=True,
                 timeout=5,
                 cwd=str(cwd),
+                env=_hook_git_env(),
             )
             repo_root = Path(root_result.stdout.strip())
             hooks_path_obj = repo_root / hooks_path_obj
@@ -107,6 +125,7 @@ def check_hooks_path_override(
             check=False,
             timeout=5,
             cwd=str(cwd),
+            env=_hook_git_env(),
         )
         # returncode 1 means "not set", which is normal
         if result.returncode == 0:
@@ -732,13 +751,17 @@ class HookConfig(NamedTuple):
 
 
 class HookInputs(NamedTuple):
-    """Complete installation inputs for hook generation."""
+    """Public four-field installation inputs for hook generation.
+
+    Kept as a stable tuple for existing callers. review_policy is read
+    separately through collect_hook_config so this public shape stays
+    compatible.
+    """
 
     forge_invocation: str
     presubmit_entries: list[dict] | None
     non_ascii_mode: str
     planning_leak_guard: bool
-    review_policy: str
 
 
 def collect_hook_config(cwd: Path) -> HookConfig:
@@ -762,12 +785,21 @@ def collect_hook_config(cwd: Path) -> HookConfig:
 def collect_hook_inputs(cwd: Path) -> HookInputs:
     """Read configuration and then resolve the installation's invocation.
 
-    Returns the complete hook inputs for every legal review policy. Callers
-    that only need the configuration can use ``collect_hook_config`` so the
-    executable probe is not run.
+    This public four-field compatibility entry only supports the default
+    forge policy. Use run_install_hooks for policy-aware installation.
     """
     config = collect_hook_config(cwd)
-    return HookInputs(resolve_forge_path(), *config)
+    if config.review_policy != "forge":
+        raise ValueError(
+            "collect_hook_inputs only supports the default forge review_policy; "
+            "use run_install_hooks for policy-aware hook installation"
+        )
+    return HookInputs(
+        forge_invocation=resolve_forge_path(),
+        presubmit_entries=config.presubmit_entries,
+        non_ascii_mode=config.non_ascii_mode,
+        planning_leak_guard=config.planning_leak_guard,
+    )
 
 
 def ensure_claude_worktree_hook(cwd: Path) -> None:
@@ -952,7 +984,8 @@ def run_install_hooks(
         # Step d: resolve code-forge path, gate.yaml presubmit/non_ascii/review
         # policy config, and forge-repo detection
         try:
-            hook_inputs = collect_hook_inputs(cwd)
+            config = collect_hook_config(cwd)
+            forge_invocation = resolve_forge_path()
         except ValueError as e:
             # Malformed gate config: fail-closed. Silently proceeding would
             # generate a hook that omits configured linters or policy.
@@ -982,8 +1015,6 @@ def run_install_hooks(
                     file=stderr,
                 )
             return EXIT_FAIL
-        config = hook_inputs
-        forge_invocation = hook_inputs.forge_invocation
         non_ascii_mode = config.non_ascii_mode
         if config.review_policy != "forge":
             if not quiet:

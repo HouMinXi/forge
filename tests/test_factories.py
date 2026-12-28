@@ -1264,6 +1264,53 @@ class TestParallelL1:
             _CONCURRENT_GROUP_DISPATCH.reset(token)
         assert peer_done.is_set()
 
+    @pytest.mark.parametrize("error_type", [RuntimeError, KeyboardInterrupt])
+    def test_grouped_concurrent_thread_start_failure(self, error_type):
+        """A pass thread that cannot start is reported without leaking peers."""
+        import threading
+        from unittest.mock import MagicMock, patch
+
+        from code_forge.factories import _CONCURRENT_GROUP_DISPATCH, build_l1_provider
+
+        def mock_invoke(prompt, **kw):
+            return _stub_llm_response([], self._EXCERPTS)
+
+        resolved = _make_resolved_with_diff(_TWO_FILE_DIFF)
+        breaker = MagicMock()
+        original_start = threading.Thread.start
+        calls = {"n": 0}
+
+        def start(thread):
+            calls["n"] += 1
+            if calls["n"] == 2:
+                raise error_type("cannot start thread")
+            return original_start(thread)
+
+        token = _CONCURRENT_GROUP_DISPATCH.set(True)
+        try:
+            with (
+                patch("code_forge.llm_invoke.llm_invoke", side_effect=mock_invoke),
+                patch("code_forge.factories.threading.Thread.start", start),
+            ):
+                provider = build_l1_provider(
+                    "auto", resolved, backend=self._api_backend(), breaker=breaker
+                )
+                if error_type is KeyboardInterrupt:
+                    with pytest.raises(KeyboardInterrupt):
+                        provider()
+                else:
+                    findings, _, _, _ = provider()
+        finally:
+            _CONCURRENT_GROUP_DISPATCH.reset(token)
+        if error_type is RuntimeError:
+            infra = [f for f in findings if f.source == "INFRA"]
+            assert len(infra) == 1
+            assert "RuntimeError" in infra[0].description
+            assert calls["n"] == 3
+        else:
+            assert calls["n"] == 2
+        assert not [t for t in threading.enumerate() if t.name.startswith("forge-c1-pass")]
+
     def test_unexpected_exception_isolation_cli(self):
         """Serial CLI path: one pass crashing leaves the other passes."""
         from unittest.mock import MagicMock, patch
