@@ -1,0 +1,23 @@
+entries:
+- axis_tags:
+  - RUNTIME
+  diff_file: diffs/astropy__astropy-13033-bug.diff
+  expected_findings:
+  - description: 'TimeSeries: misleading exception when required column check fails.'
+    file: astropy/timeseries/core.py
+    line_range:
+    - 55
+    - 60
+  - description: 'TimeSeries: misleading exception when required column check fails.'
+    file: astropy/timeseries/core.py
+    line_range:
+    - 76
+    - 84
+  expected_verdict: HOLD
+  name: astropy__astropy-13033-bug
+- asserts_no_findings: true
+  axis_tags:
+  - RUNTIME
+  diff_file: diffs/astropy__astropy-13033-clean.diff
+  expected_verdict: PASS
+  name: astropy__astropy-13033-clean

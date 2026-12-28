@@ -1,0 +1,2 @@
+{"backend":"qwen-27b-dflash","caught":1,"depth":1,"engine":"real","entry_id":"astropy__astropy-13033-bug","finding_fps":1.0,"finding_hits":1.0,"finding_misses":1.0,"runs":1,"verdict":"HOLD","wall_s":33.136}
+{"backend":"qwen-27b-dflash","caught":1,"depth":1,"engine":"real","entry_id":"astropy__astropy-13033-clean","finding_fps":1.0,"finding_hits":0.0,"finding_misses":0.0,"runs":1,"verdict":"HOLD","wall_s":34.934}

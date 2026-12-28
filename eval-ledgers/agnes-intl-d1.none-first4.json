@@ -1,0 +1,43 @@
+{
+  "ledger": "/home/houminxi/code/forge/eval-ledgers/agnes-intl-d1.jsonl",
+  "backend": "agnes-intl",
+  "effort": "none",
+  "model_member": "agnes/agnes-3.0-flash-none",
+  "user_ruling": "first 4 rows count as flash-tier no-thinking scores",
+  "do_not_rewrite_jsonl": true,
+  "rows": [
+    {
+      "entry_id": "astropy__astropy-13033-bug",
+      "verdict": "HOLD",
+      "wall_s": 1406.461,
+      "finding_hits": 0.0,
+      "finding_misses": 2.0,
+      "finding_fps": 4.0
+    },
+    {
+      "entry_id": "astropy__astropy-13033-clean",
+      "verdict": "HOLD",
+      "wall_s": 1408.986,
+      "finding_hits": 0.0,
+      "finding_misses": 0.0,
+      "finding_fps": 4.0
+    },
+    {
+      "entry_id": "astropy__astropy-14096-bug",
+      "verdict": "HOLD",
+      "wall_s": 1409.032,
+      "finding_hits": 0.0,
+      "finding_misses": 1.0,
+      "finding_fps": 4.0
+    },
+    {
+      "entry_id": "astropy__astropy-14096-clean",
+      "verdict": "HOLD",
+      "wall_s": 1409.0,
+      "finding_hits": 0.0,
+      "finding_misses": 0.0,
+      "finding_fps": 4.0
+    }
+  ],
+  "caveat": "Four walls pin 1406-1409s with identical fps=4 hits=0. Count as none-tier verdicts per user; do not treat wall as typical none latency. Combo was CN none then intl none across this window."
+}

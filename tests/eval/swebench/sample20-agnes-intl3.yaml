@@ -1,0 +1,249 @@
+entries:
+- axis_tags:
+  - RUNTIME
+  diff_file: diffs/astropy__astropy-13033-bug.diff
+  expected_findings:
+  - description: 'TimeSeries: misleading exception when required column check fails.'
+    file: astropy/timeseries/core.py
+    line_range:
+    - 55
+    - 60
+  - description: 'TimeSeries: misleading exception when required column check fails.'
+    file: astropy/timeseries/core.py
+    line_range:
+    - 76
+    - 84
+  expected_verdict: HOLD
+  name: astropy__astropy-13033-bug
+- asserts_no_findings: true
+  axis_tags:
+  - RUNTIME
+  diff_file: diffs/astropy__astropy-13033-clean.diff
+  expected_verdict: PASS
+  name: astropy__astropy-13033-clean
+- axis_tags:
+  - RUNTIME
+  diff_file: diffs/django__django-14373-bug.diff
+  expected_findings:
+  - description: DateFormat.Y() is not zero-padded.
+    file: django/utils/dateformat.py
+    line_range:
+    - 313
+    - 320
+  expected_verdict: HOLD
+  name: django__django-14373-bug
+- asserts_no_findings: true
+  axis_tags:
+  - RUNTIME
+  diff_file: diffs/django__django-14373-clean.diff
+  expected_verdict: PASS
+  name: django__django-14373-clean
+- axis_tags:
+  - RUNTIME
+  diff_file: diffs/matplotlib__matplotlib-21568-bug.diff
+  expected_findings:
+  - description: '[Bug]: Datetime axis with usetex is unclear'
+    file: lib/matplotlib/dates.py
+    line_range:
+    - 595
+    - 602
+  expected_verdict: HOLD
+  name: matplotlib__matplotlib-21568-bug
+- asserts_no_findings: true
+  axis_tags:
+  - RUNTIME
+  diff_file: diffs/matplotlib__matplotlib-21568-clean.diff
+  expected_verdict: PASS
+  name: matplotlib__matplotlib-21568-clean
+- axis_tags:
+  - RUNTIME
+  diff_file: diffs/pydata__xarray-4687-bug.diff
+  expected_findings:
+  - description: xr.where not preserving attributes
+    file: xarray/core/computation.py
+    line_range:
+    - 1727
+    - 1733
+  - description: xr.where not preserving attributes
+    file: xarray/core/computation.py
+    line_range:
+    - 1743
+    - 1748
+  - description: xr.where not preserving attributes
+    file: xarray/core/computation.py
+    line_range:
+    - 1808
+    - 1813
+  - description: xr.where not preserving attributes
+    file: xarray/core/computation.py
+    line_range:
+    - 1817
+    - 1822
+  expected_verdict: HOLD
+  name: pydata__xarray-4687-bug
+- asserts_no_findings: true
+  axis_tags:
+  - RUNTIME
+  diff_file: diffs/pydata__xarray-4687-clean.diff
+  expected_verdict: PASS
+  name: pydata__xarray-4687-clean
+- axis_tags:
+  - RUNTIME
+  diff_file: diffs/pytest-dev__pytest-10051-bug.diff
+  expected_findings:
+  - description: caplog.get_records and caplog.clear conflict
+    file: src/_pytest/logging.py
+    line_range:
+    - 40
+    - 46
+  - description: caplog.get_records and caplog.clear conflict
+    file: src/_pytest/logging.py
+    line_range:
+    - 345
+    - 350
+  - description: caplog.get_records and caplog.clear conflict
+    file: src/_pytest/logging.py
+    line_range:
+    - 440
+    - 446
+  expected_verdict: HOLD
+  name: pytest-dev__pytest-10051-bug
+- asserts_no_findings: true
+  axis_tags:
+  - RUNTIME
+  diff_file: diffs/pytest-dev__pytest-10051-clean.diff
+  expected_verdict: PASS
+  name: pytest-dev__pytest-10051-clean
+- axis_tags:
+  - RUNTIME
+  diff_file: diffs/scikit-learn__scikit-learn-12973-bug.diff
+  expected_findings:
+  - description: 'LassoLarsIC: unintuitive copy_X behaviour'
+    file: sklearn/linear_model/least_angle.py
+    line_range:
+    - 1479
+    - 1485
+  - description: 'LassoLarsIC: unintuitive copy_X behaviour'
+    file: sklearn/linear_model/least_angle.py
+    line_range:
+    - 1490
+    - 1496
+  - description: 'LassoLarsIC: unintuitive copy_X behaviour'
+    file: sklearn/linear_model/least_angle.py
+    line_range:
+    - 1498
+    - 1507
+  expected_verdict: HOLD
+  name: scikit-learn__scikit-learn-12973-bug
+- asserts_no_findings: true
+  axis_tags:
+  - RUNTIME
+  diff_file: diffs/scikit-learn__scikit-learn-12973-clean.diff
+  expected_verdict: PASS
+  name: scikit-learn__scikit-learn-12973-clean
+- axis_tags:
+  - RUNTIME
+  diff_file: diffs/sphinx-doc__sphinx-8638-bug.diff
+  expected_findings:
+  - description: Instance variables link to other variables of the same name in the
+      project
+    file: sphinx/domains/python.py
+    line_range:
+    - 354
+    - 360
+  expected_verdict: HOLD
+  name: sphinx-doc__sphinx-8638-bug
+- asserts_no_findings: true
+  axis_tags:
+  - RUNTIME
+  diff_file: diffs/sphinx-doc__sphinx-8638-clean.diff
+  expected_verdict: PASS
+  name: sphinx-doc__sphinx-8638-clean
+- axis_tags:
+  - RUNTIME
+  diff_file: diffs/sympy__sympy-20154-bug.diff
+  expected_findings:
+  - description: partitions() reusing the output dictionaries
+    file: sympy/utilities/iterables.py
+    line_range:
+    - 1738
+    - 1758
+  - description: partitions() reusing the output dictionaries
+    file: sympy/utilities/iterables.py
+    line_range:
+    - 1802
+    - 1810
+  - description: partitions() reusing the output dictionaries
+    file: sympy/utilities/iterables.py
+    line_range:
+    - 1842
+    - 1850
+  expected_verdict: HOLD
+  name: sympy__sympy-20154-bug
+- asserts_no_findings: true
+  axis_tags:
+  - RUNTIME
+  diff_file: diffs/sympy__sympy-20154-clean.diff
+  expected_verdict: PASS
+  name: sympy__sympy-20154-clean
+- axis_tags:
+  - RUNTIME
+  diff_file: diffs/psf__requests-1724-bug.diff
+  expected_findings:
+  - description: Unicode method names cause UnicodeDecodeError for some requests in
+      Python 2.7.2
+    file: requests/sessions.py
+    line_range:
+    - 12
+    - 18
+  - description: Unicode method names cause UnicodeDecodeError for some requests in
+      Python 2.7.2
+    file: requests/sessions.py
+    line_range:
+    - 309
+    - 314
+  expected_verdict: HOLD
+  name: psf__requests-1724-bug
+- asserts_no_findings: true
+  axis_tags:
+  - RUNTIME
+  diff_file: diffs/psf__requests-1724-clean.diff
+  expected_verdict: PASS
+  name: psf__requests-1724-clean
+- axis_tags:
+  - RUNTIME
+  diff_file: diffs/pylint-dev__pylint-4661-bug.diff
+  expected_findings:
+  - description: Make pylint XDG Base Directory Specification compliant
+    file: pylint/config/__init__.py
+    line_range:
+    - 36
+    - 41
+  - description: Make pylint XDG Base Directory Specification compliant
+    file: pylint/config/__init__.py
+    line_range:
+    - 63
+    - 69
+  - description: Make pylint XDG Base Directory Specification compliant
+    file: setup.cfg
+    line_range:
+    - 42
+    - 47
+  - description: Make pylint XDG Base Directory Specification compliant
+    file: setup.cfg
+    line_range:
+    - 74
+    - 80
+  - description: Make pylint XDG Base Directory Specification compliant
+    file: setup.cfg
+    line_range:
+    - 82
+    - 87
+  expected_verdict: HOLD
+  name: pylint-dev__pylint-4661-bug
+- asserts_no_findings: true
+  axis_tags:
+  - RUNTIME
+  diff_file: diffs/pylint-dev__pylint-4661-clean.diff
+  expected_verdict: PASS
+  name: pylint-dev__pylint-4661-clean

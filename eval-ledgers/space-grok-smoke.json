@@ -1,0 +1,85 @@
+{
+  "total": 2,
+  "caught": 0,
+  "missed": 1,
+  "correct_pass": 0,
+  "false_positive": 1,
+  "skipped": 0,
+  "advisory_caught": 0,
+  "advisory_missed": 0,
+  "findings_expected": 2,
+  "findings_hit": 0.0,
+  "findings_misses": 2.0,
+  "findings_fp": 1.0,
+  "precision": 0.0,
+  "recall": 0.0,
+  "f1": null,
+  "signal_to_noise": 0.0,
+  "findings_skipped_entries": 0,
+  "aggregation": "mean-of-n",
+  "results": [
+    {
+      "entry": {
+        "name": "astropy__astropy-13033-bug",
+        "diff_file": "diffs/astropy__astropy-13033-bug.diff",
+        "expected_verdict": "HOLD",
+        "axis_tags": [
+          "RUNTIME"
+        ],
+        "expected_advisory": [],
+        "expected_findings": [
+          {
+            "file": "astropy/timeseries/core.py",
+            "description": "TimeSeries: misleading exception when required column check fails.",
+            "line_range": [
+              55,
+              60
+            ]
+          },
+          {
+            "file": "astropy/timeseries/core.py",
+            "description": "TimeSeries: misleading exception when required column check fails.",
+            "line_range": [
+              76,
+              84
+            ]
+          }
+        ]
+      },
+      "actual_verdict": "PASS",
+      "runs": 1,
+      "caught_count": 0,
+      "skipped_reason": "",
+      "advisory_caught_count": 0,
+      "finding_hits": 0.0,
+      "finding_misses": 2.0,
+      "finding_fps": 0.0,
+      "finding_hits_se": 0.0,
+      "finding_fps_se": 0.0,
+      "finding_runs": 1
+    },
+    {
+      "entry": {
+        "name": "astropy__astropy-13033-clean",
+        "diff_file": "diffs/astropy__astropy-13033-clean.diff",
+        "expected_verdict": "PASS",
+        "axis_tags": [
+          "RUNTIME"
+        ],
+        "expected_advisory": [],
+        "expected_findings": []
+      },
+      "actual_verdict": "HOLD",
+      "runs": 1,
+      "caught_count": 1,
+      "skipped_reason": "",
+      "advisory_caught_count": 0,
+      "finding_hits": 0.0,
+      "finding_misses": 0.0,
+      "finding_fps": 1.0,
+      "finding_hits_se": 0.0,
+      "finding_fps_se": 0.0,
+      "finding_runs": 1
+    }
+  ]
+}

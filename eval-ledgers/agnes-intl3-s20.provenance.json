@@ -1,0 +1,57 @@
+{
+  "n": 20,
+  "dropped_repo": "mwaskom__seaborn",
+  "seed": "20260830",
+  "pairs": [
+    {
+      "repo": "astropy__astropy",
+      "instance": "astropy__astropy-13033",
+      "why": "resume-from-smoke"
+    },
+    {
+      "repo": "django__django",
+      "instance": "django__django-14373",
+      "why": "sha256(20260830:repo) mod n"
+    },
+    {
+      "repo": "matplotlib__matplotlib",
+      "instance": "matplotlib__matplotlib-21568",
+      "why": "sha256(20260830:repo) mod n"
+    },
+    {
+      "repo": "pydata__xarray",
+      "instance": "pydata__xarray-4687",
+      "why": "sha256(20260830:repo) mod n"
+    },
+    {
+      "repo": "pytest-dev__pytest",
+      "instance": "pytest-dev__pytest-10051",
+      "why": "sha256(20260830:repo) mod n"
+    },
+    {
+      "repo": "scikit-learn__scikit-learn",
+      "instance": "scikit-learn__scikit-learn-12973",
+      "why": "sha256(20260830:repo) mod n"
+    },
+    {
+      "repo": "sphinx-doc__sphinx",
+      "instance": "sphinx-doc__sphinx-8638",
+      "why": "sha256(20260830:repo) mod n"
+    },
+    {
+      "repo": "sympy__sympy",
+      "instance": "sympy__sympy-20154",
+      "why": "sha256(20260830:repo) mod n"
+    },
+    {
+      "repo": "psf__requests",
+      "instance": "psf__requests-1724",
+      "why": "sha256(20260830:repo) mod n"
+    },
+    {
+      "repo": "pylint-dev__pylint",
+      "instance": "pylint-dev__pylint-4661",
+      "why": "sha256(20260830:repo) mod n"
+    }
+  ]
+}
