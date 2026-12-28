@@ -220,8 +220,11 @@ def test_deletion_query_retains_uncertain_sources_with_owned_executor(tmp_path, 
             "HEAD",
             "--",
         ]
+        from code_forge.git import git_subprocess_env
+
         assert kwargs == dict(
             cwd=str(tmp_path),
+            env=git_subprocess_env(keep_index=True),
             capture_output=True,
             text=True,
             encoding="utf-8",
