@@ -73,6 +73,8 @@ def resolve_ledger_root(cwd: Path) -> Path:
     git execution failure, or OS error), falls back to returning cwd unchanged.
     """
     try:
+        from .git import git_subprocess_env
+
         res = subprocess.run(
             ["git", "rev-parse", "--path-format=absolute", "--git-common-dir"],
             cwd=str(cwd),
@@ -81,6 +83,7 @@ def resolve_ledger_root(cwd: Path) -> Path:
             encoding="utf-8",
             errors="replace",
             check=False,
+            env=git_subprocess_env(),
         )
         if res.returncode == 0:
             out = res.stdout.strip()

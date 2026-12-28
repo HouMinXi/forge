@@ -15,6 +15,8 @@ Tests exercise the FIXVAL gate through StateMachine to verify:
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
+import pytest
+
 from code_forge.advisory import AdvisoryFinding
 from code_forge.autofix import FixOutcome, StubAutoFixer
 from code_forge.baseline import ResolvedReview
@@ -470,3 +472,84 @@ class TestEvalFixvalScoresBugP1201:
         )
         # Should not raise or process (no FIXVAL tag)
         hook.post_review(entry, result)
+
+
+class TestFixvalGateConfigFailClosed:
+    @pytest.mark.parametrize(
+        "gate_text",
+        [
+            "test: [unclosed\n",
+            "test:\n  command: 5\n",
+            "test:\n  timeout_seconds: 5\n",
+        ],
+        ids=["invalid-yaml", "bad-command", "missing-command"],
+    )
+    def test_invalid_gate_config_fails_closed(self, tmp_path, gate_text):
+        from code_forge.errors import UnreadableGateError
+
+        machine = _make_machine(tmp_path)
+        (tmp_path / ".code-forge" / "gate.yaml").write_text(gate_text, encoding="utf-8")
+        with (
+            patch(
+                "code_forge.fixval.classify_fixval_candidate",
+                return_value=FixvalCandidate(
+                    test_files=["tests/test_foo.py"],
+                    non_test_files=["src/foo.py"],
+                ),
+            ),
+            patch(
+                "code_forge.fixval.run_fixval",
+                side_effect=AssertionError("invalid gate config must not run FIXVAL"),
+            ),
+        ):
+            if gate_text.startswith("test: [unclosed"):
+                # Invalid YAML propagates from the required-cycles gate reader
+                # before FIXVAL can run; no PASS state is persisted.
+                from code_forge.state import load_state
+
+                with pytest.raises(UnreadableGateError):
+                    machine.run()
+                state_path = tmp_path / ".code-forge" / "state.json"
+                if state_path.exists():
+                    stored = load_state(state_path)
+                    assert stored is None or (
+                        stored.verdict is not Verdict.PASS and not stored.converged
+                    )
+                return
+            verdict = machine.run()
+        assert verdict == Verdict.FAIL
+        assert machine._state.converged is False
+        assert any("FIXVAL: gate.yaml configuration invalid" in e for e in machine._state.infra_errors)
+
+    @pytest.mark.parametrize(
+        "gate_text",
+        [None, "rulepacks: []\n"],
+        ids=["missing-gate", "no-test-section"],
+    )
+    def test_missing_gate_or_test_section_still_passes_with_note(self, tmp_path, gate_text):
+        machine = _make_machine(tmp_path)
+        gate_path = tmp_path / ".code-forge" / "gate.yaml"
+        if gate_text is None:
+            gate_path.unlink()
+        else:
+            gate_path.write_text(gate_text, encoding="utf-8")
+        with (
+            patch(
+                "code_forge.fixval.classify_fixval_candidate",
+                return_value=FixvalCandidate(
+                    test_files=["tests/test_foo.py"],
+                    non_test_files=["src/foo.py"],
+                ),
+            ),
+            patch(
+                "code_forge.fixval.run_fixval",
+                side_effect=AssertionError("missing gate must not run FIXVAL"),
+            ),
+        ):
+            verdict = machine.run()
+        assert verdict == Verdict.PASS
+        assert machine._state.converged is True
+        assert any(
+            "FIXVAL: gate.yaml missing or test.command not configured" in e
+            for e in machine._state.infra_errors
+        )

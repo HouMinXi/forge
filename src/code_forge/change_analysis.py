@@ -61,7 +61,14 @@ def _git(repo, args, limit, timeout=30, allowed=(0,)):
         *args,
     ]
     try:
-        with subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL) as proc:
+        from .git import git_subprocess_env
+
+        with subprocess.Popen(
+            command,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            env=git_subprocess_env(),
+        ) as proc:
             timer = threading.Timer(timeout, proc.kill)
             timer.daemon = True
             timer.start()

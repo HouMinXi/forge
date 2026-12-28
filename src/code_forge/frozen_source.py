@@ -89,7 +89,6 @@ class FrozenSource:
         self.cache_bytes = 0
         self.git_calls = 0
         self.blob_reads = 0
-        self.blob_bytes = 0
         if self._git("cat-file", "-t", tree_oid) != b"tree\n":
             raise FrozenSourceError("object is not a tree")
 
@@ -103,10 +102,18 @@ class FrozenSource:
                 for k in ("PATH", "SYSTEMROOT", "LANG", "LC_ALL", "TMPDIR", "TMP", "TEMP")
                 if k in os.environ
             }
-            env.update(GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull, GIT_TERMINAL_PROMPT="0")
         else:
             env = {key: value for key, value in os.environ.items() if not key.startswith("GIT_")}
-        env.update(GIT_NO_REPLACE_OBJECTS="1", GIT_NO_LAZY_FETCH="1", GIT_OPTIONAL_LOCKS="0")
+        env.update(
+            GIT_NO_REPLACE_OBJECTS="1",
+            GIT_NO_LAZY_FETCH="1",
+            GIT_OPTIONAL_LOCKS="0",
+            GIT_CONFIG_NOSYSTEM="1",
+            GIT_CONFIG_GLOBAL=os.devnull,
+            GIT_TERMINAL_PROMPT="0",
+            GIT_ALLOW_PROTOCOL="",
+            LC_ALL="C",
+        )
         self.git_calls += 1
         try:
             result = subprocess.run(
@@ -166,7 +173,6 @@ class FrozenSource:
             raise FrozenSourceError("blob exceeds limit")
         raw = self._git("cat-file", "blob", oid)
         self.blob_reads += 1
-        self.blob_bytes += len(raw)
         if len(raw) != size:
             raise FrozenSourceError("blob size mismatch")
         # Git object hash includes the header and exact bytes.

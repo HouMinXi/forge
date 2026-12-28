@@ -34,6 +34,7 @@ from .state_rows import (  # re-exported: host round-row shape, defined once
     HOST_ROUND_FIELDS as HOST_ROUND_FIELDS,
     _project_product_row as _project_product_row,
     is_host_round as is_host_round,
+    validate_product_row_fingerprints,
 )
 
 SCHEMA_VERSION: int = 1
@@ -107,6 +108,72 @@ def validate_l1_evidence_gaps(gaps: tuple[L1EvidenceGap, ...]) -> None:
     ids = [gap.finding_id for gap in gaps if gap.finding_id is not None]
     if len(set(ids)) != len(ids):
         raise ValueError("duplicate host context-blocked finding identity")
+
+
+HOST_EVIDENCE_GAPS_ABSENT = object()
+
+
+@dataclass(frozen=True, slots=True)
+class HostEvidenceValidation:
+    """Shared result of host evidence gap/marker validation."""
+
+    marker_invalid: bool
+    marker_active: bool
+    gaps_malformed: bool
+    gaps_nonempty: bool
+    gaps_missing_source: bool
+    marker_missing_source: bool
+    gaps_attest_pass: bool
+    marker_attest_pass: bool
+
+
+def validate_host_evidence_record(
+    source_hash: object,
+    gaps: object,
+    marker: object,
+    *,
+    converged: bool = False,
+    verdict: Verdict | None = None,
+) -> HostEvidenceValidation:
+    """Validate persisted host evidence gaps and completeness marker once.
+
+    `gaps` is the persisted gap collection or HOST_EVIDENCE_GAPS_ABSENT when
+    the field is absent. State load/save and raw verify share these rules so
+    source identity and PASS-attestation checks cannot drift.
+    """
+    valid_source = valid_evidence_gap_source(source_hash)
+    gaps_present = gaps is not HOST_EVIDENCE_GAPS_ABSENT
+    gaps_malformed = gaps_present and type(gaps) not in (list, tuple)
+    gaps_nonempty = gaps_present and not gaps_malformed and bool(gaps)
+    gaps_requires_source = gaps_malformed or gaps_nonempty
+    marker_invalid = type(marker) is not bool
+    marker_active = marker_invalid or marker is True
+    attest_pass = converged or verdict is Verdict.PASS
+    return HostEvidenceValidation(
+        marker_invalid=marker_invalid,
+        marker_active=marker_active,
+        gaps_malformed=gaps_malformed,
+        gaps_nonempty=gaps_nonempty,
+        gaps_missing_source=gaps_requires_source and not valid_source,
+        marker_missing_source=marker_active and not valid_source,
+        gaps_attest_pass=gaps_requires_source and attest_pass,
+        marker_attest_pass=marker_active and attest_pass,
+    )
+
+
+def _raise_host_evidence_violations(validation: HostEvidenceValidation) -> None:
+    if validation.gaps_missing_source:
+        raise CorruptedStateError("host evidence gaps lack valid source identity")
+    if validation.gaps_attest_pass:
+        raise CorruptedStateError("unresolved host evidence cannot attest PASS")
+    if validation.marker_invalid:
+        raise CorruptedStateError("invalid host evidence record completeness marker")
+    if validation.marker_missing_source:
+        raise CorruptedStateError("host evidence record lacks valid source identity")
+    if validation.marker_attest_pass:
+        raise CorruptedStateError("incomplete host evidence record cannot attest PASS")
+    if validation.gaps_malformed:
+        raise CorruptedStateError("malformed host evidence gaps")
 
 
 class PassOutcome(str, Enum):
@@ -591,6 +658,10 @@ def validate_round_history(history: list[dict], round_index: int | None = None) 
             continue
         if not HOST_ROUND_FIELDS.issubset(row):
             raise CorruptedStateError("incomplete host round authority")
+        try:
+            validate_product_row_fingerprints(row)
+        except (ValueError, TypeError) as exc:
+            raise CorruptedStateError(str(exc)) from exc
         if "local_contract_sha256" in row:
             contract_sha256 = row["local_contract_sha256"]
             if not isinstance(contract_sha256, str) or not re.fullmatch(
@@ -807,7 +878,10 @@ def product_round_history(history: list[dict], *, before_round: int | None = Non
     for row in history:
         if before_round is not None and row.get("round", -1) >= before_round:
             continue
-        row = _project_product_row(row)
+        try:
+            row = _project_product_row(row)
+        except (ValueError, TypeError) as exc:
+            raise CorruptedStateError("invalid round history row") from exc
         if row is not None:
             projected.append(row)
     return projected
@@ -912,8 +986,10 @@ def load_state_snapshot(path: Path, *, expected_sha256: str | None = None) -> tu
     original = path.read_bytes()
     try:
         data = json.loads(original.decode("utf-8"))
-    except json.JSONDecodeError as e:
+    except (UnicodeDecodeError, json.JSONDecodeError, RecursionError) as e:
         raise CorruptedStateError(f"cannot parse {path}: {e}") from e
+    if not isinstance(data, dict):
+        raise CorruptedStateError(f"state root is not an object (path={path})")
 
     sv = data.get("schema_version")
     if sv != SCHEMA_VERSION:
@@ -925,16 +1001,25 @@ def load_state_snapshot(path: Path, *, expected_sha256: str | None = None) -> tu
     if data.get("source_hash") is not None and not isinstance(data["source_hash"], str):
         raise CorruptedStateError(f"invalid source identity in {path}")
 
+    raw_findings = data.get("findings", [])
+    raw_dispositions = data.get("dispositions", {})
+    if not isinstance(raw_findings, list) or not all(isinstance(f, dict) for f in raw_findings):
+        raise CorruptedStateError(f"invalid findings list in {path}")
+    if not isinstance(raw_dispositions, dict):
+        raise CorruptedStateError(f"invalid dispositions map in {path}")
     try:
-        findings = [_finding_from_dict(f) for f in data.get("findings", [])]
-        dispositions = {k: Disposition(v) for k, v in data.get("dispositions", {}).items()}
-    except (KeyError, ValueError) as e:
+        findings = [_finding_from_dict(f) for f in raw_findings]
+        dispositions = {k: Disposition(v) for k, v in raw_dispositions.items()}
+        expected = {f.id: f.disposition for f in findings}
+    except (KeyError, ValueError, TypeError, AttributeError) as e:
         raise CorruptedStateError(f"invalid finding or disposition in {path}: {e}") from e
 
-    expected = {f.id: f.disposition for f in findings}
     if dispositions != expected:
         raise CorruptedStateError(f"dispositions cache out of sync with findings (path={path})")
 
+    raw_fix_attempts = data.get("fix_attempts", {})
+    if not isinstance(raw_fix_attempts, dict):
+        raise CorruptedStateError(f"invalid fix_attempts map in {path}")
     try:
         state = State(
             schema_version=data["schema_version"],
@@ -944,11 +1029,11 @@ def load_state_snapshot(path: Path, *, expected_sha256: str | None = None) -> tu
             source_hash=data.get("source_hash"),
             findings=findings,
             dispositions=dispositions,
-            fix_attempts=dict(data.get("fix_attempts", {})),
+            fix_attempts=dict(raw_fix_attempts),
             verdict=Verdict(data["verdict"]),
             converged=bool(data["converged"]),
         )
-    except (KeyError, ValueError) as e:
+    except (KeyError, ValueError, TypeError) as e:
         raise CorruptedStateError(f"missing or invalid field in {path}: {e}") from e
 
     # 02-02 additions: backward-compat defaults for pre-02-02 state.json
@@ -961,10 +1046,18 @@ def load_state_snapshot(path: Path, *, expected_sha256: str | None = None) -> tu
     ):
         raise CorruptedStateError(f"invalid round history in {path}")
     state.infra_errors = data.get("infra_errors", [])
+    if not isinstance(state.infra_errors, list):
+        raise CorruptedStateError(f"invalid infra_errors list in {path}")
 
     # 02-04 additions: backward-compat defaults for pre-02-04 state.json.
     state.hold_reason = data.get("hold_reason")
-    state.promoted_fingerprints = set(data.get("promoted_fingerprints", []))
+    raw_promoted = data.get("promoted_fingerprints", [])
+    if not isinstance(raw_promoted, list):
+        raise CorruptedStateError(f"invalid promoted_fingerprints list in {path}")
+    try:
+        state.promoted_fingerprints = set(raw_promoted)
+    except TypeError as e:
+        raise CorruptedStateError(f"invalid promoted_fingerprints list in {path}") from e
 
     # 02-02 additions: backward-compat defaults for pre-02-02 state.json.
     counter = data.get("consecutive_survivor_rounds", 0)
@@ -1018,24 +1111,23 @@ def load_state_snapshot(path: Path, *, expected_sha256: str | None = None) -> tu
             validate_l1_evidence_gaps(state.l1_evidence_gaps)
         except (TypeError, ValueError) as exc:
             raise CorruptedStateError("invalid persisted host evidence gaps") from exc
-        if state.l1_evidence_gaps:
-            if not valid_evidence_gap_source(state.source_hash):
-                raise CorruptedStateError("host evidence gaps lack valid source identity")
-            if state.converged or state.verdict is Verdict.PASS:
-                raise CorruptedStateError("unresolved host evidence cannot attest PASS")
 
     marker = data.get("l1_evidence_record_incomplete", False)
-    if type(marker) is not bool:
-        raise CorruptedStateError("invalid host evidence record completeness marker")
+    _raise_host_evidence_violations(
+        validate_host_evidence_record(
+            state.source_hash,
+            state.l1_evidence_gaps,
+            marker,
+            converged=state.converged,
+            verdict=state.verdict,
+        )
+    )
     state.l1_evidence_record_incomplete = marker
-    if marker:
-        if not valid_evidence_gap_source(state.source_hash):
-            raise CorruptedStateError("host evidence record lacks valid source identity")
-        if state.converged or state.verdict is Verdict.PASS:
-            raise CorruptedStateError("incomplete host evidence record cannot attest PASS")
 
     # 08-02 additions: backward-compat defaults for pre-08-02 state.json.
     cost_data = data.get("cost", {})
+    if not isinstance(cost_data, dict):
+        raise CorruptedStateError(f"invalid cost map in {path}")
     state.cost_total_input = cost_data.get("total_input_tokens", 0)
     state.cost_total_output = cost_data.get("total_output_tokens", 0)
     state.cost_total_cached = cost_data.get("total_cached_tokens", 0)
@@ -1155,11 +1247,17 @@ def save_state(state: State, path: Path, *, capture_sha256: bool = False) -> str
     }
     path.parent.mkdir(parents=True, exist_ok=True, mode=0o755)
     validate_l1_evidence_gaps(state.l1_evidence_gaps)
+    marker = state.l1_evidence_record_incomplete
+    _raise_host_evidence_violations(
+        validate_host_evidence_record(
+            state.source_hash,
+            state.l1_evidence_gaps,
+            marker,
+            converged=state.converged,
+            verdict=state.verdict,
+        )
+    )
     if state.l1_evidence_gaps:
-        if not valid_evidence_gap_source(state.source_hash):
-            raise CorruptedStateError("host evidence gaps lack valid source identity")
-        if state.converged or state.verdict is Verdict.PASS:
-            raise CorruptedStateError("unresolved host evidence cannot attest PASS")
         records = []
         for gap in state.l1_evidence_gaps:
             record = asdict(gap)
@@ -1167,14 +1265,7 @@ def save_state(state: State, path: Path, *, capture_sha256: bool = False) -> str
                 record.pop("finding_id")
             records.append(record)
         data["l1_evidence_gaps"] = records
-    marker = state.l1_evidence_record_incomplete
-    if type(marker) is not bool:
-        raise CorruptedStateError("invalid host evidence record completeness marker")
     if marker:
-        if not valid_evidence_gap_source(state.source_hash):
-            raise CorruptedStateError("host evidence record lacks valid source identity")
-        if state.converged or state.verdict is Verdict.PASS:
-            raise CorruptedStateError("incomplete host evidence record cannot attest PASS")
         data["l1_evidence_record_incomplete"] = True
     if state.earned_clean_window is not None or state._earned_window_present:
         data["earned_clean_window"] = state.earned_clean_window

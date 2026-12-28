@@ -126,12 +126,15 @@ def enumerate_worktree_closure_paths(
     rel_set: set[str] = set()
     try:
         for kinds in (["--cached", "--others"], ["--others", "--ignored"]):
+            from .git import git_subprocess_env
+
             proc = subprocess.run(
                 ["git", "ls-files", "-z", *kinds, "--exclude-standard"],
                 cwd=source_root,
                 capture_output=True,
                 check=False,
                 timeout=30,
+                env=git_subprocess_env(keep_index=True),
             )
             if proc.returncode != 0:
                 return None
@@ -742,7 +745,7 @@ def capture_l2_snapshot_binding(sm: Any) -> dict[str, Any] | None:
 
     try:
         command = mutation_test_command(test_section)
-    except KeyError:
+    except ValueError:
         return None
     if not isinstance(command, list) or not (target_venv := isolated_target_venv(command)):
         return None

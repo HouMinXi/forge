@@ -23,29 +23,46 @@ import threading
 import time
 import urllib.error
 
+from .backend import VALID_OUTCAP_KEYS
+
+
+def mark_review_pre_network(error):
+    """Mark an exception as rejected before any network entry."""
+    error.review_pre_network = True
+    return error
+
+
+def is_review_pre_network(error):
+    return getattr(error, "review_pre_network", False) is True
+
+
+def mark_review_speculation_deferred(error):
+    """Mark an untouched speculative attempt as eligible for one barrier retry."""
+    error.review_speculation_deferred = True
+    return error
+
+
+def is_review_speculation_deferred(error):
+    return getattr(error, "review_speculation_deferred", False) is True
+
 
 def _cancelled():
     from .llm_invoke import InvocationCancelledError
 
-    error = InvocationCancelledError()
-    error.review_pre_network = True
-    return error
+    return mark_review_pre_network(InvocationCancelledError())
 
 
 def _deadline():
     from .llm_invoke import SendDeadlineError
 
-    error = SendDeadlineError()
-    error.review_pre_network = True
-    return error
+    return mark_review_pre_network(SendDeadlineError())
 
 
 def _denied(reason):
     from .llm_invoke import LLMInvokeError
 
     error = LLMInvokeError("review send admission: " + reason, retryable=False, kind="send_budget")
-    error.review_pre_network = True
-    return error
+    return mark_review_pre_network(error)
 
 
 @dataclass(frozen=True)
@@ -71,9 +88,7 @@ class SpeculativeTask:
 
 
 def _deferred():
-    error = _denied("speculative admission deferred until L1 barrier")
-    error.review_speculation_deferred = True
-    return error
+    return mark_review_speculation_deferred(_denied("speculative admission deferred until L1 barrier"))
 
 
 @dataclass(frozen=True)
@@ -128,24 +143,17 @@ def _encoded_cost(request, max_bytes):
     data = request.data
     if request.get_method() != "POST" or type(data) is not bytes or not 0 < len(data) <= max_bytes:
         raise _denied("bounded encoded POST required")
-
-    def unique(pairs):
-        out = {}
-        for key, value in pairs:
-            if key in out:
-                raise ValueError("duplicate key")
-            out[key] = value
-        return out
+    from .llm_invoke import _refuse_duplicate_keys
 
     try:
-        body = json.loads(data, object_pairs_hook=unique)
+        body = json.loads(data, object_pairs_hook=_refuse_duplicate_keys)
     except (ValueError, UnicodeError, RecursionError):
         raise _denied("invalid encoded request") from None
     if type(body) is not dict:
         raise _denied("invalid encoded request")
     if "n" in body and (type(body["n"]) is not int or body["n"] != 1):
         raise _denied("OpenAI n must be omitted or integer 1")
-    caps = [body[key] for key in ("max_tokens", "max_completion_tokens") if key in body]
+    caps = [body[key] for key in sorted(VALID_OUTCAP_KEYS) if key in body]
     if len(caps) != 1 or type(caps[0]) is not int or caps[0] <= 0:
         raise _denied("one explicit positive output cap required")
     return len(data), caps[0], _request_identity(request, data)
@@ -186,6 +194,10 @@ class ReviewSendController:
             self._review_started = True
             self._review_complete = False
 
+    def task_reserved(self, task):
+        with self._condition:
+            return task.reserved > 0
+
     def set_review_remaining(self, count):
         """Conservative physical capacity floor: three passes per unfolded group."""
         if type(count) is not int or count < 0:
@@ -222,8 +234,7 @@ class ReviewSendController:
         self._initial_speculation_deferred = True
         if error is None:
             return _deferred()
-        error.review_speculation_deferred = True
-        return error
+        return mark_review_speculation_deferred(error)
 
     def _can_defer_untouched(self, task, now):
         return (
@@ -241,9 +252,9 @@ class ReviewSendController:
         if task is None or not isinstance(error, SendDeadlineError):
             return
         with self._condition:
-            if getattr(
-                error, "review_speculation_deferred", False
-            ) is not True and self._can_defer_untouched(task, time.monotonic()):
+            if not is_review_speculation_deferred(error) and self._can_defer_untouched(
+                task, time.monotonic()
+            ):
                 self._defer_initial(error)
 
     def can_resubmit_untouched(self, task):
@@ -260,7 +271,7 @@ class ReviewSendController:
             try:
                 gate.check_open()
             except InvocationCancelledError as error:
-                error.review_pre_network = True
+                mark_review_pre_network(error)
                 raise
         now = time.monotonic()
         if min(self.deadline, deadline) <= now:
@@ -293,6 +304,10 @@ class ReviewSendController:
                 while True:
                     self._check(deadline, gate, lane, task)
                     speculative = lane == "falsify" and not self._review_complete
+                    if speculative and task is None:
+                        # Task-less falsification has no deferral lifetime and
+                        # cannot carry the L1 inflight reservation floor.
+                        raise _denied("speculative falsification requires a speculative task")
                     # An untouched early job must not jump the ordinary queue
                     # after the barrier opens. Once an initial speculative
                     # attempt is deferred, stop allocating new early initial
@@ -423,21 +438,34 @@ class _Grant:
             if self.entered or self.closed:
                 raise _denied("grant already consumed")
             owner._check(self.deadline, self.gate, self.lane)
+            left = min(self.deadline, owner.deadline) - time.monotonic()
+            if left <= 0:
+                raise _deadline()
             if self.gate is not None:
                 from .llm_invoke import InvocationCancelledError
 
                 try:
                     self.gate.admit()
                 except InvocationCancelledError as error:
-                    error.review_pre_network = True
+                    mark_review_pre_network(error)
                     raise
-            left = min(self.deadline, owner.deadline) - time.monotonic()
-            if left <= 0:
-                raise _deadline()
+            # Deadline and gate checks precede the gate counter; once admitted,
+            # the local entry count is recorded in the same lock boundary.
             owner._entered[self.lane] += 1
             if self.lane == "falsify" and not owner._review_complete:
                 owner._speculative_entered += 1
             self.entered = True
+            return left
+
+    def check_open(self):
+        owner = self.owner
+        with owner._condition:
+            if not self.entered or self.closed:
+                raise _denied("grant is not open")
+            owner._check(self.deadline, self.gate, self.lane)
+            left = min(self.deadline, owner.deadline) - time.monotonic()
+            if left <= 0:
+                raise _deadline()
             return left
 
     def close(self):
@@ -549,6 +577,39 @@ def set_physical_deadline(deadline):
         scope.deadline = deadline
 
 
+_ACTIVE_RESERVATION_BLOCKED: ContextVar = ContextVar("_ACTIVE_RESERVATION_BLOCKED", default=None)
+
+
+@contextmanager
+def reservation_blocked_check(check):
+    """Recheck a caller-supplied block under the reservation condition lock."""
+    token = _ACTIVE_RESERVATION_BLOCKED.set(check)
+    try:
+        yield
+    finally:
+        _ACTIVE_RESERVATION_BLOCKED.reset(token)
+
+
+class _ReservationGate:
+    """Combine the send gate with a reservation-time block predicate."""
+
+    __slots__ = ("_gate", "_blocked")
+
+    def __init__(self, gate, blocked):
+        self._gate = gate
+        self._blocked = blocked
+
+    def check_open(self):
+        if self._gate is not None:
+            self._gate.check_open()
+        self._blocked()
+
+    def admit(self):
+        if self._gate is not None:
+            return self._gate.admit()
+        return None
+
+
 def reserve_physical_send(request, deadline, gate=None):
     binding = _ACTIVE.get()
     if binding is None:
@@ -556,19 +617,28 @@ def reserve_physical_send(request, deadline, gate=None):
     scope = _SCOPE.get()
     if scope is None or scope.grant is not None:
         raise _denied("physical send scope missing or already reserved")
+    blocked = _ACTIVE_RESERVATION_BLOCKED.get()
+    if blocked is not None:
+        gate = _ReservationGate(gate, blocked)
     end = min(deadline, scope.deadline) if scope.deadline is not None else deadline
     scope.grant = binding.controller.reserve(binding.lane, request, end, gate, binding.task)
     return scope.grant
 
 
-def open_reserved(grant, opener, request):
-    """Enter immediately before the physical boundary; own response cleanup."""
+def enter_reserved(grant, request):
+    """Validate the final encoded request and enter the granted boundary."""
     scope = _SCOPE.get()
     if scope is None or scope.grant is not grant:
         raise _denied("missing reserved physical scope")
     if _request_identity(request, request.data) != grant.identity:
         raise _denied("encoded request changed after reservation")
-    timeout = grant.enter()
+    return grant.enter()
+
+
+def _open_scope(grant, opener, request, timeout):
+    scope = _SCOPE.get()
+    if scope is None or scope.grant is not grant:
+        raise _denied("missing reserved physical scope")
     try:
         result = opener(request, timeout=timeout)
     except urllib.error.HTTPError as error:
@@ -577,3 +647,21 @@ def open_reserved(grant, opener, request):
     else:
         scope.response = result
         return result
+
+
+def open_reserved(grant, opener, request):
+    """Enter immediately before the physical boundary; own response cleanup."""
+    timeout = enter_reserved(grant, request)
+    return _open_scope(grant, opener, request, timeout)
+
+
+def open_entered(grant, opener, request):
+    """Open after the caller already entered the granted boundary.
+
+    Rechecks the grant's deadline/gate under the controller lock so callers
+    cannot skip the final admission check between entering and opening.
+    """
+    timeout = grant.check_open()
+    if _request_identity(request, request.data) != grant.identity:
+        raise _denied("encoded request changed after reservation")
+    return _open_scope(grant, opener, request, timeout)

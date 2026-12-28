@@ -10,7 +10,9 @@ import json
 import os
 import subprocess
 import sys
+import threading
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import pytest
@@ -144,7 +146,10 @@ class TestSixLensCredential:
             data = _credential(tmp_path)
             data[field] = data[field] + "\n"
             _write_credential(tmp_path, data)
-            assert not verify_six_lens(tmp_path).passed
+            result = verify_six_lens(tmp_path)
+            assert not result.passed
+            expected = "full commit hash" if field == "base" else "full tree hash"
+            assert expected in result.reason
         from code_forge.six_lens import _FULL_SHA_RE, _SHA256_RE
 
         assert _FULL_SHA_RE.match("a" * 40 + "\n") is None
@@ -214,12 +219,15 @@ class TestSixLensCredential:
         monkeypatch.setenv("GIT_WORK_TREE", str(external))
         assert verify_six_lens(candidate).passed is True
 
-        (external / "extra.py").write_text("y = 3\n", encoding="utf-8")
-        _git(external, "add", "extra.py")
+        # Stage the candidate's HEAD tree in the external index: its blobs all
+        # exist in the candidate object store, so write-tree succeeds and the
+        # rejection is the stable tree mismatch, not a missing-object accident.
+        (external / "base.py").write_text("x = 1\n", encoding="utf-8")
+        _git(external, "add", "base.py")
         monkeypatch.setenv("GIT_INDEX_FILE", str(external / ".git" / "index"))
         result = verify_six_lens(candidate)
         assert not result.passed
-        assert result.reason == "staged tree unavailable (unmerged index or no index)"
+        assert "tree does not match staged tree" in result.reason
 
     def test_missing_credential_fails(self, tmp_path, monkeypatch):
         from code_forge.six_lens import verify_six_lens
@@ -311,7 +319,14 @@ class TestSixLensCredential:
         else:
             raw = b"\xff\xfe"
         _write_credential(tmp_path, None, raw=raw)
-        assert verify_six_lens(tmp_path).passed is False
+        result = verify_six_lens(tmp_path)
+        assert result.passed is False
+        if mutation in ("nan", "infinity"):
+            assert "illegal JSON number" in result.reason
+        elif mutation == "duplicate-key":
+            assert "duplicate JSON key" in result.reason
+        else:
+            assert "strict JSON" in result.reason
 
     @pytest.mark.parametrize("version", [True, 1.0, 2, "1", None])
     def test_version_must_be_strict_integer_one(self, tmp_path, monkeypatch, version):
@@ -370,7 +385,7 @@ class TestSixLensCredential:
         _write_credential(tmp_path, data)
         assert verify_six_lens(tmp_path).passed is False
 
-    @pytest.mark.parametrize("where", ["top", "lens", "open"], ids=["top", "lens", "open"])
+    @pytest.mark.parametrize("where", ["top", "lens", "open"])
     def test_extra_or_missing_keys_fail(self, tmp_path, monkeypatch, where):
         from code_forge.six_lens import verify_six_lens
 
@@ -385,6 +400,36 @@ class TestSixLensCredential:
         _write_credential(tmp_path, data)
         assert verify_six_lens(tmp_path).passed is False
 
+    def test_open_extra_key_fails(self, tmp_path, monkeypatch):
+        from code_forge.six_lens import verify_six_lens
+
+        _init_repo(tmp_path, monkeypatch)
+        data = _credential(tmp_path)
+        data["lenses"]["L1"]["open"]["P4"] = 0
+        _write_credential(tmp_path, data)
+        result = verify_six_lens(tmp_path)
+        assert result.passed is False
+        assert "open must contain exactly" in result.reason
+
+    @pytest.mark.parametrize("field", ["reviewer", "report"])
+    def test_blank_reviewer_or_report_fails(self, tmp_path, monkeypatch, field):
+        from code_forge.six_lens import verify_six_lens
+
+        _init_repo(tmp_path, monkeypatch)
+        data = _credential(tmp_path)
+        data["lenses"]["L1"][field] = "   "
+        _write_credential(tmp_path, data)
+        result = verify_six_lens(tmp_path)
+        assert result.passed is False
+        assert "non-empty" in result.reason
+
+    def test_non_git_directory_fails(self, tmp_path):
+        from code_forge.six_lens import verify_six_lens
+
+        result = verify_six_lens(tmp_path)
+        assert result.passed is False
+        assert "not a git repository" in result.reason
+
     @pytest.mark.parametrize("field", ["base", "tree"], ids=["base", "tree"])
     @pytest.mark.parametrize(
         "value",
@@ -398,7 +443,10 @@ class TestSixLensCredential:
         data = _credential(tmp_path)
         data[field] = value
         _write_credential(tmp_path, data)
-        assert verify_six_lens(tmp_path).passed is False
+        result = verify_six_lens(tmp_path)
+        assert result.passed is False
+        expected = "full commit hash" if field == "base" else "full tree hash"
+        assert expected in result.reason
 
     def test_directory_credential_fails(self, tmp_path, monkeypatch):
         from code_forge.six_lens import verify_six_lens
@@ -491,7 +539,7 @@ class TestSixLensCredential:
         _write_credential(tmp_path, data)
         result = verify_six_lens(tmp_path)
         assert result.passed is False
-        assert "tree" in result.reason
+        assert "unmerged" in result.reason
 
     def test_write_tree_os_error_is_diagnosed(self, tmp_path, monkeypatch):
         from code_forge import six_lens
@@ -578,7 +626,96 @@ class TestSixLensCredential:
         _init_repo(tmp_path, monkeypatch)
         git_dir = Path(_git(tmp_path, "rev-parse", "--absolute-git-dir"))
         os.mkfifo(git_dir / CREDENTIAL_NAME)
-        result = verify_six_lens(tmp_path)
+        result = []
+
+        def run():
+            result.append(verify_six_lens(tmp_path))
+
+        worker = threading.Thread(target=run, daemon=True)
+        worker.start()
+        worker.join(5)
+        assert not worker.is_alive(), "verify_six_lens blocked on a FIFO credential"
+        assert result and result[0].passed is False
+        assert "regular file" in result[0].reason
+
+    def test_credential_open_os_error_is_reported(self, tmp_path, monkeypatch):
+        from code_forge import six_lens
+
+        _init_repo(tmp_path, monkeypatch)
+        _write_credential(tmp_path, _credential(tmp_path))
+        real_open = os.open
+
+        def fail_open(path, flags, *args, **kwargs):
+            if Path(path).name == CREDENTIAL_NAME:
+                raise OSError("denied")
+            return real_open(path, flags, *args, **kwargs)
+
+        monkeypatch.setattr(six_lens.os, "open", fail_open)
+        result = six_lens.verify_six_lens(tmp_path)
+        assert result.passed is False
+        assert "unreadable" in result.reason
+        assert "denied" in result.reason
+
+    def test_credential_open_race_is_rejected(self, tmp_path, monkeypatch):
+        from code_forge import six_lens
+
+        _init_repo(tmp_path, monkeypatch)
+        _write_credential(tmp_path, _credential(tmp_path))
+        other = tmp_path / "other.json"
+        other.write_text("{}", encoding="utf-8")
+        real_open = os.open
+
+        def swapped_open(path, flags, *args, **kwargs):
+            if Path(path).name == CREDENTIAL_NAME:
+                return real_open(other, os.O_RDONLY)
+            return real_open(path, flags, *args, **kwargs)
+
+        monkeypatch.setattr(six_lens.os, "open", swapped_open)
+        result = six_lens.verify_six_lens(tmp_path)
+        assert result.passed is False
+        assert "changed while opening" in result.reason
+
+    def test_credential_fstat_race_is_rejected(self, tmp_path, monkeypatch):
+        from code_forge import six_lens
+
+        _init_repo(tmp_path, monkeypatch)
+        _write_credential(tmp_path, _credential(tmp_path))
+        real_fstat = os.fstat
+
+        def swapped_fstat(fd):
+            info = real_fstat(fd)
+            return SimpleNamespace(
+                st_mode=info.st_mode,
+                st_nlink=info.st_nlink,
+                st_dev=info.st_dev,
+                st_ino=info.st_ino + 1,
+                st_size=info.st_size,
+            )
+
+        monkeypatch.setattr(six_lens.os, "fstat", swapped_fstat)
+        result = six_lens.verify_six_lens(tmp_path)
+        assert result.passed is False
+        assert "changed while opening" in result.reason
+
+    def test_credential_fstat_non_regular_race_is_rejected(self, tmp_path, monkeypatch):
+        from code_forge import six_lens
+
+        _init_repo(tmp_path, monkeypatch)
+        _write_credential(tmp_path, _credential(tmp_path))
+        real_fstat = os.fstat
+
+        def swapped_fstat(fd):
+            info = real_fstat(fd)
+            return SimpleNamespace(
+                st_mode=0o010000,
+                st_nlink=info.st_nlink,
+                st_dev=info.st_dev,
+                st_ino=info.st_ino,
+                st_size=info.st_size,
+            )
+
+        monkeypatch.setattr(six_lens.os, "fstat", swapped_fstat)
+        result = six_lens.verify_six_lens(tmp_path)
         assert result.passed is False
         assert "regular file" in result.reason
 
@@ -609,7 +746,7 @@ class TestVerifySixLensCli:
     def test_working_is_rejected(self, tmp_path, monkeypatch):
         _init_repo(tmp_path, monkeypatch)
         with patch("code_forge.verify.run_verify") as run_verify:
-            code, out, err = _run_verify(monkeypatch, tmp_path, ["--six-lens"])
+            code, _, err = _run_verify(monkeypatch, tmp_path, ["--six-lens"])
         assert code == EXIT_CLI_ERROR
         assert run_verify.called is False
         assert "INDEX" in err
@@ -618,7 +755,7 @@ class TestVerifySixLensCli:
         _init_repo(tmp_path, monkeypatch)
         _write_credential(tmp_path, _credential(tmp_path))
         with patch("code_forge.verify.run_verify") as run_verify:
-            code, out, err = _run_verify(
+            code, _, err = _run_verify(
                 monkeypatch,
                 tmp_path,
                 ["--six-lens", "--head", "INDEX", "--required-cycles", "1"],
@@ -671,6 +808,12 @@ class TestReviewPolicyConfig:
         assert "presubmit" not in stderr.getvalue()
         assert not (tmp_path / ".git" / "hooks" / "pre-commit").exists()
 
+    def test_review_policy_from_config_rejects_invalid_value(self):
+        from code_forge.review_policy import review_policy_from_config
+
+        with pytest.raises(ValueError, match="review_policy"):
+            review_policy_from_config({"review_policy": "bogus"})
+
     def test_collect_hook_inputs_rejects_non_forge_policy(self, tmp_path, monkeypatch):
         from code_forge import install_hooks as hooks
 
@@ -682,6 +825,17 @@ class TestReviewPolicyConfig:
         )
         with pytest.raises(ValueError, match="run_install_hooks"):
             hooks.collect_hook_inputs(tmp_path)
+
+    @pytest.mark.parametrize("policy", ["forge", "six-lens", "either"])
+    def test_collect_hook_config_reports_policy(self, tmp_path, policy):
+        from code_forge import install_hooks as hooks
+
+        gate_dir = tmp_path / ".code-forge"
+        gate_dir.mkdir()
+        (gate_dir / "gate.yaml").write_text(
+            "test:\n  command: [pytest, -q]\nreview_policy: %s\n" % policy, encoding="utf-8"
+        )
+        assert hooks.collect_hook_config(tmp_path).review_policy == policy
 
     def test_install_presubmit_error_keeps_original_message(self, tmp_path, monkeypatch):
         from code_forge.install_hooks import run_install_hooks
@@ -704,8 +858,20 @@ class TestReviewPolicyConfig:
             "mutation_command: [echo, ok]",
             "mutation_timeout_seconds: true",
             "mutation_baseline_timeout_seconds: 0",
+            "mutation_skip_globs: tests/**",
+            "mutation_include_globs: tests/**",
+            "mutation_max_children: 0",
+            "mutation_memory_limit_mb: 0",
         ],
-        ids=["new-command", "existing-timeout", "baseline-timeout"],
+        ids=[
+            "new-command",
+            "existing-timeout",
+            "baseline-timeout",
+            "skip-globs",
+            "include-globs",
+            "max-children",
+            "memory-limit",
+        ],
     )
     def test_install_mutation_config_error_is_not_mislabeled(self, tmp_path, monkeypatch, setting):
         from code_forge.install_hooks import run_install_hooks
@@ -724,20 +890,31 @@ class TestReviewPolicyConfig:
         assert "presubmit config invalid" not in stderr.getvalue()
 
     @pytest.mark.parametrize(
-        "setting",
-        ["timeout_seconds: true", "command: []"],
-        ids=["bad-timeout", "empty-command"],
+        "document",
+        [
+            "test:\n  command: [pytest, -q]\n  timeout_seconds: true\n",
+            "test:\n  command: []\n",
+            "test:\n  command: [pytest, -q]\n  env: []\n",
+            "test:\n  command: [pytest, -q]\n  cwd: []\n",
+            "test:\n  command: [pytest, -q]\n  source_patterns: tests/**\n",
+            "test:\n  command: [pytest, -q]\n  also_copy: scripts/\n",
+        ],
+        ids=[
+            "bad-timeout",
+            "empty-command",
+            "bad-env",
+            "bad-cwd",
+            "bad-source-patterns",
+            "bad-also-copy",
+        ],
     )
-    def test_install_test_timeout_error_is_not_mislabeled(self, tmp_path, monkeypatch, setting):
+    def test_install_test_timeout_error_is_not_mislabeled(self, tmp_path, monkeypatch, document):
         from code_forge.install_hooks import run_install_hooks
 
         _init_repo(tmp_path, monkeypatch)
         gate_dir = tmp_path / ".code-forge"
         gate_dir.mkdir()
-        (gate_dir / "gate.yaml").write_text(
-            "test:\n  command: [pytest, -q]\n  " + setting + "\n",
-            encoding="utf-8",
-        )
+        (gate_dir / "gate.yaml").write_text(document, encoding="utf-8")
         stderr = io.StringIO()
         rc = run_install_hooks(args=None, env={}, cwd=tmp_path, stdout=io.StringIO(), stderr=stderr)
         assert rc == EXIT_FAIL
@@ -1064,7 +1241,7 @@ class TestHookExecutionTrace:
         rc, calls, _ = _run_generated_hook(tmp_path, monkeypatch, "six-lens", 0, 1)
         assert rc == 0
         assert any(c.startswith("verify --six-lens --head INDEX") for c in calls)
-        assert not any(c == "verify --head INDEX" for c in calls)
+        assert not any(c.startswith("verify --head INDEX") for c in calls)
         assert not any(c.startswith("review") for c in calls)
         assert any(c.startswith("mutation-check --head INDEX") for c in calls)
         assert any(c.startswith("gate-check") for c in calls)
@@ -1073,7 +1250,7 @@ class TestHookExecutionTrace:
         rc, calls, _ = _run_generated_hook(tmp_path, monkeypatch, "six-lens", 1, 0)
         assert rc == 1
         assert any(c.startswith("verify --six-lens --head INDEX") for c in calls)
-        assert not any(c == "verify --head INDEX" for c in calls)
+        assert not any(c.startswith("verify --head INDEX") for c in calls)
         assert not any(c.startswith("review") for c in calls)
         assert not any(c.startswith("gate-check") for c in calls)
 
@@ -1081,7 +1258,7 @@ class TestHookExecutionTrace:
         rc, calls, _ = _run_generated_hook(tmp_path, monkeypatch, "either", 0, 0)
         assert rc == 0
         assert any(c.startswith("verify --six-lens --head INDEX") for c in calls)
-        assert not any(c == "verify --head INDEX" for c in calls)
+        assert not any(c.startswith("verify --head INDEX") for c in calls)
         assert not any(c.startswith("review") for c in calls)
         assert any(c.startswith("gate-check") for c in calls)
 
@@ -1089,7 +1266,7 @@ class TestHookExecutionTrace:
         rc, calls, _ = _run_generated_hook(tmp_path, monkeypatch, "either", 1, 0)
         assert rc == 0
         assert any(c.startswith("verify --six-lens --head INDEX") for c in calls)
-        assert any(c == "verify --head INDEX" for c in calls)
+        assert any(c.startswith("verify --head INDEX") for c in calls)
         assert any(c.startswith("review") for c in calls)
         assert any(c.startswith("gate-check") for c in calls)
 
@@ -1097,7 +1274,7 @@ class TestHookExecutionTrace:
         rc, calls, stderr = _run_generated_hook(tmp_path, monkeypatch, "either", 1, 1)
         assert rc == 1
         assert any(c.startswith("verify --six-lens --head INDEX") for c in calls)
-        assert any(c == "verify --head INDEX" for c in calls)
+        assert any(c.startswith("verify --head INDEX") for c in calls)
         assert not any(c.startswith("review") for c in calls)
         assert not any(c.startswith("gate-check") for c in calls)
         assert "six-lens-verify-failed" in stderr
@@ -1116,7 +1293,7 @@ class TestHookExecutionTrace:
         rc, calls, _ = _run_generated_hook(tmp_path, monkeypatch, policy, 0, 1, **kwargs)
         assert rc == 1
         assert any(c.startswith("verify --six-lens --head INDEX") for c in calls)
-        assert not any(c == "verify --head INDEX" for c in calls)
+        assert not any(c.startswith("verify --head INDEX") for c in calls)
         assert not any(c.startswith("review") for c in calls)
         if stage == "mutation":
             assert any(c.startswith("mutation-check --head INDEX") for c in calls)
@@ -1132,7 +1309,7 @@ class TestHookExecutionTrace:
         rc, calls, _ = _run_generated_hook(tmp_path, monkeypatch, "either", 1, 0, review_rc=1)
         assert rc == 1
         assert any(c.startswith("verify --six-lens --head INDEX") for c in calls)
-        assert any(c == "verify --head INDEX" for c in calls)
+        assert any(c.startswith("verify --head INDEX") for c in calls)
         assert any(c.startswith("review") for c in calls)
         assert not any(c.startswith("gate-check") for c in calls)
 
@@ -1148,7 +1325,7 @@ class TestHookExecutionTrace:
         rc, calls, _ = _run_generated_hook(tmp_path, monkeypatch, "either", 1, 0, **kwargs)
         assert rc == 1
         assert any(c.startswith("verify --six-lens --head INDEX") for c in calls)
-        assert any(c == "verify --head INDEX" for c in calls)
+        assert any(c.startswith("verify --head INDEX") for c in calls)
         if stage == "mutation":
             assert any(c.startswith("mutation-check --head INDEX") for c in calls)
             assert not any(c.startswith("review") for c in calls)
@@ -1247,7 +1424,7 @@ class TestHookExecutionTrace:
         )
         assert rc == 0
         assert any(c.startswith("verify --six-lens --head INDEX") for c in calls)
-        assert not any(c == "verify --head INDEX" for c in calls)
+        assert not any(c.startswith("verify --head INDEX") for c in calls)
         assert not any(c.startswith("review") for c in calls)
         assert any(c.startswith("gate-check") for c in calls)
 
@@ -1287,6 +1464,6 @@ class TestHookExecutionTrace:
             },
         )
         assert rc == 1
-        assert any(c == "verify --head INDEX" for c in calls)
+        assert any(c.startswith("verify --head INDEX") for c in calls)
         assert any(c.startswith("review") for c in calls)
         assert not any(c.startswith("gate-check") for c in calls)

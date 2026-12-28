@@ -1,5 +1,7 @@
 """Synthetic continuation accounting, not live billing or full wire retention."""
 
+import time
+from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 import pytest
@@ -752,3 +754,143 @@ def test_syntax_correction_truncation_exits_before_continuation_control_paths(ru
     assert result.observed_usage.known_fields == frozenset(invoke._USAGE_FIELDS)
     assert counts(result.usage) == (18, 7, 3)
     assert all(call.args[1].max_tokens == 100 for call in calls.call_args_list)
+
+
+class _DeadlineAuditHost:
+    strict = False
+
+    def start_send(self, request):
+        raise AssertionError("admission deadline must stop before a host send")
+
+    def warn(self, code):
+        pass
+
+
+def _admitted_limits():
+    from code_forge.review_send_admission import ReviewSendLimits
+
+    return ReviewSendLimits(
+        max_inflight=1,
+        max_sends=4,
+        max_output_tokens=1000,
+        max_request_bytes=100_000,
+        deadline_s=15,
+    )
+
+
+def _audited_admission_backend():
+    return BackendConfig(
+        name="audited-admission",
+        type="api",
+        model="synthetic",
+        format="openai",
+        base_url="https://provider.invalid/v1",
+        api_key_env="CONTINUATION_TEST_KEY",
+        max_tokens=100,
+        output_token_limit=0,
+    )
+
+
+def test_audited_continuation_admission_deadline_keeps_initial_usage(monkeypatch):
+    from code_forge.invocation_send_audit import SendAuditScope
+    from code_forge.review_send_admission import review_send_admission
+
+    monkeypatch.setenv("CONTINUATION_TEST_KEY", "synthetic-not-secret")
+    backend = _audited_admission_backend()
+    original_impl = invoke._invoke_openai_impl
+    prompts = []
+
+    def expire_after_initial(prompt, backend, api_key, timeout_s, **kwargs):
+        prompts.append(prompt)
+        if len(prompts) == 1:
+            controller.deadline = time.monotonic() - 1
+            # Let open_with_redirects enter transport, then expire before
+            # _SendOpener.open's own pre-network deadline check.
+            monkeypatch.setattr(
+                "code_forge.invocation_redirect.time",
+                SimpleNamespace(monotonic=lambda: controller.deadline - 0.001),
+            )
+            raise invoke._TruncatedResponse(
+                "synthetic cut",
+                '{"verdict":',
+                metadata(13, 19, 0),
+                100,
+                kind="truncated",
+                retryable=False,
+            )
+        return original_impl(prompt, backend, api_key, timeout_s, **kwargs)
+
+    monkeypatch.setattr(invoke, "_invoke_openai_impl", expire_after_initial)
+    scope = SendAuditScope(_DeadlineAuditHost())
+    with review_send_admission(_admitted_limits()) as controller:
+        with pytest.raises(invoke.SendDeadlineError) as caught:
+            invoke._invoke_api(
+                "original prompt",
+                backend,
+                10,
+                expected_keys=frozenset({"verdict", "reasoning"}),
+                max_attempts=1,
+                _audit_scope=scope,
+            )
+
+    assert len(prompts) == 2
+    assert caught.value.review_pre_network is True
+    assert counts(caught.value.observed_usage) == (13, 19, 0)
+    assert counts(caught.value.usage) == (13, 19, 0)
+
+
+def test_audited_repair_admission_deadline_keeps_initial_usage(monkeypatch):
+    from code_forge.review_send_admission import review_send_admission
+
+    monkeypatch.setenv("CONTINUATION_TEST_KEY", "synthetic-not-secret")
+    backend = _audited_admission_backend()
+    original_impl = invoke._invoke_openai_impl
+    prompts = []
+
+    def expire_after_initial(prompt, backend, api_key, timeout_s, **kwargs):
+        prompts.append(prompt)
+        if len(prompts) == 1:
+            controller.deadline = time.monotonic() - 1
+            monkeypatch.setattr(
+                "code_forge.invocation_redirect.time",
+                SimpleNamespace(monotonic=lambda: controller.deadline - 0.001),
+            )
+            return (
+                '{"findings":[{"file":"a.py","line_range":[3,5]}]}',
+                metadata(10, 4, 3),
+            )
+        return original_impl(prompt, backend, api_key, timeout_s, **kwargs)
+
+    monkeypatch.setattr(invoke, "_invoke_openai_impl", expire_after_initial)
+    with review_send_admission(_admitted_limits()) as controller:
+        with pytest.raises(invoke.SendDeadlineError) as caught:
+            invoke.llm_invoke(
+                "review a.py",
+                backend,
+                90,
+                max_attempts=1,
+                host_audit=_DeadlineAuditHost(),
+            )
+
+    assert len(prompts) == 2
+    assert caught.value.review_pre_network is True
+    assert counts(caught.value.observed_usage) == (10, 4, 3)
+    assert counts(caught.value.usage) == (10, 4, 3)
+
+
+def test_send_gate_cancel_marks_review_pre_network_only_under_admission():
+    from code_forge.review_send_admission import review_send_admission
+
+    gate = invoke._InvocationSendGate()
+    gate.cancel()
+    token = invoke._ACTIVE_INVOCATION_SEND_GATE.set(gate)
+    try:
+        with pytest.raises(invoke.InvocationCancelledError) as outside:
+            invoke._check_invocation_send_gate()
+        assert outside.value.review_pre_network is False
+        with review_send_admission(_admitted_limits()):
+            with pytest.raises(invoke.InvocationCancelledError) as inside:
+                invoke._check_invocation_send_gate()
+            assert inside.value.review_pre_network is True
+    finally:
+        invoke._ACTIVE_INVOCATION_SEND_GATE.reset(token)

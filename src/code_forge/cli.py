@@ -48,6 +48,7 @@ from .env_resolver import (
     resolve_max_total_rounds,
 )
 from .errors import BaselineResolutionError, CliError, ConventionsConfigError, CoverageConfigError
+from .evidence_receipt_audit import DEFAULT_TIMEOUT_MS
 from .exit_codes import (
     EXIT_BUSY,
     EXIT_CLI_ERROR,
@@ -66,7 +67,7 @@ from .factories import (
     build_revert_fn,
 )
 from .falsify import MAX_FALSIFY_TIMEOUT_S, validate_falsify_timeout_seconds
-from .git import is_git_repo, machine_diff_command
+from .git import git_subprocess_env, is_git_repo, machine_diff_command
 from .hold import HoldAborted, run_hold_ui
 from .local_assertion_report import (
     clear_local_assertion_report,
@@ -1601,7 +1602,10 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     evidence_audit_parser.add_argument("--packet", required=True, type=Path)
     evidence_audit_parser.add_argument(
-        "--timeout-ms", type=int, default=10000, help="maximum offline inspection time in milliseconds"
+        "--timeout-ms",
+        type=int,
+        default=DEFAULT_TIMEOUT_MS,
+        help="maximum offline inspection time in milliseconds",
     )
     evidence_audit_parser.add_argument("--source-repo", type=Path)
     evidence_audit_parser.add_argument("--source-tree")
@@ -2370,6 +2374,7 @@ def _handle_smoke_run(args, cwd: Path) -> int:
             errors="replace",
             cwd=cwd,
             check=False,
+            env=git_subprocess_env(),
         )
         if _gr.returncode == 0:
             repo_root = Path(_gr.stdout.strip())
@@ -2389,6 +2394,7 @@ def _handle_smoke_run(args, cwd: Path) -> int:
             errors="replace",
             cwd=repo_root,
             check=False,
+            env=git_subprocess_env(keep_index=True),
         )
         diff_text = _diff.stdout if _diff.returncode == 0 else ""
     except OSError:
@@ -3449,6 +3455,7 @@ def _run_ledger(args, cwd: Path) -> int:
                     errors="replace",
                     timeout=30,
                     check=False,
+                    env=git_subprocess_env(),
                 )
             except (OSError, subprocess.TimeoutExpired):
                 probe = None
@@ -3516,6 +3523,7 @@ def _git_head(cwd: Path) -> str:
         encoding="utf-8",
         errors="replace",
         check=False,
+        env=git_subprocess_env(),
     )
     if result.returncode != 0:
         raise RuntimeError("git rev-parse HEAD failed: %s" % result.stderr)
@@ -3881,6 +3889,7 @@ def main() -> int:
                     encoding="utf-8",
                     errors="replace",
                     cwd=cwd,
+                    env=git_subprocess_env(keep_index=True),
                 )
                 if diff_result.returncode != 0:
                     raise BaselineResolutionError(diff_result.stderr.strip())
@@ -4690,6 +4699,7 @@ def _dispatch_inline_canary(
                 encoding="utf-8",
                 errors="replace",
                 cwd=str(cwd),
+                env=git_subprocess_env(keep_index=True),
             )
             diff_text = _diff_result.stdout if _diff_result.returncode == 0 else ""
 
@@ -4992,6 +5002,7 @@ def _repo_display_name(cwd: Path) -> str:
             cwd=cwd,
             check=False,
             timeout=5,
+            env=git_subprocess_env(),
         ).stdout.strip()
     except (subprocess.SubprocessError, OSError):
         # OSError covers a missing git binary (FileNotFoundError is an
@@ -5239,6 +5250,7 @@ def _run(args, env, cwd: Path, *, audit_diagnostics=None) -> Verdict:
                     errors="replace",
                     cwd=cwd,
                     check=False,
+                    env=git_subprocess_env(),
                 )
                 result_git_dir = subprocess.run(
                     ["git", "rev-parse", "--git-dir"],
@@ -5248,6 +5260,7 @@ def _run(args, env, cwd: Path, *, audit_diagnostics=None) -> Verdict:
                     errors="replace",
                     cwd=cwd,
                     check=False,
+                    env=git_subprocess_env(),
                 )
                 result_common_dir = subprocess.run(
                     ["git", "rev-parse", "--git-common-dir"],
@@ -5257,6 +5270,7 @@ def _run(args, env, cwd: Path, *, audit_diagnostics=None) -> Verdict:
                     errors="replace",
                     cwd=cwd,
                     check=False,
+                    env=git_subprocess_env(),
                 )
 
                 if result_work_tree.returncode == 0:
@@ -6673,6 +6687,7 @@ def _run_mutation_check(args, cwd: Path) -> int:
                 errors="replace",
                 check=False,
                 cwd=str(cwd),
+                env=git_subprocess_env(keep_index=True),
             )
             if result.returncode != 0:
                 print(
@@ -6718,7 +6733,7 @@ def _run_mutation_check(args, cwd: Path) -> int:
     test_config = {}
     config_path = cwd / ".code-forge" / "gate.yaml"
     try:
-        test_config = load_gate_config(config_path)["test"]
+        test_config = load_gate_config(config_path, validate_hook_keys=False)["test"]
     except FileNotFoundError:
         pass
     except (OSError, ValueError) as exc:
@@ -6743,9 +6758,14 @@ def _run_mutation_check(args, cwd: Path) -> int:
         print(f"code-forge: mutation-check: {exc}", file=sys.stderr)
         return EXIT_CLI_ERROR
 
-    test_config.setdefault("command", ["pytest", "--tb=no", "-q"])
-    baseline_cmd = mutation_test_command(test_config)
-    baseline_timeout = mutation_baseline_timeout(test_config)
+    if "mutation_command" not in test_config and "command" not in test_config:
+        test_config["command"] = ["pytest", "--tb=no", "-q"]
+    try:
+        baseline_cmd = mutation_test_command(test_config)
+        baseline_timeout = mutation_baseline_timeout(test_config)
+    except ValueError as exc:
+        print(f"code-forge: mutation-check: {exc}", file=sys.stderr)
+        return EXIT_CLI_ERROR
     memory_mb = test_config.get("mutation_memory_limit_mb")
     evidence = {}
     try:
@@ -6912,6 +6932,7 @@ def _run_e2e_check_cmd(args, cwd: Path) -> int:
                 errors="replace",
                 check=False,
                 cwd=str(cwd),
+                env=git_subprocess_env(keep_index=True),
             )
             if result.returncode != 0:
                 print(

@@ -248,3 +248,25 @@ def test_extracted_adjudication_preserves_partial_diagnostics_on_fatal(tmp_path,
     assert any(
         f"falsify protocol violation on {first.fingerprint}" in error for error in sm._state.infra_errors
     )
+
+
+def test_adjudication_diagnostic_helper_preserves_label_and_strict_escape(monkeypatch):
+    from code_forge import invocation_review, l1_adjudication
+
+    error = RuntimeError("fixture diagnostic")
+    assert l1_adjudication._diagnostic(error, None) is error
+
+    class Scope:
+        strict_failed = False
+
+    class StrictScope:
+        strict_failed = True
+
+    monkeypatch.setattr(invocation_review, "failure_label", lambda _error: "labelled")
+    assert l1_adjudication._diagnostic(error, Scope()) == "labelled"
+    try:
+        raise error
+    except RuntimeError:
+        with pytest.raises(RuntimeError) as caught:
+            l1_adjudication._diagnostic(error, StrictScope())
+        assert caught.value is error

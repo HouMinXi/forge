@@ -42,6 +42,8 @@ from .errors import CliError
 from .json_cut import json_cut_at_eof, json_cut_inside_string
 from .review_send_admission import (
     capture_admission,
+    is_review_pre_network,
+    mark_review_pre_network,
     open_reserved,
     physical_send_scope,
     reserve_physical_send,
@@ -90,6 +92,12 @@ class LLMResult:
 
 
 class LLMInvokeError(Exception):
+    # Pre-network control flags are part of the error contract. Subclasses and
+    # admission helpers may set them dynamically; declaring the defaults here
+    # keeps every reader on one attribute contract.
+    review_pre_network = False
+    review_speculation_deferred = False
+
     def __init__(
         self,
         message: str,
@@ -269,7 +277,25 @@ _ACTIVE_INVOCATION_SEND_GATE: contextvars.ContextVar[_InvocationSendGate | None]
 def _check_invocation_send_gate() -> None:
     gate = _ACTIVE_INVOCATION_SEND_GATE.get()
     if gate is not None:
-        gate.check_open()
+        try:
+            gate.check_open()
+        except InvocationCancelledError as error:
+            if capture_admission() is not None:
+                mark_review_pre_network(error)
+            raise
+
+
+def _require_admission_openai(backend: BackendConfig) -> None:
+    """Fail closed on every dispatch entry while review send admission is active.
+
+    Admission encodes and reserves OpenAI chat-completions POST bodies only.
+    Internal and sibling format entries must enforce the same boundary as
+    llm_invoke itself rather than reaching physical send reservation.
+    """
+    if capture_admission() is not None and (backend.type != "api" or backend.format != "openai"):
+        raise LLMInvokeError(
+            "review send admission requires OpenAI API", retryable=False, kind="send_budget"
+        )
 
 
 def _sleep_with_invocation_send_gate(delay_s: float) -> None:
@@ -945,12 +971,19 @@ def _bounded_openai_posts(func):
 
 
 def _is_explicit_local_url(url: str) -> bool:
-    address = urllib.parse.urlsplit(url)
+    if any(ord(char) < 32 or ord(char) == 127 for char in url):
+        return False
+    try:
+        address = urllib.parse.urlsplit(url)
+    except ValueError:
+        return False
     return (
         address.scheme == "http"
         and address.hostname == "127.0.0.1"
         and address.username is None
         and address.password is None
+        and "\\" not in address.netloc
+        and not any(char.isspace() for char in address.netloc)
         and not address.query
         and not address.fragment
     )
@@ -3574,10 +3607,7 @@ def _maybe_correct_literal_excerpts(
         if isinstance(error, LLMInvokeError):
             if isinstance(error, SendDeadlineError) and _is_normalized_audit_deadline(error):
                 return
-            if (
-                isinstance(error, InvocationCancelledError)
-                or getattr(error, "review_pre_network", False) is True
-            ):
+            if isinstance(error, InvocationCancelledError) or is_review_pre_network(error):
                 _settle_segment(
                     error,
                     result.usage,
@@ -3628,7 +3658,7 @@ def _maybe_correct_literal_excerpts(
         retain_control_cost(control)
         raise
     except Exception as exc:  # noqa: BLE001 - a failed correction keeps the original
-        if getattr(exc, "review_pre_network", False) is True or _blocking_send_audit_failed(audit_scope):
+        if is_review_pre_network(exc) or _blocking_send_audit_failed(audit_scope):
             retain_control_cost(exc)
             raise
         failure = exc
@@ -3876,10 +3906,7 @@ def llm_invoke(
             "llm_invoke called with no backend; an implicit claude -p fallthrough is disabled",
             retryable=False,
         )
-    if capture_admission() is not None and (backend.type != "api" or backend.format != "openai"):
-        raise LLMInvokeError(
-            "review send admission requires OpenAI API", retryable=False, kind="send_budget"
-        )
+    _require_admission_openai(backend)
     if shared_deadline_s is not None and backend.type == "api" and backend.format == "vertex":
         raise LLMInvokeError(
             "shared falsification timeout is not supported for Vertex: "
@@ -4009,7 +4036,7 @@ def llm_invoke(
             except LLMInvokeError as stop:
                 if (
                     isinstance(stop, InvocationCancelledError)
-                    or getattr(stop, "review_pre_network", False) is True
+                    or is_review_pre_network(stop)
                     or (_is_shared_deadline_error(stop))
                     or not _blocking_send_audit_failed(audit_scope)
                 ) and not (isinstance(stop, SendDeadlineError) and _is_normalized_audit_deadline(stop)):
@@ -4479,14 +4506,14 @@ def _repair_missing_excerpts(
     except (AuditPersistenceError, SendDeadlineError, InvocationCancelledError) as control:
         if (
             isinstance(control, InvocationCancelledError)
-            or getattr(control, "review_pre_network", False) is True
+            or is_review_pre_network(control)
             or _is_shared_deadline_error(control)
             or not _blocking_send_audit_failed(_audit_scope)
         ) and not (isinstance(control, SendDeadlineError) and _is_normalized_audit_deadline(control)):
             _settle_duration(control, repair_start)
         raise
     except LLMInvokeError as exc:
-        if getattr(exc, "review_pre_network", False) is True:
+        if is_review_pre_network(exc):
             _settle_duration(exc, repair_start)
             raise
         if (
@@ -4700,9 +4727,7 @@ def _continue_truncated(
             except (AuditPersistenceError, SendDeadlineError, InvocationCancelledError):
                 raise
             except LLMInvokeError as exc:
-                if getattr(exc, "review_pre_network", False) is True or _blocking_send_audit_failed(
-                    _audit_scope
-                ):
+                if is_review_pre_network(exc) or _blocking_send_audit_failed(_audit_scope):
                     raise
                 # A reasoning runaway is a _TruncatedResponse, so it has to be
                 # counted here, before the truncation branch treats it as one
@@ -4796,9 +4821,7 @@ def _continue_truncated(
     except (ProviderRefusalError, AuditPersistenceError, SendDeadlineError):
         raise
     except LLMInvokeError as exc:
-        if getattr(exc, "review_pre_network", False) is True or _blocking_send_audit_failed(
-            _audit_scope
-        ):
+        if is_review_pre_network(exc) or _blocking_send_audit_failed(_audit_scope):
             raise
         # A second reasoning runaway is a decision, not a failed attempt: the
         # per-attempt handler already counted it and attached the usage.
@@ -4943,7 +4966,7 @@ def _retry_with_more_headroom(
     except TruncationBreakerError:
         raise
     except LLMInvokeError as exc:
-        if getattr(exc, "review_pre_network", False) is True:
+        if is_review_pre_network(exc):
             raise
         if isinstance(exc, (AuditPersistenceError, SendDeadlineError)) or _blocking_send_audit_failed(
             _audit_scope
@@ -5029,6 +5052,7 @@ def _invoke_api(
     _no_continuation: bool = False,
 ) -> LLMResult:
     """Invoke LLM via HTTP API (openai or anthropic format). Returns LLMResult."""
+    _require_admission_openai(backend)
     if host_audit is not None:
         if _audit_scope is not None:
             raise ValueError("host audit scope supplied twice")
@@ -5275,14 +5299,14 @@ def _invoke_api(
                     _attach_cancelled_usage(exc, prior)
                 _settle_duration(exc, start)
                 raise
-            if isinstance(exc, SendDeadlineError) and getattr(exc, "review_pre_network", False) is True:
+            if isinstance(exc, SendDeadlineError) and is_review_pre_network(exc):
                 if _IN_EXCERPT_REPAIR.get() and not _is_normalized_audit_deadline(exc):
                     prior = _call_usage_before_stop(ledger, initial_syntax_usage)
                     if prior is not None:
                         _with_recorded_usage(exc, prior)
                     _settle_duration(exc, start)
                 raise
-            if getattr(exc, "review_pre_network", False) is True:
+            if is_review_pre_network(exc):
                 prior = _call_usage_before_stop(ledger, initial_syntax_usage)
                 _with_recorded_usage(exc, prior)
                 _settle_duration(exc, start)
@@ -5384,9 +5408,7 @@ def _invoke_api(
                     _settle_duration(tripped, start)
                     raise ledger.finish(tripped, final=True) from None
                 except ProviderRefusalError as refused:
-                    if getattr(
-                        refused, "review_pre_network", False
-                    ) is not True and _blocking_send_audit_failed(_audit_scope):
+                    if not is_review_pre_network(refused) and _blocking_send_audit_failed(_audit_scope):
                         raise
                     # The refusal carries only its own reply. The ledger holds
                     # every reply before it, each recorded once.
@@ -5396,21 +5418,16 @@ def _invoke_api(
                     _set_observed_duration(refused, time.monotonic() - start)
                     raise
                 except SendDeadlineError as deadline_error:
-                    if (
-                        _is_shared_deadline_error(deadline_error)
-                        and getattr(deadline_error, "review_pre_network", False) is not True
+                    if _is_shared_deadline_error(deadline_error) and not is_review_pre_network(
+                        deadline_error
                     ):
                         _settle_duration(deadline_error, start)
                         _with_recorded_usage(
                             deadline_error, _call_usage_before_stop(ledger, initial_syntax_usage)
                         )
-                    elif (
-                        _IN_EXCERPT_REPAIR.get()
-                        and not _is_normalized_audit_deadline(deadline_error)
-                        and (
-                            getattr(deadline_error, "review_pre_network", False) is True
-                            or not _blocking_send_audit_failed(_audit_scope)
-                        )
+                    elif not _is_normalized_audit_deadline(deadline_error) and (
+                        is_review_pre_network(deadline_error)
+                        or (_IN_EXCERPT_REPAIR.get() and not _blocking_send_audit_failed(_audit_scope))
                     ):
                         prior = _call_usage_before_stop(ledger, initial_syntax_usage)
                         if prior is not None:
@@ -5421,15 +5438,13 @@ def _invoke_api(
                     _settle_duration(control, start)
                     raise
                 except AuditPersistenceError as control:
-                    if getattr(
-                        control, "review_pre_network", False
-                    ) is not True and _blocking_send_audit_failed(_audit_scope):
+                    if not is_review_pre_network(control) and _blocking_send_audit_failed(_audit_scope):
                         raise
                     _with_recorded_usage(control, _call_usage_before_stop(ledger, initial_syntax_usage))
                     _settle_duration(control, start)
                     raise
                 except LLMInvokeError as spent:
-                    if getattr(spent, "review_pre_network", False) is True:
+                    if is_review_pre_network(spent):
                         _with_recorded_usage(
                             spent, _call_usage_before_stop(ledger, initial_syntax_usage)
                         )
@@ -5504,20 +5519,18 @@ def _invoke_api(
                             ledger=ledger,
                         )
                     except SendDeadlineError as deadline_error:
-                        if (
-                            _is_shared_deadline_error(deadline_error)
-                            and getattr(deadline_error, "review_pre_network", False) is not True
+                        if _is_shared_deadline_error(deadline_error) and not is_review_pre_network(
+                            deadline_error
                         ):
                             _settle_duration(deadline_error, start)
                             _with_recorded_usage(
                                 deadline_error, _call_usage_before_stop(ledger, initial_syntax_usage)
                             )
-                        elif (
-                            _IN_EXCERPT_REPAIR.get()
-                            and not _is_normalized_audit_deadline(deadline_error)
-                            and (
-                                getattr(deadline_error, "review_pre_network", False) is True
-                                or not _blocking_send_audit_failed(_audit_scope)
+                        elif not _is_normalized_audit_deadline(deadline_error) and (
+                            is_review_pre_network(deadline_error)
+                            or (
+                                _IN_EXCERPT_REPAIR.get()
+                                and not _blocking_send_audit_failed(_audit_scope)
                             )
                         ):
                             prior = _call_usage_before_stop(ledger, initial_syntax_usage)
@@ -5526,9 +5539,9 @@ def _invoke_api(
                             _settle_duration(deadline_error, start)
                         raise
                     except ProviderRefusalError as refused:
-                        if getattr(
-                            refused, "review_pre_network", False
-                        ) is not True and _blocking_send_audit_failed(_audit_scope):
+                        if not is_review_pre_network(refused) and _blocking_send_audit_failed(
+                            _audit_scope
+                        ):
                             raise
                         # The ledger already holds every reply before this
                         # refusal. Adding the spent error's usage on top
@@ -5542,7 +5555,7 @@ def _invoke_api(
                         _settle_duration(stop, start)
                         raise
                     except LLMInvokeError as stop:
-                        if getattr(stop, "review_pre_network", False) is True:
+                        if is_review_pre_network(stop):
                             _with_recorded_usage(
                                 stop, _call_usage_before_stop(ledger, initial_syntax_usage)
                             )
@@ -5592,10 +5605,7 @@ def _invoke_api(
                     ledger.note_runaway()
                     exc.ledger_recorded = True
                 if ledger.runaways >= 2:
-                    if (
-                        not _blocking_send_audit_failed(_audit_scope)
-                        and getattr(exc, "review_pre_network", False) is not True
-                    ):
+                    if not _blocking_send_audit_failed(_audit_scope) and not is_review_pre_network(exc):
                         _settle_duration(exc, start)
                     raise ledger.finish(exc, final=True) from None
             if not exc.retryable or attempt == max_attempts - 1:
@@ -5617,10 +5627,7 @@ def _invoke_api(
                     exc.ledger_recorded = True
                 if ledger.usage is not None:
                     exc = ledger.finish(exc, final=False)
-                if (
-                    not _blocking_send_audit_failed(_audit_scope)
-                    and getattr(exc, "review_pre_network", False) is not True
-                ):
+                if not _blocking_send_audit_failed(_audit_scope) and not is_review_pre_network(exc):
                     _settle_duration(exc, start)
                 raise
             if not getattr(exc, "ledger_recorded", False):
@@ -5661,19 +5668,12 @@ def _invoke_api(
             try:
                 _sleep_bounded_by_shared_deadline(delay, started_at=start)
             except SendDeadlineError as _dl_err:
-                if (
-                    _is_shared_deadline_error(_dl_err)
-                    and getattr(_dl_err, "review_pre_network", False) is not True
-                ):
+                if _is_shared_deadline_error(_dl_err) and not is_review_pre_network(_dl_err):
                     _with_recorded_usage(_dl_err, _call_usage_before_stop(ledger, initial_syntax_usage))
                     _settle_duration(_dl_err, start)
-                elif (
-                    _IN_EXCERPT_REPAIR.get()
-                    and not _is_normalized_audit_deadline(_dl_err)
-                    and (
-                        getattr(_dl_err, "review_pre_network", False) is True
-                        or not _blocking_send_audit_failed(_audit_scope)
-                    )
+                elif not _is_normalized_audit_deadline(_dl_err) and (
+                    is_review_pre_network(_dl_err)
+                    or (_IN_EXCERPT_REPAIR.get() and not _blocking_send_audit_failed(_audit_scope))
                 ):
                     prior = _call_usage_before_stop(ledger, initial_syntax_usage)
                     if prior is not None:
@@ -5686,7 +5686,7 @@ def _invoke_api(
                 _settle_duration(control, start)
                 raise
             except LLMInvokeError as stop:
-                if getattr(stop, "review_pre_network", False) is True:
+                if is_review_pre_network(stop):
                     _with_recorded_usage(stop, _call_usage_before_stop(ledger, initial_syntax_usage))
                     _settle_duration(stop, start)
                     raise
@@ -5759,7 +5759,7 @@ def _blocking_send_audit_failed(scope):
 
 @physical_send_scope
 def _invoke_openai(
-    prompt: str,
+    prompt: str | LocalEvidenceInput,
     backend: BackendConfig,
     api_key: str,
     timeout_s: int,
@@ -5768,6 +5768,7 @@ def _invoke_openai(
     _audit_scope=None,
     _audit_cause="initial",
 ) -> tuple[str, dict]:
+    _require_admission_openai(backend)
     if _audit_scope is None:
         return _invoke_openai_impl(
             prompt,
@@ -5814,6 +5815,8 @@ def _invoke_openai(
         wrapped = SendDeadlineError(duration_s=max(0.0, now - started))
         if source != "audit":
             wrapped._forge_deadline_source = source
+        if capture_admission() is not None:
+            mark_review_pre_network(wrapped)
         raise wrapped from error
     except CaptureUnavailable as error:
         primary = AuditPersistenceError()
@@ -5887,6 +5890,7 @@ def _invoke_openai_impl(
     _record_deadline_source: bool = False,
 ) -> tuple[str, dict]:
     """OpenAI-format API call. Returns (content_str, usage_dict)."""
+    _require_admission_openai(backend)
     url = backend.base_url + "/chat/completions"
     _require_http_scheme(url)
     local_evidence = None
@@ -6202,6 +6206,7 @@ def _invoke_anthropic(
     timeout_s: int,
 ) -> tuple[str, dict]:
     """Anthropic-format API call. Returns (content_str, usage_dict)."""
+    _require_admission_openai(backend)
     if backend.stream:
         raise CliError(
             "backend %r: streaming not supported for %s format; "
@@ -6367,6 +6372,7 @@ def _invoke_vertex(
       - model in URL (not body)
       - Bearer token auth (not x-api-key)
     """
+    _require_admission_openai(backend)
     if backend.stream:
         raise CliError(
             "backend %r: streaming not supported for %s format; "

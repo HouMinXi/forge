@@ -26,6 +26,22 @@ from .gate_check import (
     load_gate_config,
 )
 from .review_policy import InvalidReviewPolicy, review_policy_from_config, validate_review_policy
+from .git import git_subprocess_env
+
+
+def _hook_git_env() -> dict[str, str]:
+    """Ignore inherited Git configuration injection for hook path resolution.
+
+    Drops GIT_CONFIG_COUNT, GIT_CONFIG_PARAMETERS, GIT_CONFIG_KEY_* and
+    GIT_CONFIG_VALUE_*. GIT_CONFIG_GLOBAL and GIT_CONFIG_NOSYSTEM stay: they
+    isolate configuration rather than inject entries.
+    """
+    return {
+        key: value
+        for key, value in git_subprocess_env().items()
+        if key not in {"GIT_CONFIG_COUNT", "GIT_CONFIG_PARAMETERS"}
+        and not key.startswith(("GIT_CONFIG_KEY_", "GIT_CONFIG_VALUE_"))
+    }
 
 
 def resolve_hooks_dir(
@@ -54,6 +70,7 @@ def resolve_hooks_dir(
             check=True,
             timeout=5,
             cwd=str(cwd),
+            env=_hook_git_env(),
         )
         hooks_path = result.stdout.strip()
     except subprocess.CalledProcessError as e:
@@ -75,6 +92,7 @@ def resolve_hooks_dir(
                 check=True,
                 timeout=5,
                 cwd=str(cwd),
+                env=_hook_git_env(),
             )
             repo_root = Path(root_result.stdout.strip())
             hooks_path_obj = repo_root / hooks_path_obj
@@ -107,6 +125,7 @@ def check_hooks_path_override(
             check=False,
             timeout=5,
             cwd=str(cwd),
+            env=_hook_git_env(),
         )
         # returncode 1 means "not set", which is normal
         if result.returncode == 0:
@@ -722,11 +741,20 @@ def generate_commit_msg_hook_content(
     )
 
 
+class HookConfig(NamedTuple):
+    """Configuration inputs for hook generation, before invocation resolution."""
+
+    presubmit_entries: list[dict] | None
+    non_ascii_mode: str
+    planning_leak_guard: bool
+    review_policy: str
+
+
 class HookInputs(NamedTuple):
     """Public four-field installation inputs for hook generation.
 
     Kept as a stable tuple for existing callers. review_policy is read
-    separately through _collect_hook_config so this public shape stays
+    separately through collect_hook_config so this public shape stays
     compatible.
     """
 
@@ -736,14 +764,7 @@ class HookInputs(NamedTuple):
     planning_leak_guard: bool
 
 
-class _HookConfig(NamedTuple):
-    presubmit_entries: list[dict] | None
-    non_ascii_mode: str
-    planning_leak_guard: bool
-    review_policy: str
-
-
-def _collect_hook_config(cwd: Path) -> _HookConfig:
+def collect_hook_config(cwd: Path) -> HookConfig:
     """Read configuration before any executable resolution, as installation does."""
     presubmit_entries = None
     non_ascii_mode = "ai-smell"
@@ -758,7 +779,7 @@ def _collect_hook_config(cwd: Path) -> _HookConfig:
         pass
 
     is_forge_repo = (cwd / "src" / "code_forge" / "__init__.py").is_file()
-    return _HookConfig(presubmit_entries, non_ascii_mode, is_forge_repo, review_policy)
+    return HookConfig(presubmit_entries, non_ascii_mode, is_forge_repo, review_policy)
 
 
 def collect_hook_inputs(cwd: Path) -> HookInputs:
@@ -767,7 +788,7 @@ def collect_hook_inputs(cwd: Path) -> HookInputs:
     This public four-field compatibility entry only supports the default
     forge policy. Use run_install_hooks for policy-aware installation.
     """
-    config = _collect_hook_config(cwd)
+    config = collect_hook_config(cwd)
     if config.review_policy != "forge":
         raise ValueError(
             "collect_hook_inputs only supports the default forge review_policy; "
@@ -963,7 +984,7 @@ def run_install_hooks(
         # Step d: resolve code-forge path, gate.yaml presubmit/non_ascii/review
         # policy config, and forge-repo detection
         try:
-            config = _collect_hook_config(cwd)
+            config = collect_hook_config(cwd)
             forge_invocation = resolve_forge_path()
         except ValueError as e:
             # Malformed gate config: fail-closed. Silently proceeding would
@@ -996,7 +1017,7 @@ def run_install_hooks(
             return EXIT_FAIL
         non_ascii_mode = config.non_ascii_mode
         if config.review_policy != "forge":
-            if not getattr(args, "quiet", False):
+            if not quiet:
                 print(
                     "code-forge: installing review_policy=%s from %s"
                     % (config.review_policy, cwd / ".code-forge" / "gate.yaml"),

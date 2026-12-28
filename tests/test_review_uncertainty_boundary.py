@@ -7,6 +7,13 @@ from pathlib import Path
 
 import pytest
 
+from tests._review_evidence_harness import (
+    CONTENT,
+    DIFF,
+    _complete_excerpts,
+    _finding,
+    _machine,
+)
 from tests._outside_gate import outside_gate_root
 from code_forge.autofix import StubAutoFixer
 from code_forge.baseline import GitRefBaseline, ResolvedReview, resolve_baseline
@@ -22,68 +29,12 @@ from code_forge.state import (
     Disposition,
     Mode,
     State,
-    StateFinding,
     Verdict,
     is_receipt_audit,
     load_state,
     save_state,
 )
 from code_forge.verify import parse_diff_files, run_verify
-
-
-CONTENT = "const context = 1;\nconst value = 2;\nconst end = 3;\n"
-DIFF = (
-    "diff --git a/control.ts b/control.ts\n"
-    "--- a/control.ts\n+++ b/control.ts\n"
-    "@@ -1,2 +1,3 @@\n const context = 1;\n"
-    "+const value = 2;\n const end = 3;\n"
-)
-
-
-def _finding(audit=False, disposition=Disposition.UNCERTAIN):
-    return StateFinding(
-        id="RECEIPT_UNTRUSTED" if audit else "l1-expert-untrusted-product",
-        fingerprint="receipt-metadata" if audit else "product",
-        source="UNTRUSTED",
-        disposition=disposition,
-        file="control.ts",
-        line_range=[2, 2],
-        description="excerpt metadata" if audit else "Product candidate without usable evidence",
-    )
-
-
-def _machine(tmp_path, mode=Mode.LOCAL, provider=None):
-    (tmp_path / "control.ts").write_text(CONTENT, encoding="utf-8")
-    resolved = ResolvedReview([Path("control.ts")], None, DIFF, "git")
-    return StateMachine(
-        mode=mode,
-        falsifier=StubFalsifier(),
-        autofixer=StubAutoFixer(),
-        revert_fn=lambda finding: None,
-        resolved_review=resolved,
-        source_hash=compute_source_hash(git_diff=DIFF),
-        baseline_spec_repr="uncertainty fixture",
-        cwd=tmp_path,
-        test_config_root=outside_gate_root(tmp_path),  # #160
-        registry={},
-        l0_runner=lambda *args: ([], []),
-        l1_provider=provider or (lambda: ([], [], Usage(), 0.0)),
-        l2_runner=lambda *args, **kwargs: ([], []),
-        max_total_rounds=3,
-    )
-
-
-def _complete_excerpts():
-    return [
-        {
-            "file": "control.ts",
-            "start_line": 1,
-            "end_line": 3,
-            "content": CONTENT,
-            "pass_name": name,
-        }
-        for name in ("qodo", "expert", "adversarial")
-    ]
 
 
 @pytest.mark.parametrize("with_audit", [False, True])
@@ -774,1051 +725,281 @@ def test_raw_duplicate_receipts_follow_canonical_l0_precedence(tmp_path):
     assert [f["description"] for f in receipt["findings"]] == [first.description, second.description]
 
 
-@pytest.mark.parametrize("mode", [Mode.CI, Mode.LOCAL])
-def test_explicit_host_gap_blocks_native_settlement_even_with_root_coverage(tmp_path, mode):
-    from code_forge.machine import L1EvidenceBatch
+@pytest.mark.parametrize("field", ["gaps", "incomplete"])
+def test_ci_seeded_host_gap_fails_closed_without_dispatch(tmp_path, field):
     from code_forge.state import L1EvidenceGap
 
-    gap = L1EvidenceGap("qodo", "synthetic-1", "a" * 64, 0, "unbound")
-    excerpts = _complete_excerpts()
-    machine = _machine(
-        tmp_path,
-        mode=mode,
-        provider=lambda: L1EvidenceBatch([], excerpts, Usage(), 0.0, (gap,)),
-    )
-    assert machine.run() is Verdict.FAIL
-    persisted = load_state(tmp_path / ".code-forge/state.json")
-    assert persisted.l1_evidence_gaps == (gap,)
-    assert not persisted.converged
-    assert persisted.consecutive_clean_rounds == 0
-    assert any("unresolved host evidence gaps" in s for s in persisted.infra_errors)
-    receipts = [
-        json.loads((tmp_path / ".code-forge/receipts" / f"receipt-c1p{i}.json").read_text())
-        for i in (1, 2, 3)
-    ]
-    assert [r["pass_status"] for r in receipts] == ["incomplete", "completed", "completed"]
-    assert all(r["code_excerpts"] for r in receipts)
-    checked = run_verify(
-        tmp_path,
-        machine.source_hash,
-        parse_diff_files(DIFF),
-        diff_text=DIFF,
-        required_cycles=1,
-        cycles=[1],
-        respect_floor=False,
-    )
-    assert not checked.passed
+    gap = L1EvidenceGap("qodo", "ci-seeded-gap", "9" * 64, 0, "unbound")
 
+    def provider():
+        pytest.fail("seeded host gap must not dispatch provider")
 
-@pytest.mark.parametrize("mode", [Mode.CI, Mode.LOCAL])
-def test_explicit_complete_batch_keeps_legacy_gate(tmp_path, mode):
-    from code_forge.machine import L1EvidenceBatch
-
-    excerpts = _complete_excerpts()
-    machine = _machine(
-        tmp_path,
-        mode=mode,
-        provider=lambda: L1EvidenceBatch([], excerpts, Usage(), 0.0, ()),
-    )
-    assert machine.run() is Verdict.PASS
-    raw = json.loads((tmp_path / ".code-forge/state.json").read_text())
-    assert "l1_evidence_gaps" not in raw
-    assert raw["converged"]
-
-
-def test_explicit_gap_state_cannot_be_loaded_as_pass(tmp_path):
-    from code_forge.errors import CorruptedStateError
-    from code_forge.state import L1EvidenceGap
-
-    path = tmp_path / "state.json"
-    gap = L1EvidenceGap("expert", "synthetic", "b" * 64, None, "incomplete_envelope")
-    save_state(
-        State(
-            source_hash=compute_source_hash(git_diff=DIFF), l1_evidence_gaps=(gap,), verdict=Verdict.FAIL
-        ),
-        path,
-    )
-    assert load_state(path).l1_evidence_gaps == (gap,)
-    raw = json.loads(path.read_text())
-    raw["verdict"] = Verdict.PASS.value
-    raw["converged"] = True
-    path.write_text(json.dumps(raw))
-    with pytest.raises(CorruptedStateError, match="unresolved host evidence"):
-        load_state(path)
-
-
-def test_host_gap_native_settlement_preserves_sibling_disposition(tmp_path):
-    from code_forge.machine import L1EvidenceBatch
-    from code_forge.state import L1EvidenceGap
-
-    gap = L1EvidenceGap("qodo", "synthetic-g1", "1" * 64, 0, "invalid_slot")
-    sibling = StateFinding(
-        id="l1-expert-synthetic-sibling",
-        fingerprint="synthetic-sibling",
-        source="L1",
-        disposition=Disposition.UNCERTAIN,
-        file="control.ts",
-        line_range=[2, 2],
-        description="Synthetic advisory",
-    )
-    calls = []
-    machine = _machine(
-        tmp_path,
-        mode=Mode.CI,
-        provider=lambda: L1EvidenceBatch([sibling], _complete_excerpts(), Usage(), 0.0, (gap,)),
-    )
-
-    class DismissFixture(StubFalsifier):
-        def falsify(self, finding):
-            calls.append(finding.fingerprint)
-            return Disposition.DISMISSED
-
-    machine.falsifier = DismissFixture()
-    assert machine.run() is Verdict.FAIL
-    assert calls == ["synthetic-sibling"]
-    state = load_state(tmp_path / ".code-forge/state.json")
-    assert state.l1_evidence_gaps == (gap,)
-    assert (
-        next(f for f in state.findings if f.fingerprint == "synthetic-sibling").disposition
-        is Disposition.DISMISSED
-    )
-
-
-def test_previous_clean_credit_cannot_increment_on_host_gap(tmp_path):
-    from code_forge.machine import L1EvidenceBatch
-    from code_forge.state import L1EvidenceGap
-
-    excerpts = _complete_excerpts()
-    before = _machine(tmp_path, provider=lambda: ([], excerpts, Usage(), 0.0))
-    assert before.run() is Verdict.PASS
-    baseline = load_state(tmp_path / ".code-forge/state.json")
-    assert baseline.consecutive_clean_rounds == 3
-    gap = L1EvidenceGap("expert", "synthetic-2", "2" * 64, None, "incomplete_envelope")
-    after = _machine(tmp_path, provider=lambda: L1EvidenceBatch([], excerpts, Usage(), 0.0, (gap,)))
-    assert after.run() is Verdict.FAIL
-    state = load_state(tmp_path / ".code-forge/state.json")
-    assert not state.converged
-    assert state.l1_evidence_gaps == (gap,)
-    assert state.consecutive_clean_rounds <= baseline.consecutive_clean_rounds
-
-
-def test_duplicate_gap_rejected_on_serialization(tmp_path):
-    from code_forge.state import L1EvidenceGap
-
-    g = L1EvidenceGap("expert", "synthetic-3", "3" * 64, 0, "unbound")
-    with pytest.raises(ValueError, match="duplicate"):
-        save_state(State(l1_evidence_gaps=(g, g)), tmp_path / "state.json")
-
-
-@pytest.mark.parametrize("interrupted", [False, True])
-def test_host_gap_refuses_unsupported_same_source_resume(tmp_path, monkeypatch, interrupted):
-    from code_forge.machine import L1EvidenceBatch
-    from code_forge.state import L1EvidenceGap
-
-    gap = L1EvidenceGap("qodo", "synthetic-resume", "4" * 64, 0, "unbound")
-    excerpts = _complete_excerpts()
-    first = _machine(
-        tmp_path,
-        provider=lambda: L1EvidenceBatch([], excerpts, Usage(), 0.0, (gap,)),
-    )
-    state_path = tmp_path / ".code-forge/state.json"
-    if interrupted:
-        persist = first._persist_state
-        stopped = False
-
-        def interrupt_after_gap_checkpoint():
-            nonlocal stopped
-            persist()
-            if first._state.l1_evidence_gaps and not stopped:
-                stopped = True
-                raise KeyboardInterrupt
-
-        monkeypatch.setattr(first, "_persist_state", interrupt_after_gap_checkpoint)
-        with pytest.raises(KeyboardInterrupt):
-            first.run()
-        assert stopped
+    machine = _machine(tmp_path, mode=Mode.CI, provider=provider)
+    if field == "gaps":
+        machine._state.l1_evidence_gaps = (gap,)
     else:
-        assert first.run() is Verdict.FAIL
-    before = load_state(state_path)
-    assert before.l1_evidence_gaps == (gap,)
-    receipts = tmp_path / ".code-forge/receipts"
-    originals = {p.name: p.read_bytes() for p in receipts.glob("receipt-*.json")}
-    if not interrupted:
-        assert originals
-    calls = []
-
-    def provider():
-        calls.append("called")
-        return L1EvidenceBatch([], excerpts, Usage(), 0.0, ())
-
-    for _ in range(2):
-        resumed = _machine(tmp_path, provider=provider)
-        assert resumed.run() is Verdict.FAIL
-        persisted = load_state(state_path)
-        assert persisted.l1_evidence_gaps == (gap,)
-        assert not persisted.converged
-        assert persisted.consecutive_clean_rounds == before.consecutive_clean_rounds
-        assert persisted.round_history == before.round_history
-        assert any("host evidence gap recovery is unsupported" in e for e in persisted.infra_errors)
-        assert {p.name: p.read_bytes() for p in receipts.glob("receipt-*.json")} == originals
-    assert calls == []
-
-
-@pytest.mark.parametrize("require_convergence", [False, True])
-def test_prior_clean_receipts_cannot_override_current_host_gap(tmp_path, require_convergence):
-    from code_forge.machine import L1EvidenceBatch
-    from code_forge.state import L1EvidenceGap
-
-    excerpts = _complete_excerpts()
-    first = _machine(tmp_path, provider=lambda: ([], excerpts, Usage(), 0.0))
-    assert first.run() is Verdict.PASS
-
-    def verify_prior_cycle():
-        return run_verify(
-            tmp_path,
-            first.source_hash,
-            parse_diff_files(DIFF),
-            diff_text=DIFF,
-            required_cycles=1,
-            cycles=[1],
-            respect_floor=False,
-            require_convergence=require_convergence,
-        )
-
-    assert verify_prior_cycle().passed
-    gap = L1EvidenceGap("qodo", "synthetic-verify", "5" * 64, 0, "unbound")
-    newer = _machine(
-        tmp_path,
-        provider=lambda: L1EvidenceBatch([], excerpts, Usage(), 0.0, (gap,)),
-    )
-    assert newer.run() is Verdict.FAIL
-    assert load_state(tmp_path / ".code-forge/state.json").l1_evidence_gaps == (gap,)
-    result = verify_prior_cycle()
-    assert not result.passed
-    assert "unresolved host evidence gaps" in result.reason
-    default_result = run_verify(
-        tmp_path,
-        first.source_hash,
-        parse_diff_files(DIFF),
-        diff_text=DIFF,
-        required_cycles=1,
-        respect_floor=False,
-        require_convergence=require_convergence,
-    )
-    assert not default_result.passed
-    assert "unresolved host evidence gaps" in default_result.reason
-
-
-@pytest.mark.parametrize("malformed", [None, {}, 0, ""])
-def test_verify_refuses_malformed_gap_field_for_same_source(tmp_path, malformed):
-    excerpts = _complete_excerpts()
-    first = _machine(tmp_path, provider=lambda: ([], excerpts, Usage(), 0.0))
-    assert first.run() is Verdict.PASS
-    state_path = tmp_path / ".code-forge/state.json"
-    raw = json.loads(state_path.read_text())
-
-    def verify():
-        return run_verify(
-            tmp_path,
-            first.source_hash,
-            parse_diff_files(DIFF),
-            diff_text=DIFF,
-            required_cycles=1,
-            cycles=[1],
-            respect_floor=False,
-        )
-
-    raw["l1_evidence_gaps"] = []
-    state_path.write_text(json.dumps(raw))
-    assert verify().passed
-    raw["l1_evidence_gaps"] = malformed
-    state_path.write_text(json.dumps(raw))
-    result = verify()
-    assert not result.passed
-    assert "malformed host evidence gaps" in result.reason
-    raw["source_hash"] = "7" * 64
-    state_path.write_text(json.dumps(raw))
-    assert verify().passed
-
-
-@pytest.mark.parametrize("source_identity", [None, "", "not-a-digest"])
-def test_gap_state_without_source_identity_refuses_verification_and_resume(tmp_path, source_identity):
-    from code_forge.errors import CorruptedStateError
-    from code_forge.machine import L1EvidenceBatch
-    from code_forge.state import L1EvidenceGap
-
-    excerpts = _complete_excerpts()
-    first = _machine(tmp_path, provider=lambda: ([], excerpts, Usage(), 0.0))
-    assert first.run() is Verdict.PASS
-    gap = L1EvidenceGap("qodo", "synthetic-source", "6" * 64, 0, "unbound")
-    newer = _machine(
-        tmp_path,
-        provider=lambda: L1EvidenceBatch([], excerpts, Usage(), 0.0, (gap,)),
-    )
-    assert newer.run() is Verdict.FAIL
-    state_path = tmp_path / ".code-forge/state.json"
-    raw = json.loads(state_path.read_text())
-    raw["source_hash"] = source_identity
-    state_path.write_text(json.dumps(raw))
-    original = state_path.read_bytes()
-    result = run_verify(
-        tmp_path,
-        first.source_hash,
-        parse_diff_files(DIFF),
-        diff_text=DIFF,
-        required_cycles=1,
-        cycles=[1],
-        respect_floor=False,
-    )
-    assert not result.passed
-    assert "host evidence gaps lack valid source identity" in result.reason
-
-    def provider():
-        pytest.fail("unidentified gap state must not reach provider")
-
-    with pytest.raises(CorruptedStateError, match="host evidence gaps lack valid source identity"):
-        _machine(tmp_path, provider=provider).run()
-    assert state_path.read_bytes() == original
-
-
-def test_save_refuses_host_gap_without_source_identity(tmp_path):
-    from code_forge.errors import CorruptedStateError
-    from code_forge.state import L1EvidenceGap
-
-    path = tmp_path / "state.json"
-    gap = L1EvidenceGap("expert", "synthetic-source-save", "8" * 64, 0, "unbound")
-    save_state(State(verdict=Verdict.FAIL), path)
-    original = path.read_bytes()
-    with pytest.raises(CorruptedStateError, match="host evidence gaps lack valid source identity"):
-        save_state(State(l1_evidence_gaps=(gap,), verdict=Verdict.FAIL), path)
-    assert path.read_bytes() == original
-
-
-@pytest.mark.parametrize(
-    "case",
-    [
-        "zero",
-        "bound",
-        "root_empty",
-        "invalid_first",
-        "invalid_last",
-        "unknown_ref",
-        "missing_findings",
-        "null_findings",
-        "object_findings",
-        "duplicate_findings",
-        "length",
-        "filtered",
-        "refused",
-        "missing_done",
-        "wrong_origin",
-        "wrong_body",
-        "invalid_host_flag",
-    ],
-)
-def test_explicit_synthetic_numbered_packet_to_native_settlement(tmp_path, case):
-    """Only fixed, manually authored records from a synthetic local Git tree."""
-    import hashlib
-    from dataclasses import replace
-
-    from code_forge.evidence_binding import bind
-    from code_forge.frozen_source import FrozenSource
-    from code_forge.machine import L1EvidenceBatch
-    from code_forge.numbered_response import (
-        CompletionReceipt,
-        ResponseContractError,
-        ResponseLimits,
-        parse_numbered_response,
-    )
-    from code_forge.state import L1EvidenceGap
-    from code_forge.visible_evidence import RegisteredEvidence, verify_body
-
-    frozen = tmp_path / "frozen"
-    frozen.mkdir()
-
-    def git(*args):
-        return subprocess.check_output(["git", "-C", str(frozen), *args], timeout=10).decode().strip()
-
-    git("init", "-q", "--template=")
-    (frozen / "control.ts").write_bytes(CONTENT.encode())
-    git("add", "control.ts")
-    tree = git("write-tree")
-    reader = FrozenSource(
-        frozen, "synthetic-owned", tree, blob_limit=4096, cache_limit=4096, git_timeout=5
-    )
-    primary = reader.read("control.ts", 2, 2)
-    context = reader.read("control.ts", 3, 3)
-    registration = (
-        RegisteredEvidence("r:value", primary, 0, 0, "user"),
-        RegisteredEvidence("r:end", context, 0, 1, "user"),
-    )
-    request = json.dumps(
-        {
-            "messages": [
-                {
-                    "role": "user",
-                    "content": [
-                        {"type": "text", "text": json.dumps(entry.expected_block())}
-                        for entry in registration
-                    ],
-                }
-            ],
-        }
-    ).encode()
-    manifest = verify_body(
-        request,
-        "r",
-        registration,
-        body_limit=8192,
-        required_groups=(("synthetic-context", frozenset({primary.span, context.span})),),
-    )
-    # Frozen evidence is not a mutable checkout read.
-    (frozen / "control.ts").write_text("const unrelated = 99;\n")
-
-    good = {
-        "severity": "P3",
-        "description": "synthetic harmless advisory",
-        "evidence_refs": ["r:value"],
-        "primary_ref": "r:value",
-    }
-    invalid = {**good, "primary_ref": 17}
-    unknown = {**good, "evidence_refs": ["r:old"], "primary_ref": "r:old"}
-    findings = {
-        "zero": [],
-        "bound": [good],
-        "root_empty": [good],
-        "invalid_first": [invalid, good],
-        "invalid_last": [good, invalid],
-        "unknown_ref": [unknown],
-    }.get(case, [])
-    roots = [] if case == "root_empty" else _complete_excerpts()
-    payload = {"findings": findings, "code_excerpts": roots}
-    if case == "missing_findings":
-        del payload["findings"]
-    elif case == "null_findings":
-        payload["findings"] = None
-    elif case == "object_findings":
-        payload["findings"] = {}
-    body = json.dumps(payload).encode()
-    if case == "duplicate_findings":
-        body = body[:-1] + b',"findings":[]}'
-    digest = hashlib.sha256(body).hexdigest()
-    receipt = CompletionReceipt(
-        "synthetic-send",
-        "synthetic-send",
-        digest,
-        manifest.body_digest,
-        True,
-        0,
-        0,
-        "stop",
-        False,
-        False,
-        True,
-        True,
-        False,
-        True,
-    )
-    changes = {
-        "length": {"finish_reason": "length"},
-        "filtered": {"finish_reason": "content_filter"},
-        "refused": {"refused_or_filtered": True},
-        "missing_done": {"done_frame": False},
-        "wrong_origin": {"response_send_id": "different"},
-        "wrong_body": {"request_body_digest": "0" * 64},
-        "invalid_host_flag": {"verified_transport": "false"},
-    }
-    receipt = replace(receipt, **changes.get(case, {}))
-    protocol_errors = {
-        "missing_findings",
-        "null_findings",
-        "object_findings",
-        "duplicate_findings",
-        "length",
-        "filtered",
-        "refused",
-        "missing_done",
-        "wrong_origin",
-        "invalid_host_flag",
-    }
-    candidates = []
-    gaps = []
-    excerpts = []
-    # This adapter is deliberately a test fixture, not an automatic review
-    # provider. Expected cases and the only admissible synthetic claim are fixed.
-    if case in protocol_errors:
-        with pytest.raises(ResponseContractError):
-            parse_numbered_response(body, receipt, ResponseLimits(8192, 12, 8, 4, 64))
-        gaps.append(L1EvidenceGap("qodo", "synthetic-send", digest, None, "incomplete_envelope"))
-    else:
-        parsed = parse_numbered_response(body, receipt, ResponseLimits(8192, 12, 8, 4, 64))
-        assert parsed.body == body
-        batch = bind(parsed, manifest)
-        if case == "wrong_body":
-            assert batch.unresolved and batch.error
-            gaps.append(L1EvidenceGap("qodo", "synthetic-send", digest, None, "incomplete_envelope"))
-        else:
-            assert batch.error is None
-            excerpts = json.loads(parsed.original_root_fields)["code_excerpts"]
-            assert excerpts == roots
-            expected_bound = {"bound": 0, "root_empty": 0, "invalid_first": 1, "invalid_last": 0}
-            expected_bad = {"invalid_first": 0, "invalid_last": 1, "unknown_ref": 0}
-            if case in expected_bad:
-                slot = batch.bindings[expected_bad[case]]
-                assert not slot.bound and slot.slot.index == expected_bad[case]
-                gaps.append(
-                    L1EvidenceGap(
-                        "qodo",
-                        "synthetic-send",
-                        digest,
-                        slot.slot.index,
-                        "invalid_slot" if slot.slot.error else "unbound",
-                    )
-                )
-            if case in expected_bound:
-                item = batch.bindings[expected_bound[case]]
-                assert item.bound and item.primary == primary.span
-                assert item.required_context == {context.span}
-                assert item.selected == {primary.span}
-                assert reader.recover(context.span).raw == b"const end = 3;\n"
-                recovered = reader.recover(item.primary).raw
-                assert recovered == b"const value = 2;\n"
-                candidates.append(
-                    StateFinding(
-                        id="l1-expert-synthetic-numbered",
-                        fingerprint="synthetic-numbered",
-                        source="L1",
-                        disposition=Disposition.UNCERTAIN,
-                        file="control.ts",
-                        line_range=[2, 2],
-                        description="synthetic harmless advisory",
-                        severity="P3",
-                        excerpt=recovered.decode(),
-                    )
-                )
-            assert len(batch.bindings) == len(candidates) + len(gaps)
-
-    calls = []
-
-    class DismissFixture(StubFalsifier):
-        def falsify(self, finding):
-            calls.append(finding.fingerprint)
-            return Disposition.DISMISSED
-
-    review = tmp_path / "review"
-    review.mkdir()
-    machine = _machine(
-        review,
-        mode=Mode.CI,
-        provider=lambda: L1EvidenceBatch(candidates, excerpts, Usage(), 0.0, tuple(gaps)),
-    )
-    machine.falsifier = DismissFixture()
-    expected = Verdict.PASS if case in ("zero", "bound") else Verdict.FAIL
-    assert machine.run() is expected
-    state = load_state(review / ".code-forge/state.json")
-    assert state.l1_evidence_gaps == tuple(gaps)
-    assert state.converged is (expected is Verdict.PASS)
-    if gaps:
-        assert state.consecutive_clean_rounds == 0
-        assert any("unresolved host evidence gaps" in e for e in state.infra_errors)
-    if candidates:
-        assert calls == ["synthetic-numbered"]
-        assert (
-            next(f for f in state.findings if f.fingerprint == "synthetic-numbered").disposition
-            is Disposition.DISMISSED
-        )
-    else:
-        assert calls == []
-    receipts = [
-        json.loads((review / ".code-forge/receipts" / f"receipt-c1p{i}.json").read_text())
-        for i in (1, 2, 3)
-    ]
-    if gaps:
-        assert receipts[0]["pass_status"] == "incomplete"
-    if case == "root_empty":
-        assert all(not r["code_excerpts"] for r in receipts)
-        assert state.consecutive_clean_rounds == 0
-    checked = run_verify(
-        review,
-        machine.source_hash,
-        parse_diff_files(DIFF),
-        diff_text=DIFF,
-        required_cycles=1,
-        cycles=[1],
-        respect_floor=False,
-    )
-    assert checked.passed is (expected is Verdict.PASS)
-
-
-@pytest.mark.parametrize("blocked_first", [False, True])
-def test_explicit_required_context_gap_never_dispatches_blocked_finding(tmp_path, blocked_first):
-    from code_forge.machine import ContextBlockedFinding, L1EvidenceBatch
-    from code_forge.state import L1EvidenceGap
-
-    gap = L1EvidenceGap("qodo", "synthetic-context", "a" * 64, 0, "required_context_incomplete")
-
-    def candidate(key):
-        return StateFinding(
-            id=f"l1-qodo-{key}",
-            fingerprint=key,
-            source="L1",
-            disposition=Disposition.UNCERTAIN,
-            file="control.ts",
-            line_range=[2, 2],
-            description=f"synthetic {key}",
-            excerpt="const value = 2;\n",
-        )
-
-    blocked = candidate("blocked")
-    sibling = candidate("sibling")
-    candidates = [blocked, sibling] if blocked_first else [sibling, blocked]
-    calls = []
-
-    class DismissFixture(StubFalsifier):
-        def falsify(self, finding):
-            calls.append(finding.id)
-            return Disposition.DISMISSED
-
-    machine = _machine(
-        tmp_path,
-        mode=Mode.CI,
-        provider=lambda: L1EvidenceBatch(
-            candidates,
-            _complete_excerpts(),
-            Usage(),
-            0.0,
-            (gap,),
-            (ContextBlockedFinding(blocked.id, gap),),
-        ),
-    )
-    machine.falsifier = DismissFixture()
+        machine._state.l1_evidence_record_incomplete = True
     assert machine.run() is Verdict.FAIL
-    state = load_state(tmp_path / ".code-forge/state.json")
-    assert calls == [sibling.id]
-    assert getattr(state.l1_evidence_gaps[0], "finding_id", None) == blocked.id
-    stored = {f.id: f for f in state.findings}
-    assert stored[blocked.id].disposition is Disposition.UNCERTAIN
-    assert stored[blocked.id].error == "host required context incomplete; falsifier not invoked"
-    assert stored[sibling.id].disposition is Disposition.DISMISSED
-    assert not state.converged and state.consecutive_clean_rounds == 0
-    assert (
-        json.loads((tmp_path / ".code-forge/receipts/receipt-c1p1.json").read_text())["pass_status"]
-        == "incomplete"
-    )
-
-
-def test_unmatched_required_context_gap_cannot_start_falsification(tmp_path):
-    from code_forge.machine import ContextBlockedFinding, L1EvidenceBatch
-    from code_forge.state import L1EvidenceGap
-
-    gap = L1EvidenceGap("qodo", "synthetic-context-orphan", "b" * 64, 0, "required_context_incomplete")
-    machine = _machine(
-        tmp_path,
-        mode=Mode.CI,
-        provider=lambda: L1EvidenceBatch(
-            [],
-            _complete_excerpts(),
-            Usage(),
-            0.0,
-            (gap,),
-            (ContextBlockedFinding("absent", gap),),
-        ),
-    )
-    with pytest.raises(ValueError, match="unmatched host context-blocked candidate"):
-        machine.run()
-    state = load_state(tmp_path / ".code-forge/state.json")
-    assert state.l1_evidence_gaps == (gap,)
-    assert not state.converged
-
-
-def test_context_block_without_gap_cannot_leave_previous_pass(tmp_path):
-    from code_forge.machine import ContextBlockedFinding, L1EvidenceBatch
-    from code_forge.state import L1EvidenceGap
-
-    first = _machine(tmp_path, provider=lambda: ([], _complete_excerpts(), Usage(), 0.0))
-    assert first.run() is Verdict.PASS
-    gap = L1EvidenceGap("qodo", "synthetic-context-missing", "c" * 64, 0, "required_context_incomplete")
-    machine = _machine(
-        tmp_path,
-        mode=Mode.CI,
-        provider=lambda: L1EvidenceBatch(
-            [],
-            _complete_excerpts(),
-            Usage(),
-            0.0,
-            (),
-            (ContextBlockedFinding("absent", gap),),
-        ),
-    )
-    with pytest.raises(ValueError, match="unmatched host required-context gap"):
-        machine.run()
-    state = load_state(tmp_path / ".code-forge/state.json")
-    assert state.verdict is Verdict.FAIL and not state.converged
-    assert "unmatched host required-context gap" in state.infra_errors
-    assert state.l1_evidence_record_incomplete
-    checked = run_verify(
-        tmp_path,
-        first.source_hash,
-        parse_diff_files(DIFF),
-        diff_text=DIFF,
-        required_cycles=1,
-        cycles=[1],
-        respect_floor=False,
-    )
-    assert not checked.passed and "incomplete host evidence record" in checked.reason
-
-    def provider():
-        pytest.fail("unidentified incomplete record must not resume provider")
-
-    assert _machine(tmp_path, provider=provider).run() is Verdict.FAIL
-    assert load_state(tmp_path / ".code-forge/state.json").l1_evidence_record_incomplete
-
-
-@pytest.mark.parametrize(
-    "case",
-    [
-        "agree",
-        "different",
-        "missing_context",
-        "extra_context",
-        "budget",
-        "wrong_finding",
-        "missing_root",
-    ],
-)
-def test_native_local_required_context_positive_and_refusal(tmp_path, case):
-    """A fixed toy numeric behavior; the local responder is not a model."""
-    from dataclasses import asdict
-    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-    import threading
-
-    import code_forge.llm_invoke as invoke_module
-    from code_forge.backend import BackendConfig
-    from code_forge.falsify_real import RealFalsifier
-    from code_forge.frozen_source import FrozenSource
-    from code_forge.visible_evidence import LocalReviewContext
-
-    frozen = tmp_path / "frozen"
-    frozen.mkdir()
-
-    def git(*args):
-        return subprocess.check_output(["git", "-C", str(frozen), *args], timeout=10).decode().strip()
-
-    git("init", "-q", "--template=")
-    (frozen / "control.ts").write_text(CONTENT)
-    (frozen / "wrapper.txt").write_text("expected number is set in setting.txt\n")
-    expected_text = "expected = 3\n" if case == "different" else "expected = 2\n"
-    (frozen / "setting.txt").write_text(expected_text)
-    (frozen / "other1.txt").write_text("unrelated note one\n")
-    (frozen / "other2.txt").write_text("unrelated note two\n")
-    git("add", ".")
-    tree = git("write-tree")
-    reader = FrozenSource(
-        frozen, "synthetic-context", tree, blob_limit=4096, cache_limit=8192, git_timeout=5
-    )
-    a = reader.read("control.ts", 2, 2)
-    b = reader.read("wrapper.txt", 1, 1)
-    c = reader.read("setting.txt", 1, 1)
-    d = reader.read("other1.txt", 1, 1)
-    e = reader.read("other2.txt", 1, 1)
-    context = (("r:b", b), ("r:c", c))
-    if case == "missing_context":
-        context = context[:1]
-    elif case == "extra_context":
-        context += (("r:d", d),)
-    finding = StateFinding(
-        id="l1-qodo-toy-number",
-        fingerprint="toy-number",
-        source="L1",
-        disposition=Disposition.UNCERTAIN,
-        file="control.ts",
-        line_range=[2, 2],
-        description="the displayed number differs from the configured fixture number",
-        excerpt=a.text,
-    )
-    prepared_context = LocalReviewContext(
-        finding.id if case != "wrong_finding" else "another-fixture",
-        "r",
-        "r:a",
-        (("r:a", a),),
-        context,
-        (
-            ("ab", frozenset({a.span, b.span})),
-            ("bc", frozenset({b.span, c.span})),
-            ("unrelated", frozenset({d.span, e.span})),
-        ),
-        1 if case == "budget" else 16384,
-    )
-    captured = []
-    shared_transport_calls = []
-    original_transport = invoke_module._invoke_openai
-
-    def shared_transport(*args, **kwargs):
-        shared_transport_calls.append(True)
-        return original_transport(*args, **kwargs)
-
-    class Handler(BaseHTTPRequestHandler):
-        def do_POST(self):
-            body = self.rfile.read(int(self.headers["Content-Length"]))
-            payload = json.loads(body)
-            blocks = payload["messages"][0]["content"]
-            captured.append(blocks)
-            # This responder implements only the toy oracle: compare two
-            # literal expected labels in the manually supplied fixed records.
-            # It is neither a general verifier nor a model.
-            matching = any(
-                item["text"]
-                == json.dumps(
-                    {
-                        "kind": "forge.evidence.v1",
-                        "ref": "r:c",
-                        "span": asdict(c.span),
-                        "source_text": "expected = 3\n",
-                    },
-                    ensure_ascii=True,
-                    sort_keys=True,
-                    allow_nan=False,
-                    separators=(",", ":"),
-                )
-                for item in blocks
-            )
-            verdict = "CONFIRMED" if matching else "DISMISSED"
-            reply = json.dumps(
-                {
-                    "choices": [
-                        {
-                            "index": 0,
-                            "message": {
-                                "content": json.dumps(
-                                    {
-                                        "verdict": verdict,
-                                        "reasoning": "fixed comparison of toy literal values",
-                                    }
-                                )
-                            },
-                            "finish_reason": "stop",
-                        }
-                    ],
-                    "usage": {"prompt_tokens": 1, "completion_tokens": 1},
-                }
-            ).encode()
-            self.send_response(200)
-            self.send_header("Content-Length", str(len(reply)))
-            self.end_headers()
-            self.wfile.write(reply)
-
-        def log_message(self, *_args):
-            pass
-
-    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
-    thread = threading.Thread(target=server.serve_forever, daemon=True)
-    thread.start()
-    review = tmp_path / "review"
-    review.mkdir()
-    try:
-        backend = BackendConfig(
-            name="synthetic-context",
-            type="api",
-            model="fixture",
-            format="openai",
-            base_url=f"http://127.0.0.1:{server.server_port}",
-            stream=False,
-            max_tokens=64,
-        )
-        machine = _machine(
-            review,
-            mode=Mode.CI,
-            provider=lambda: (
-                [finding],
-                [] if case == "missing_root" else _complete_excerpts(),
-                Usage(),
-                0.0,
-            ),
-        )
-        machine.falsifier = RealFalsifier(
-            backend=backend,
-            diff_text=DIFF,
-            local_fixture_context=prepared_context,
-        )
-        with pytest.MonkeyPatch.context() as patch:
-            patch.setattr(invoke_module, "_invoke_openai", shared_transport)
-            verdict = machine.run()
-        state = load_state(review / ".code-forge/state.json")
-        if case in ("agree", "different", "missing_root"):
-            assert len(captured) == 1
-            assert shared_transport_calls == [True]
-            texts = [item["text"] for item in captured[0]]
-            assert texts[1] == "Active evidence (explicit local fixture)"
-            assert texts[3] == "Host required context (not active references)"
-            assert [json.loads(texts[i])["ref"] for i in (2, 4, 5)] == ["r:a", "r:b", "r:c"]
-            assert json.loads(texts[2])["source_text"] == a.text
-            assert json.loads(texts[4])["source_text"] == b.text
-            assert json.loads(texts[5])["source_text"] == c.text
-            assert "unrelated note" not in "".join(texts)
-            stored = next(f for f in state.findings if f.id == finding.id)
-            assert stored.disposition is (
-                Disposition.CONFIRMED if case == "different" else Disposition.DISMISSED
-            )
-            assert verdict is (Verdict.PASS if case == "agree" else Verdict.FAIL)
-            if case == "missing_root":
-                assert state.consecutive_clean_rounds == 0
-                for i in (1, 2, 3):
-                    receipt = json.loads(
-                        (review / ".code-forge/receipts" / f"receipt-c1p{i}.json").read_text()
-                    )
-                    assert receipt["code_excerpts"] == []
-        else:
-            assert captured == []
-            # The budget refusal occurs at final transport admission, before any wire send.
-            assert shared_transport_calls == ([True] if case == "budget" else [])
-            assert verdict is Verdict.FAIL
-            assert not state.converged and state.consecutive_clean_rounds == 0
-            assert (
-                next(f for f in state.findings if f.id == finding.id).disposition
-                is Disposition.UNCERTAIN
-            )
-    finally:
-        server.shutdown()
-        server.server_close()
-        thread.join(timeout=5)
-
-
-def test_context_association_survives_first_checkpoint_and_repeated_resume(tmp_path, monkeypatch):
-    from code_forge.machine import ContextBlockedFinding, L1EvidenceBatch
-    from code_forge.state import L1EvidenceGap
-
-    gap = L1EvidenceGap(
-        "qodo", "synthetic-context-checkpoint", "d" * 64, 0, "required_context_incomplete"
-    )
-    finding = StateFinding(
-        id="l1-qodo-checkpoint",
-        fingerprint="checkpoint-context",
-        source="L1",
-        disposition=Disposition.UNCERTAIN,
-        file="control.ts",
-        line_range=[2, 2],
-        description="synthetic context checkpoint",
-        excerpt="const value = 2;\n",
-    )
-    first = _machine(
-        tmp_path,
-        provider=lambda: L1EvidenceBatch(
-            [finding],
-            _complete_excerpts(),
-            Usage(),
-            0.0,
-            (gap,),
-            (ContextBlockedFinding(finding.id, gap),),
-        ),
-    )
-    path = tmp_path / ".code-forge/state.json"
-    persist = first._persist_state
-    stopped = False
-
-    def interrupt_after_checkpoint():
-        nonlocal stopped
-        persist()
-        if first._state.l1_evidence_gaps and not stopped:
-            raw = json.loads(path.read_text())
-            assert raw["l1_evidence_gaps"][0]["finding_id"] == finding.id
-            stopped = True
-            raise KeyboardInterrupt
-
-    monkeypatch.setattr(first, "_persist_state", interrupt_after_checkpoint)
-    with pytest.raises(KeyboardInterrupt):
-        first.run()
-    assert stopped
-    original = load_state(path)
-    assert original.l1_evidence_gaps[0].finding_id == finding.id
-    assert original.l1_evidence_gaps[0].physical_send_id == gap.physical_send_id
-
-    def provider():
-        pytest.fail("unsupported context recovery must not dispatch a new provider")
-
-    for _ in range(2):
-        assert _machine(tmp_path, provider=provider).run() is Verdict.FAIL
-        stored = load_state(path)
-        assert stored.l1_evidence_gaps == original.l1_evidence_gaps
-        assert not stored.converged
-        assert stored.consecutive_clean_rounds == original.consecutive_clean_rounds
-
-
-def test_context_gap_rejects_conflicting_claimed_identity(tmp_path):
-    from code_forge.machine import ContextBlockedFinding, L1EvidenceBatch
-    from code_forge.state import L1EvidenceGap
-
-    gap = L1EvidenceGap(
-        "qodo",
-        "synthetic-context-conflict",
-        "e" * 64,
-        0,
-        "required_context_incomplete",
-        finding_id="different",
-    )
-    finding = StateFinding(
-        id="l1-qodo-conflict",
-        fingerprint="conflict-context",
-        source="L1",
-        disposition=Disposition.UNCERTAIN,
-        file="control.ts",
-        line_range=[2, 2],
-        description="synthetic context conflict",
-        excerpt="const value = 2;\n",
-    )
-    machine = _machine(
-        tmp_path,
-        mode=Mode.CI,
-        provider=lambda: L1EvidenceBatch(
-            [finding],
-            _complete_excerpts(),
-            Usage(),
-            0.0,
-            (gap,),
-            (ContextBlockedFinding(finding.id, gap),),
-        ),
-    )
-    with pytest.raises(ValueError, match="unmatched host context-blocked candidate"):
-        machine.run()
     stored = load_state(tmp_path / ".code-forge/state.json")
     assert stored.verdict is Verdict.FAIL and not stored.converged
-    assert stored.l1_evidence_gaps[0].finding_id is None
-    assert stored.l1_evidence_gaps[0].physical_send_id == gap.physical_send_id
+    assert any("host evidence gap recovery is unsupported" in e for e in stored.infra_errors)
+    if field == "gaps":
+        assert stored.l1_evidence_gaps == (gap,)
+    else:
+        assert stored.l1_evidence_record_incomplete is True
 
 
-def test_malformed_native_gap_collection_retains_incomplete_record(tmp_path):
-    from code_forge.errors import CorruptedStateError
+def test_ci_after_local_gap_state_fails_closed_and_preserves_gap(tmp_path):
     from code_forge.machine import L1EvidenceBatch
     from code_forge.state import L1EvidenceGap
 
-    first = _machine(tmp_path, provider=lambda: ([], _complete_excerpts(), Usage(), 0.0))
-    assert first.run() is Verdict.PASS
-    gap = L1EvidenceGap("qodo", "synthetic-duplicate", "f" * 64, 0, "unbound")
+    gap = L1EvidenceGap("qodo", "cross-mode-gap", "a" * 64, 0, "unbound")
+    local = _machine(
+        tmp_path,
+        provider=lambda: L1EvidenceBatch([], _complete_excerpts(), Usage(), 0.0, (gap,)),
+    )
+    assert local.run() is Verdict.FAIL
+    state_path = tmp_path / ".code-forge/state.json"
+    assert load_state(state_path).l1_evidence_gaps == (gap,)
+
+    def provider():
+        pytest.fail("CI must not dispatch after a prior unresolved gap")
+
+    ci = _machine(tmp_path, mode=Mode.CI, provider=provider)
+    assert ci.run() is Verdict.FAIL
+    stored = load_state(state_path)
+    assert stored.l1_evidence_gaps == (gap,)
+    assert stored.verdict is Verdict.FAIL and not stored.converged
+
+
+def test_ci_ignores_prior_gap_state_from_another_diff(tmp_path):
+    from code_forge.state import L1EvidenceGap
+
+    gap = L1EvidenceGap("qodo", "other-diff-gap", "c" * 64, 0, "unbound")
+    state_path = tmp_path / ".code-forge" / "state.json"
+    state_path.parent.mkdir(parents=True, exist_ok=True)
+    save_state(
+        State(
+            source_hash=compute_source_hash(git_diff="diff --git a/other b/other\n"),
+            l1_evidence_gaps=(gap,),
+            verdict=Verdict.FAIL,
+        ),
+        state_path,
+    )
     machine = _machine(
         tmp_path,
         mode=Mode.CI,
-        provider=lambda: L1EvidenceBatch([], _complete_excerpts(), Usage(), 0.0, (gap, gap)),
+        provider=lambda: ([], _complete_excerpts(), Usage(), 0.0),
     )
-    with pytest.raises(ValueError, match="duplicate host evidence gap"):
-        machine.run()
-    path = tmp_path / ".code-forge/state.json"
-    state = load_state(path)
-    assert state.l1_evidence_record_incomplete and state.verdict is Verdict.FAIL
+    assert machine.run() is Verdict.PASS
+    stored = load_state(state_path)
+    assert stored.source_hash == machine.source_hash
+    assert not stored.l1_evidence_gaps
+    assert stored.converged
 
-    def verify_prior():
-        return run_verify(
-            tmp_path,
-            first.source_hash,
-            parse_diff_files(DIFF),
-            diff_text=DIFF,
-            required_cycles=1,
-            cycles=[1],
-            respect_floor=False,
-        )
 
-    assert "incomplete host evidence record" in verify_prior().reason
-    data = json.loads(path.read_text())
-    data["l1_evidence_record_incomplete"] = "false"
-    path.write_text(json.dumps(data))
-    assert not verify_prior().passed
-    with pytest.raises(CorruptedStateError, match="completeness marker"):
-        load_state(path)
+@pytest.mark.parametrize(
+    "payload",
+    [
+        b"[]",
+        b"null",
+        b"\xff\xfe",
+        b'{"schema_version": 999}',
+        b'{"schema_version": 1, "findings": "bad"}',
+        b'{"schema_version": 1, "findings": [1]}',
+        b'{"schema_version": 1, "dispositions": []}',
+    ],
+)
+def test_ci_ignores_unreadable_or_old_prior_state(tmp_path, payload):
+    state_path = tmp_path / ".code-forge" / "state.json"
+    state_path.parent.mkdir(parents=True, exist_ok=True)
+    state_path.write_bytes(payload)
+    machine = _machine(
+        tmp_path,
+        mode=Mode.CI,
+        provider=lambda: ([], _complete_excerpts(), Usage(), 0.0),
+    )
+    assert machine.run() is Verdict.PASS
+
+
+def test_ci_ignores_deeply_nested_prior_state(tmp_path):
+    state_path = tmp_path / ".code-forge" / "state.json"
+    state_path.parent.mkdir(parents=True, exist_ok=True)
+    state_path.write_bytes(b"[" * 10000)
+    machine = _machine(
+        tmp_path,
+        mode=Mode.CI,
+        provider=lambda: ([], _complete_excerpts(), Usage(), 0.0),
+    )
+    assert machine.run() is Verdict.PASS
+
+
+def test_ci_ignores_unreadable_prior_state_file(tmp_path, monkeypatch):
+    state_path = tmp_path / ".code-forge" / "state.json"
+    state_path.parent.mkdir(parents=True, exist_ok=True)
+    state_path.write_text('{"schema_version": 1}', encoding="utf-8")
+    original = Path.read_bytes
+    denied = []
+
+    def read_bytes(self):
+        if self == state_path and not denied:
+            denied.append(True)
+            raise PermissionError("denied")
+        return original(self)
+
+    monkeypatch.setattr(Path, "read_bytes", read_bytes)
+    machine = _machine(
+        tmp_path,
+        mode=Mode.CI,
+        provider=lambda: ([], _complete_excerpts(), Usage(), 0.0),
+    )
+    assert machine.run() is Verdict.PASS
+
+
+def test_execute_round_refuses_to_discard_seeded_gap(tmp_path):
+    from code_forge.state import L1EvidenceGap
+
+    gap = L1EvidenceGap("qodo", "round-guard", "b" * 64, 0, "unbound")
+    machine = _machine(tmp_path)
+    machine._state.l1_evidence_gaps = (gap,)
+    with pytest.raises(RuntimeError, match="cannot be discarded"):
+        machine._execute_round(0)
+    assert machine._state.l1_evidence_gaps == (gap,)
+
+
+def test_l1_phase_begin_review_refusal_does_not_cancel_existing_review(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    from code_forge import review_send_admission
+    from code_forge.llm_invoke import LLMInvokeError
+
+    cancelled = []
+
+    class Controller:
+        def begin_review(self):
+            raise LLMInvokeError(
+                "previous review work is still active", retryable=False, kind="send_budget"
+            )
+
+        def cancel(self):
+            cancelled.append(True)
+
+    binding = SimpleNamespace(controller=Controller())
+    monkeypatch.setattr(review_send_admission, "capture_admission", lambda: binding)
+    machine = _machine(tmp_path, provider=lambda: pytest.fail("provider must not run"))
+    with pytest.raises(LLMInvokeError, match="previous review work"):
+        machine._run_l1_phase()
+    assert cancelled == []
+
+
+def test_l1_phase_cancels_after_review_started_when_body_fails(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    from code_forge import review_send_admission
+
+    cancelled = []
+
+    class Controller:
+        limits = SimpleNamespace(speculative_pipeline=False)
+
+        def begin_review(self):
+            pass
+
+        def cancel(self):
+            cancelled.append(True)
+
+    binding = SimpleNamespace(controller=Controller())
+    monkeypatch.setattr(review_send_admission, "capture_admission", lambda: binding)
+
+    def provider():
+        raise RuntimeError("body failed")
+
+    machine = _machine(tmp_path, provider=provider)
+    with pytest.raises(RuntimeError, match="body failed"):
+        machine._run_l1_phase()
+    assert cancelled == [True]
+
+
+def test_l1_phase_orders_finish_review_before_prepare_and_passes_worker_limit(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    from code_forge import review_send_admission
+    from code_forge.machine import _falsify_worker_limit
+
+    events = []
+    seen_workers = []
+
+    class Controller:
+        def begin_review(self):
+            events.append("begin_review")
+
+        def finish_review(self):
+            events.append("finish_review")
+
+        def cancel(self):
+            events.append("cancel")
+
+    class Pipeline:
+        verdict = None
+
+        def fatal_observed(self):
+            events.append("fatal_observed")
+
+        def finish_acquisition(self):
+            events.append("finish_acquisition")
+
+        def prepare(self, candidates, *, context_blocked_ids=None):
+            events.append(("prepare", context_blocked_ids))
+            self.finish_acquisition()
+            return False
+
+        def close(self, *, aborted):
+            events.append(("close", aborted))
+
+    pipeline = Pipeline()
+
+    def make_pipeline(provider, falsifier, workers, audit):
+        seen_workers.append(workers)
+        return pipeline
+
+    binding = SimpleNamespace(controller=Controller())
+    monkeypatch.setattr(review_send_admission, "capture_admission", lambda: binding)
+    monkeypatch.setattr("code_forge.review_pipeline.make_pipeline", make_pipeline)
+    machine = _machine(tmp_path, provider=lambda: ([], _complete_excerpts(), Usage(), 0.0))
+    findings, _ = machine._run_l1_phase()
+    assert findings == []
+    assert seen_workers == [_falsify_worker_limit(machine.falsifier)]
+    assert 0 < seen_workers[0] < 2**30
+    assert events == [
+        "begin_review",
+        "finish_acquisition",
+        "finish_review",
+        ("prepare", set()),
+        "finish_acquisition",
+        ("close", False),
+    ]
+
+
+@pytest.mark.parametrize("observed", [([], []), ([], [], Usage(), 0.0, ())])
+def test_l1_provider_rejects_unexpected_batch_shape(tmp_path, observed):
+    machine = _machine(tmp_path, provider=lambda: observed)
+    with pytest.raises(TypeError, match="4-tuple or L1EvidenceBatch"):
+        machine._run_l1_phase()
+
+
+def test_falsify_worker_limit_has_explicit_ceiling(monkeypatch):
+    from types import SimpleNamespace
+
+    from code_forge.machine import _falsify_worker_limit, _falsify_workers
+
+    api = SimpleNamespace(_backend=SimpleNamespace(type="api"))
+    cli = SimpleNamespace(_backend=SimpleNamespace(type="cli"))
+    monkeypatch.setenv("FORGE_FALSIFY_WORKERS", "7")
+    assert _falsify_worker_limit(api) == 7
+    assert _falsify_workers(2, api) == 2
+    assert _falsify_worker_limit(cli) == 1
+    monkeypatch.setenv("FORGE_FALSIFY_WORKERS", "bogus")
+    assert _falsify_worker_limit(api) == 1
+    monkeypatch.setenv("FORGE_FALSIFY_WORKERS", str(10**9))
+    assert _falsify_worker_limit(api) == 1024
+    assert _falsify_workers(5000, api) == 1024

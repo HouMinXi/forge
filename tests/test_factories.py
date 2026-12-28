@@ -1194,6 +1194,123 @@ class TestParallelL1:
         assert len(l1) == 2
         breaker.record_other_error.assert_called_once()
 
+    def test_grouped_concurrent_pass_failure_isolation_api(self):
+        """Grouped concurrent pass failures become INFRA without aborting peers."""
+        from unittest.mock import MagicMock, patch
+
+        from code_forge.factories import _CONCURRENT_GROUP_DISPATCH, build_l1_provider
+        from code_forge.llm_invoke import LLMInvokeError
+
+        def mock_invoke(prompt, **kw):
+            if "senior engineer" in prompt:
+                raise LLMInvokeError("expert timeout", is_timeout=True)
+            if "structural code reviewer" in prompt:
+                return _stub_llm_response(
+                    [{"file": "src/a.py", "line": 1, "severity": "P2", "description": "qodo-finding"}],
+                    self._EXCERPTS,
+                )
+            return _stub_llm_response(
+                [{"file": "src/a.py", "line": 3, "severity": "P2", "description": "adv-finding"}],
+                self._EXCERPTS,
+            )
+
+        resolved = _make_resolved_with_diff(_TWO_FILE_DIFF)
+        breaker = MagicMock()
+        token = _CONCURRENT_GROUP_DISPATCH.set(True)
+        try:
+            with patch("code_forge.llm_invoke.llm_invoke", side_effect=mock_invoke):
+                provider = build_l1_provider(
+                    "auto", resolved, backend=self._api_backend(), breaker=breaker
+                )
+                findings, _, _, _ = provider()
+        finally:
+            _CONCURRENT_GROUP_DISPATCH.reset(token)
+
+        infra = [f for f in findings if f.source == "INFRA"]
+        assert len(infra) == 1
+        assert "expert" in infra[0].id
+        l1 = [f for f in findings if f.source == "L1"]
+        assert len(l1) == 2
+        breaker.record_timeout.assert_called_once()
+
+    def test_grouped_concurrent_base_exception_waits_for_peers(self):
+        """A non-Exception pass failure is re-raised only after peers finish."""
+        import threading
+        import time
+        from unittest.mock import MagicMock, patch
+
+        from code_forge.factories import _CONCURRENT_GROUP_DISPATCH, build_l1_provider
+
+        peer_done = threading.Event()
+
+        def mock_invoke(prompt, **kw):
+            if "senior engineer" in prompt:
+                raise KeyboardInterrupt("stop")
+            time.sleep(0.05)
+            peer_done.set()
+            return _stub_llm_response([], self._EXCERPTS)
+
+        resolved = _make_resolved_with_diff(_TWO_FILE_DIFF)
+        breaker = MagicMock()
+        token = _CONCURRENT_GROUP_DISPATCH.set(True)
+        try:
+            with patch("code_forge.llm_invoke.llm_invoke", side_effect=mock_invoke):
+                provider = build_l1_provider(
+                    "auto", resolved, backend=self._api_backend(), breaker=breaker
+                )
+                with pytest.raises(KeyboardInterrupt):
+                    provider()
+        finally:
+            _CONCURRENT_GROUP_DISPATCH.reset(token)
+        assert peer_done.is_set()
+
+    @pytest.mark.parametrize("error_type", [RuntimeError, KeyboardInterrupt])
+    def test_grouped_concurrent_thread_start_failure(self, error_type):
+        """A pass thread that cannot start is reported without leaking peers."""
+        import threading
+        from unittest.mock import MagicMock, patch
+
+        from code_forge.factories import _CONCURRENT_GROUP_DISPATCH, build_l1_provider
+
+        def mock_invoke(prompt, **kw):
+            return _stub_llm_response([], self._EXCERPTS)
+
+        resolved = _make_resolved_with_diff(_TWO_FILE_DIFF)
+        breaker = MagicMock()
+        original_start = threading.Thread.start
+        calls = {"n": 0}
+
+        def start(thread):
+            calls["n"] += 1
+            if calls["n"] == 2:
+                raise error_type("cannot start thread")
+            return original_start(thread)
+
+        token = _CONCURRENT_GROUP_DISPATCH.set(True)
+        try:
+            with (
+                patch("code_forge.llm_invoke.llm_invoke", side_effect=mock_invoke),
+                patch("code_forge.factories.threading.Thread.start", start),
+            ):
+                provider = build_l1_provider(
+                    "auto", resolved, backend=self._api_backend(), breaker=breaker
+                )
+                if error_type is KeyboardInterrupt:
+                    with pytest.raises(KeyboardInterrupt):
+                        provider()
+                else:
+                    findings, _, _, _ = provider()
+        finally:
+            _CONCURRENT_GROUP_DISPATCH.reset(token)
+        if error_type is RuntimeError:
+            infra = [f for f in findings if f.source == "INFRA"]
+            assert len(infra) == 1
+            assert "RuntimeError" in infra[0].description
+            assert calls["n"] == 3
+        else:
+            assert calls["n"] == 2
+        assert not [t for t in threading.enumerate() if t.name.startswith("forge-c1-pass")]
+
     def test_unexpected_exception_isolation_cli(self):
         """Serial CLI path: one pass crashing leaves the other passes."""
         from unittest.mock import MagicMock, patch

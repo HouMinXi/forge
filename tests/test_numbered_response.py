@@ -135,6 +135,13 @@ def test_raw_ref_count_counts_duplicates_before_dedup():
     assert parse(body).slots[0].refs == ("e1",) * 3
 
 
+def test_slot_does_not_duplicate_envelope_response_digest():
+    body = json.dumps({"findings": [finding()]}).encode()
+    output = parse(body)
+    assert output.response_sha256 == hashlib.sha256(body).hexdigest()
+    assert not hasattr(output.slots[0], "response_sha256")
+
+
 def test_bounded_shape():
     with pytest.raises(ResponseContractError, match="raw candidate count"):
         parse(json.dumps({"findings": [finding()] * 5}).encode())

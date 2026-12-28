@@ -64,11 +64,10 @@ def _schema_validate(doc: dict) -> None:
     Draft202012Validator(SCHEMA).validate(doc)
 
 
-def _loader_accepts(yaml_text: str) -> bool:
-    """Write yaml_text to a temp file, call load_gate_config, return True if ok.
+def _loader_error(yaml_text: str) -> str | None:
+    """Write yaml_text to a temp file, call load_gate_config, return ValueError text.
 
-    Catches ValueError and returns False. Does NOT catch FileNotFoundError
-    (that would mask a path bug).
+    Does NOT catch FileNotFoundError (that would mask a path bug).
     """
     fd, path = tempfile.mkstemp(suffix=".yaml")
     try:
@@ -76,9 +75,9 @@ def _loader_accepts(yaml_text: str) -> bool:
         os.close(fd)
         fd = -1
         load_gate_config(pathlib.Path(path))
-        return True
-    except ValueError:
-        return False
+        return None
+    except ValueError as exc:
+        return str(exc)
     finally:
         if fd != -1:
             os.close(fd)
@@ -86,6 +85,10 @@ def _loader_accepts(yaml_text: str) -> bool:
             os.unlink(path)
         except OSError:
             pass
+
+
+def _loader_accepts(yaml_text: str) -> bool:
+    return _loader_error(yaml_text) is None
 
 
 def _backends_accept(data: dict) -> bool:
@@ -213,7 +216,7 @@ def test_hook_review_policy(policy: str) -> None:
     assert _loader_accepts(VALID_YAML_WITH_TEST + f"review_policy: {policy}\n")
 
 
-@pytest.mark.parametrize("policy", [None, False, "off", "unknown"])
+@pytest.mark.parametrize("policy", [None, False, "", 1, True, [], {}, "off", "unknown", "FORGE"])
 def test_invalid_hook_review_policy(policy) -> None:
     with pytest.raises(jsonschema.ValidationError):
         _schema_validate({"review_policy": policy})
@@ -990,22 +993,15 @@ def test_mutation_command_schema_loader_boundaries() -> None:
     newline_doc = {"test": {"command": ["pytest"], "mutation_command": ["pytest", "a\nb"]}}
     _schema_validate(newline_doc)
     assert not _loader_accepts(json.dumps(newline_doc))
-    for command in (["echo", "a;rm"], ["unknown-runner"]):
+    for command in (["pytest", "a;rm"], ["unknown-runner"]):
         doc = {"test": {"command": ["pytest"], "mutation_command": command}}
         _schema_validate(doc)
-        assert not _loader_accepts(json.dumps(doc))
-
-
-def test_review_policy_schema_loader_matrix() -> None:
-    for value in ("forge", "six-lens", "either"):
-        doc = {"test": {"command": ["pytest"]}, "review_policy": value}
-        _schema_validate(doc)
-        assert _loader_accepts(json.dumps(doc))
-    for value in (None, "", 1, True, [], {}, "FORGE"):
-        doc = {"test": {"command": ["pytest"]}, "review_policy": value}
-        with pytest.raises(jsonschema.ValidationError):
-            _schema_validate(doc)
-        assert not _loader_accepts(json.dumps(doc))
+        error = _loader_error(json.dumps(doc))
+        assert error is not None
+        if command[0] == "pytest":
+            assert "metacharacter" in error
+        else:
+            assert "Unknown test runner" in error
 
 
 def test_integer_float_comment_lists_expected_fields() -> None:

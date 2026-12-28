@@ -108,10 +108,17 @@ review: `command`, `mutation_command`, `timeout_seconds`,
 `mutation_max_children`, `mutation_memory_limit_mb`,
 `mutation_skip_globs`/`mutation_include_globs`. This covers L2 mutation
 (inline and the CI detached launch), FIXVAL and INDEX/COMMIT admission.
-`gate-check` reads the full workspace `test.*` and checks command safety
-when it runs the command; top-level `kernel_context` is validated during
-configuration loading. `env`, `cwd` and `source_patterns` are simply not
-listed among the review-time keys above.
+`gate-check` reads the workspace `test.*` keys it executes (`command`,
+`timeout_seconds`, `env`, `cwd`, `source_patterns`) and checks command safety
+when it runs the command. Top-level `kernel_context` is validated by
+`gate-check` and the review kernel-context setup when they read it, not by
+`load_gate_config`. `env`, `cwd` and `source_patterns` are simply not listed
+among the review-time keys above. `load_gate_config` validates hook-only keys
+(`review_policy`, `non_ascii`, `presubmit`) and mutation keys for the
+consumers that need them; `gate-check` skips both hook-only and mutation-only
+validation, and review-time `test.*` loading skips hook-only validation.
+Review-time raw gate loading (`load_trusted_gate_data`)
+reads only the requested review keys and does not validate `review_policy`.
 `trust` records hash only the `backends` block, so they do not cover `test.*`.
 
 | Situation | gate.yaml used |
@@ -157,6 +164,32 @@ paths are empty directories in this snapshot; their checkout contents are not
 copied or fetched. Tests that need those contents must still pass the baseline
 check before a commit can proceed.
 
+### Git repository-selection environment
+
+The shared Git helpers in `code_forge.git` ignore inherited
+repository-selection environment variables (`GIT_DIR`, `GIT_WORK_TREE`,
+`GIT_COMMON_DIR`, `GIT_OBJECT_DIRECTORY`, `GIT_ALTERNATE_OBJECT_DIRECTORIES`,
+`GIT_NAMESPACE`, `GIT_SHALLOW_FILE`) and `GIT_EXTERNAL_DIFF`, while keeping
+Git configuration variables (including `GIT_CONFIG_GLOBAL`,
+`GIT_CONFIG_NOSYSTEM` and `GIT_CONFIG_COUNT`/`KEY_*`/`VALUE_*`) by contract.
+This applies to `write_tree`, `git_output`, `run_git_diff`, `is_git_repo`,
+`resolve_git_ref`, `tree_of`, `read_diff_blob`, `git_diff`, `cached_diff`,
+`working_tree_diff`, `git_blame` and `repository_root`, so a caller always
+acts on the directory it names instead of an external repository selected by
+the environment. Direct Git subprocesses across the package (CLI repository
+and diff queries, context sources, conventions resolver, e2e evidence/record,
+eval helpers, factories restore, fixval, install hooks, L2 snapshot reuse,
+ledger, MCP server, mutation guards, staged mutation, and gate-check) use the
+same environment; a few modules use a stricter custom environment (for example
+`install_hooks` also drops `GIT_CONFIG_COUNT`/`GIT_CONFIG_PARAMETERS`/
+`GIT_CONFIG_KEY_*`/`GIT_CONFIG_VALUE_*` injection while keeping
+`GIT_CONFIG_GLOBAL`/`GIT_CONFIG_NOSYSTEM`, and some read-only helpers strip all
+`GIT_*` variables). `run_git_diff` and the gate-check staged diff pass
+`--no-ext-diff --no-textconv` so preserved Git configuration cannot invoke an
+external diff driver. Diff and index reads preserve `GIT_INDEX_FILE` for
+partial commits; `write_tree` copies the caller's index to a private temporary
+file and replaces `GIT_INDEX_FILE` only for the private `write-tree` call.
+
 ## Commit review policy
 
 Set `review_policy` at the top level of `.code-forge/gate.yaml`, alongside
@@ -182,7 +215,10 @@ own evidence. To restore the default, remove the setting and reinstall.
 
 The policy does not change the review performed by `code-forge review`, ordinary
 `code-forge verify`, or the `review_lenses` prompt option. An invalid policy
-still fails configuration loading. Existing exemptions, text checks,
+still fails full gate configuration loading (`load_gate_config`, used by
+`install-hooks` and `doctor`). Review-time `test.*` loading and raw review gate
+loading do not consume `review_policy`, so they ignore an invalid value there.
+Existing exemptions, text checks,
 presubmit commands, staged mutation checks, chained hooks, the test gate and
 commit signing settings are unchanged. A failed test does not trigger a
 second review route.

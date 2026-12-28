@@ -13,6 +13,8 @@ Exported symbols:
 
 from __future__ import annotations
 
+from .git import git_subprocess_env
+
 import hashlib
 import json
 import os
@@ -861,7 +863,7 @@ def _run_git_object_probe(repo_path: Path, *args: str) -> subprocess.CompletedPr
     below has the same effect on those versions, so drop the switch and retry
     once instead of abandoning the proof.
     """
-    env = {**os.environ, "GIT_NO_LAZY_FETCH": "1"}
+    env = {**git_subprocess_env(keep_index=True), "GIT_NO_LAZY_FETCH": "1"}
     command = ["git", "--no-lazy-fetch", "-C", str(repo_path), *args]
     result = subprocess.run(
         command,
@@ -925,6 +927,7 @@ def _git_index_generation(repo_path: Path) -> Optional[tuple[int, int, int, int,
             capture_output=True,
             timeout=5,
             check=False,
+            env=git_subprocess_env(keep_index=True),
         )
         if proc.returncode != 0 or not isinstance(proc.stdout, bytes):
             return None
@@ -1177,7 +1180,7 @@ def _passive_git_listing(repo_path: Path, *args: str) -> subprocess.CompletedPro
 
     See ``_run_git_object_probe`` for why a 129 is retried without the switch.
     """
-    env = {**os.environ, "GIT_NO_LAZY_FETCH": "1"}
+    env = {**git_subprocess_env(keep_index=True), "GIT_NO_LAZY_FETCH": "1"}
     base = [
         "git",
         "-C",
@@ -1243,6 +1246,7 @@ def _git_filter_config_absent(repo_path: Path) -> bool:
             capture_output=True,
             timeout=5,
             check=False,
+            env=git_subprocess_env(),
         )
     except (OSError, subprocess.TimeoutExpired):
         return False
@@ -1485,6 +1489,7 @@ def _get_git_commit(repo_path: Path) -> str:
             errors="replace",
             timeout=5,
             check=False,
+            env=git_subprocess_env(),
         )
         return proc.stdout.strip() if proc.returncode == 0 else "no-git"
     except (subprocess.TimeoutExpired, FileNotFoundError):

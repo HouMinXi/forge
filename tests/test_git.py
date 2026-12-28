@@ -8,6 +8,7 @@ from unittest.mock import MagicMock, call, patch
 import pytest
 
 from code_forge.git import (
+    git_subprocess_env,
     _BLOB_TEXT_ENCODING,
     _UNKNOWN_BLAME,
     git_blame,
@@ -118,12 +119,13 @@ class TestRunGitDiff:
         )
         result = run_git_diff()
         mock_run.assert_called_once_with(
-            ["git", "diff", "-U0", "HEAD"],
+            ["git", "diff", "-U0", "--no-ext-diff", "--no-textconv", "HEAD"],
             capture_output=True,
             text=True,
             encoding="utf-8",
             errors="replace",
             check=False,
+            env=git_subprocess_env(keep_index=True),
         )
         assert result == "diff --git a/f.py b/f.py\n"
 
@@ -178,12 +180,13 @@ class TestRunGitDiff:
         )
         run_git_diff("--staged")
         mock_run.assert_called_once_with(
-            ["git", "diff", "-U0", "--staged"],
+            ["git", "diff", "-U0", "--no-ext-diff", "--no-textconv", "--staged"],
             capture_output=True,
             text=True,
             encoding="utf-8",
             errors="replace",
             check=False,
+            env=git_subprocess_env(keep_index=True),
         )
 
     @patch("code_forge.git.subprocess.run")
@@ -197,12 +200,13 @@ class TestRunGitDiff:
         )
         run_git_diff("HEAD", extra_args=["--name-only"])
         mock_run.assert_called_once_with(
-            ["git", "diff", "-U0", "HEAD", "--name-only"],
+            ["git", "diff", "-U0", "--name-only", "--no-ext-diff", "--no-textconv", "HEAD"],
             capture_output=True,
             text=True,
             encoding="utf-8",
             errors="replace",
             check=False,
+            env=git_subprocess_env(keep_index=True),
         )
 
     @patch("code_forge.git.subprocess.run")
@@ -389,6 +393,7 @@ class TestGitBlame:
             errors="replace",
             check=False,
             timeout=60,
+            env=git_subprocess_env(),
         )
 
     @patch("code_forge.git.shutil.which", return_value=None)
@@ -1042,6 +1047,7 @@ class TestReadDiffBlob:
                 encoding="utf-8",
                 check=False,
                 timeout=5,
+                env=git_subprocess_env(),
             ),
             call(
                 ["git", "--no-replace-objects", "cat-file", "blob", oid],
@@ -1049,6 +1055,7 @@ class TestReadDiffBlob:
                 capture_output=True,
                 check=False,
                 timeout=5,
+                env=git_subprocess_env(),
             ),
         ]
 

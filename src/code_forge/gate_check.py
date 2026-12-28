@@ -32,6 +32,8 @@ from ._gate_pytest import (
     run_captured_pytest,
 )
 from .exit_codes import EXIT_FAIL, EXIT_PASS
+from .git import git_subprocess_env
+from .review_policy import validate_review_policy
 
 
 class InvalidTestConfig(ValueError):
@@ -101,25 +103,14 @@ def _validate_mutation_test_keys(test: Mapping) -> None:
 
 
 def _validate_command_list(command: object, label: str) -> None:
-    if not isinstance(command, list):
-        raise ValueError(f"'{label}' must be a list")  # noqa: TRY004
-    if not command:
-        raise ValueError(f"'{label}' cannot be empty")
-    for arg in command:
-        if not isinstance(arg, str):
-            raise ValueError(f"'{label}' elements must be strings")  # noqa: TRY004
+    mutation_config.validate_command_list(command, label)
 
 
 def _validate_timeout_value(value: object, label: str, error_type: type[ValueError]) -> None:
     # Error wording is part of the public loader contract; error_type keeps
     # the typed exception category for install-hooks diagnostics.
     try:
-        if value is False:
-            raise ValueError(f"{label} must be positive")
-        if not isinstance(value, int) or isinstance(value, bool):
-            raise ValueError(f"{label} must be an integer")  # noqa: TRY004
-        if not mutation_config.is_positive_int(value):
-            raise ValueError(f"{label} must be positive")
+        mutation_config.validate_timeout_value(value, label)
     except ValueError as exc:
         raise error_type(str(exc)) from exc
 
@@ -127,12 +118,19 @@ def _validate_timeout_value(value: object, label: str, error_type: type[ValueErr
 def load_gate_config(
     config_path: str | Path,
     fs_open=open,
+    *,
+    validate_hook_keys: bool = True,
+    validate_mutation_keys: bool = True,
 ) -> dict:
     """Load and validate gate.yaml config.
 
     Args:
         config_path: path to gate.yaml
         fs_open: file open callable (injected for testing)
+        validate_hook_keys: validate hook-only top-level keys (review_policy,
+            non_ascii, presubmit); consumers that do not read them may skip
+        validate_mutation_keys: validate mutation-only test.* keys; consumers
+            that do not run mutation may skip
 
     Returns:
         dict with validated test config
@@ -172,7 +170,7 @@ def load_gate_config(
     except ValueError as exc:
         raise InvalidTestConfig(str(exc)) from exc
 
-    if "mutation_command" in test:
+    if "mutation_command" in test and validate_mutation_keys:
         try:
             _validate_command_list(test["mutation_command"], "test.mutation_command")
         except ValueError as exc:
@@ -187,7 +185,7 @@ def load_gate_config(
         except ValueError as exc:
             raise InvalidMutationTestConfig(f"'test.mutation_command': {exc}") from exc
 
-    if "mutation_baseline_timeout_seconds" in test:
+    if "mutation_baseline_timeout_seconds" in test and validate_mutation_keys:
         _validate_timeout_value(
             test["mutation_baseline_timeout_seconds"],
             "'test.mutation_baseline_timeout_seconds'",
@@ -213,24 +211,23 @@ def load_gate_config(
         if not isinstance(entries, list) or not all(isinstance(e, str) for e in entries):
             raise InvalidTestConfig("'test.also_copy' must be a list of strings")
 
-    try:
-        _validate_mutation_test_keys(test)
-    except ValueError as exc:
-        raise InvalidMutationTestConfig(str(exc)) from exc
+    if validate_mutation_keys:
+        try:
+            _validate_mutation_test_keys(test)
+        except ValueError as exc:
+            raise InvalidMutationTestConfig(str(exc)) from exc
 
     # Validate optional non_ascii field (top-level)
-    if "non_ascii" in data:
+    if validate_hook_keys and "non_ascii" in data:
         if data["non_ascii"] not in ("ai-smell", "strict"):
             raise ValueError("non_ascii must be 'ai-smell' or 'strict', got: %r" % data["non_ascii"])
 
     # Validate optional review_policy field (top-level); explicit null is invalid.
-    if "review_policy" in data:
-        from .review_policy import validate_review_policy
-
+    if validate_hook_keys and "review_policy" in data:
         validate_review_policy(data["review_policy"])
 
     # Validate optional presubmit section
-    if "presubmit" in data:
+    if validate_hook_keys and "presubmit" in data:
         try:
             if not isinstance(data["presubmit"], list):
                 raise ValueError(  # noqa: TRY004
@@ -381,6 +378,7 @@ def _git_out(source_root, *args) -> subprocess.CompletedProcess:
             errors="surrogateescape",
             timeout=10,
             check=False,
+            env=git_subprocess_env(keep_index=True),
         )
     except (OSError, subprocess.TimeoutExpired) as exc:
         raise UntrustedGateConfigError(f"cannot inspect .code-forge/gate.yaml with git: {exc}") from exc
@@ -509,7 +507,11 @@ def _read_gate_nofollow(
 def _parse_validated(label, text: str) -> dict:
     import io
 
-    return load_gate_config(label, fs_open=lambda *_a, **_k: io.StringIO(text))
+    return load_gate_config(
+        label,
+        fs_open=lambda *_a, **_k: io.StringIO(text),
+        validate_hook_keys=False,
+    )
 
 
 def _parse_raw(label, text: str) -> dict:
@@ -725,7 +727,7 @@ def load_trusted_gate_config(
         if expected_sha256 is not None:
             return _load_gate_nofollow(source_root, expected_sha256=expected_sha256, parse=_parse)
         if _parse is _parse_validated:
-            return load_gate_config(working)
+            return load_gate_config(working, validate_hook_keys=False)
         with open(working, encoding="utf-8") as handle:
             return _parse(working, handle.read())
     tracked = _refuse_linked_gate(source_root, base_sha)
@@ -1536,7 +1538,7 @@ def run_gate_check(
     # FAIL-OPEN guard: catch config/parse errors -> BLOCK (exit 1)
     try:
         config_path = cwd / ".code-forge" / "gate.yaml"
-        config = load_gate_config(config_path)
+        config = load_gate_config(config_path, validate_hook_keys=False, validate_mutation_keys=False)
         from .kernel_context import validate_kernel_context
         from .trust import is_trusted_kernel_context
         from .workspace import resolve_workspace
@@ -1573,11 +1575,21 @@ def run_gate_check(
     # is never quoted, so names with non-ASCII or control characters stay literal.
     try:
         result = subprocess.run(
-            ["git", "diff", "--cached", "--no-relative", "--name-only", "-z"],
+            [
+                "git",
+                "diff",
+                "--cached",
+                "--no-relative",
+                "--no-ext-diff",
+                "--no-textconv",
+                "--name-only",
+                "-z",
+            ],
             capture_output=True,
             check=False,
             cwd=str(cwd),
             timeout=5,
+            env=git_subprocess_env(keep_index=True),
         )
         if result.returncode != 0:
             err = result.stderr.decode("utf-8", errors="replace").strip()
@@ -1811,6 +1823,7 @@ def _baseline_pack_files(source_root, base_sha: str, name: str) -> dict[str, byt
                 capture_output=True,
                 timeout=10,
                 check=False,
+                env=git_subprocess_env(),
             )
         except subprocess.TimeoutExpired as exc:
             # #177: a reported refusal (infra error), not a crash of the round.

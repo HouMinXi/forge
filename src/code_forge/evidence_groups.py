@@ -42,6 +42,13 @@ class GroupIndex(Generic[T]):
         )
 
     def close(self, seeds: Iterable[T], *, excluded_groups: Iterable[str] = ()) -> Closure[T]:
+        """Expand seeds through declared groups.
+
+        ``excluded_groups`` explicitly seeds every member of each named group
+        before closure. It is a public library API for callers that must
+        include an excluded group's full membership; no production caller
+        passes it today, and tests exercise the contract directly.
+        """
         members = set(seeds)
         for key in excluded_groups:
             if key not in self.groups:

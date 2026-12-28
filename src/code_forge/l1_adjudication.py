@@ -29,6 +29,16 @@ class AdjudicationBatch:
     evidence_incomplete: list[str]
 
 
+def _diagnostic(exc, audit_scope):
+    if audit_scope is None:
+        return exc
+    from .invocation_review import failure_label, strict_failure
+
+    if strict_failure(audit_scope, exc):
+        raise exc
+    return failure_label(exc)
+
+
 def adjudicate_candidates(
     candidates: list[StateFinding],
     falsifier: Falsifier,
@@ -140,14 +150,7 @@ def adjudicate_candidates(
                 % (i, total, f.disposition, time.monotonic() - t_falsify)
             )
         except (FalsifyProtocolError, InvalidJSONResponseError) as exc:
-            if audit_scope is not None:
-                from .invocation_review import failure_label, strict_failure
-
-                if strict_failure(audit_scope, exc):
-                    raise
-                diagnostic = failure_label(exc)
-            else:
-                diagnostic = exc
+            diagnostic = _diagnostic(exc, audit_scope)
             # The backend answered, but not in the contract (non-dict,
             # invalid JSON, no verdict key, unknown verdict). Same infra routing as
             # an outage so the convergence guard sees it, but named
@@ -170,14 +173,7 @@ def adjudicate_candidates(
                 "falsify %d/%d: %s (%.1fs)" % (i, total, display_failure, time.monotonic() - t_falsify)
             )
         except LLMInvokeError as exc:
-            if audit_scope is not None:
-                from .invocation_review import failure_label, strict_failure
-
-                if strict_failure(audit_scope, exc):
-                    raise
-                diagnostic = failure_label(exc)
-            else:
-                diagnostic = exc
+            diagnostic = _diagnostic(exc, audit_scope)
             # No usable verdict was acquired. Describe the observed
             # cause without changing failure routing or clean credit.
             if exc.is_timeout:
@@ -215,14 +211,7 @@ def adjudicate_candidates(
                 "falsify %d/%d: %s (%.1fs)" % (i, total, display_failure, time.monotonic() - t_falsify)
             )
         except RuntimeError as exc:
-            if audit_scope is not None:
-                from .invocation_review import failure_label, strict_failure
-
-                if strict_failure(audit_scope, exc):
-                    raise
-                diagnostic = failure_label(exc)
-            else:
-                diagnostic = exc
+            diagnostic = _diagnostic(exc, audit_scope)
             f.disposition = Disposition.UNCERTAIN
             f.error = f"falsify() raised: {diagnostic}"
             with _lock:

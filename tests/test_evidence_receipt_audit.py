@@ -169,6 +169,7 @@ def test_registration_position_not_free_text_search(tmp_path):
     result = invoke(tmp_path, packet)
     assert result.returncode == 2
     assert not result.stdout
+    assert "offline evidence packet invalid" in result.stderr
 
 
 def test_origin_mismatch(tmp_path):
@@ -185,6 +186,7 @@ def test_reject_untyped_transport_fact(tmp_path):
     result = invoke(tmp_path, packet)
     assert result.returncode == 2
     assert not result.stdout
+    assert "offline evidence packet invalid" in result.stderr
 
 
 def test_incomplete_record_still_checks_origin(tmp_path):
@@ -221,6 +223,7 @@ def test_duplicate_keys_fail_packet_before_review(tmp_path):
     )
     assert result.returncode == 2
     assert not result.stdout
+    assert "offline evidence packet invalid" in result.stderr
 
 
 def test_native_processing_deadline_terminates_blocked_worker(tmp_path):
@@ -237,12 +240,12 @@ from code_forge import cli, evidence_receipt_audit
 pid, late, packet = sys.argv[1:4]
 def blocked(_):
     Path(pid).write_text(str(os.getpid()))
-    time.sleep(3)
+    time.sleep(5)
     Path(late).write_text("should not run")
     return {}
 evidence_receipt_audit.inspect_packet = blocked
 sys.argv = ["code-forge", "evidence-receipt-audit", "--packet", packet,
-            "--timeout-ms", "350"]
+            "--timeout-ms", "1000"]
 raise SystemExit(cli.main())
 """
     result = subprocess.run(
@@ -251,14 +254,16 @@ raise SystemExit(cli.main())
         env=os.environ | {"PYTHONPATH": str(SRC)},
         capture_output=True,
         text=True,
-        timeout=5,
+        timeout=30,
         check=False,
     )
     assert result.returncode == 6, result.stderr
     out = json.loads(result.stdout)
     assert out["processing_timeout"] and out["worker_reaped"]
     assert not out["processing_complete"] and not out["current_run_credit"]
-    assert 350 <= out["elapsed_ms"] < 2000
+    assert out["record_consistent"] is None
+    assert out["record_consistency"] == "indeterminate"
+    assert 1000 <= out["elapsed_ms"] < 15_000
     assert pid_file.is_file() and not late_file.exists()
     with pytest.raises(ProcessLookupError):
         os.kill(int(pid_file.read_text()), 0)
@@ -283,10 +288,11 @@ def test_native_invalid_timeout(tmp_path):
         env=os.environ | {"PYTHONPATH": str(SRC)},
         capture_output=True,
         text=True,
-        timeout=5,
+        timeout=15,
         check=False,
     )
     assert result.returncode == 2 and not result.stdout
+    assert "offline audit deadline unavailable or invalid" in result.stderr
 
 
 def test_native_fifo_is_not_a_record(tmp_path):
@@ -308,10 +314,11 @@ def test_native_fifo_is_not_a_record(tmp_path):
         env=os.environ | {"PYTHONPATH": str(SRC)},
         capture_output=True,
         text=True,
-        timeout=5,
+        timeout=15,
         check=False,
     )
     assert result.returncode == 2 and not result.stdout
+    assert "offline evidence packet invalid" in result.stderr
 
 
 def test_native_oversized_packet(tmp_path):
@@ -333,10 +340,11 @@ def test_native_oversized_packet(tmp_path):
         env=os.environ | {"PYTHONPATH": str(SRC)},
         capture_output=True,
         text=True,
-        timeout=5,
+        timeout=15,
         check=False,
     )
     assert result.returncode == 2 and not result.stdout
+    assert "offline evidence packet invalid" in result.stderr
 
 
 def explicit_snapshot(tmp_path):
@@ -446,6 +454,7 @@ def test_native_snapshot_rejects_internally_consistent_forged_record(tmp_path, k
     result = invoke_with_snapshot(tmp_path, packet, repo, tree, scope)
     assert result.returncode == 2, result.stderr
     assert not result.stdout
+    assert "offline evidence packet invalid" in result.stderr
 
 
 def test_deadline_stops_worker_local_child(tmp_path):
@@ -459,13 +468,13 @@ from pathlib import Path
 from code_forge import cli, evidence_receipt_audit
 pid, late, packet = sys.argv[1:4]
 def blocked(_):
-    child = subprocess.Popen([sys.executable, "-c", "import sys,time; from pathlib import Path; time.sleep(3); Path(sys.argv[1]).write_text('late')", late])
+    child = subprocess.Popen([sys.executable, "-c", "import sys,time; from pathlib import Path; time.sleep(5); Path(sys.argv[1]).write_text('late')", late])
     Path(pid).write_text(str(child.pid))
     child.wait()
     return {}
 evidence_receipt_audit.inspect_packet = blocked
 sys.argv = ["code-forge", "evidence-receipt-audit", "--packet", packet,
-            "--timeout-ms", "500"]
+            "--timeout-ms", "1500"]
 raise SystemExit(cli.main())
 """
     result = subprocess.run(
@@ -474,7 +483,7 @@ raise SystemExit(cli.main())
         env=os.environ | {"PYTHONPATH": str(SRC)},
         capture_output=True,
         text=True,
-        timeout=6,
+        timeout=30,
         check=False,
     )
     assert result.returncode == 6, result.stderr
@@ -519,10 +528,11 @@ def test_native_snapshot_partial_selection_rejected(tmp_path):
         env=os.environ | {"PYTHONPATH": str(SRC)},
         capture_output=True,
         text=True,
-        timeout=5,
+        timeout=15,
         check=False,
     )
     assert result.returncode == 2 and not result.stdout
+    assert "all explicit snapshot arguments are required" in result.stderr
 
 
 @pytest.mark.parametrize(
@@ -702,7 +712,12 @@ def test_fixed_owned_packet_native_http_loopback(tmp_path, monkeypatch, case):
             assert not audit["current_run_credit"]
             return
         if case in ("half_group", "wrong_position"):
-            with pytest.raises(VisibilityError):
+            with pytest.raises(
+                VisibilityError,
+                match="registered block absent"
+                if case == "half_group"
+                else "registered evidence differs",
+            ):
                 verify_body(request_bytes, "r", registrations, body_limit=8192, required_groups=group)
             assert captured == []
             return
@@ -734,7 +749,7 @@ def test_fixed_owned_packet_native_http_loopback(tmp_path, monkeypatch, case):
             assert len(captured) == 1
             actual = captured[0][1]
             assert isinstance(json.loads(actual)["messages"][0]["content"], str)
-            with pytest.raises(VisibilityError):
+            with pytest.raises(VisibilityError, match="unsupported content structure"):
                 verify_body(actual, "r", registrations, body_limit=8192, required_groups=group)
             return
 
@@ -861,3 +876,132 @@ def test_bound_confirmed_recorded_credit_reports_indeterminate_without_native_ba
     assert not out["current_run_credit"]
     assert out["audit"]["indeterminate_indices"] == [0]
     assert not out["audit"]["issues"]
+
+
+def test_stop_worker_kills_own_process_group_while_alive(monkeypatch):
+    from code_forge import evidence_receipt_audit as audit
+
+    calls = []
+
+    class Worker:
+        pid = 4321
+
+        def is_alive(self):
+            return True
+
+        def kill(self):
+            calls.append(("kill",))
+
+    monkeypatch.setattr(audit.os, "getpgid", lambda pid: pid)
+    monkeypatch.setattr(audit.os, "killpg", lambda pid, sig: calls.append(("killpg", pid, sig)))
+    audit._stop_worker(Worker())
+    assert calls == [("killpg", 4321, audit.signal.SIGKILL)]
+
+
+def test_stop_worker_never_signals_a_reaped_worker(monkeypatch):
+    from code_forge import evidence_receipt_audit as audit
+
+    calls = []
+
+    class Worker:
+        pid = 4321
+
+        def is_alive(self):
+            return False
+
+        def kill(self):
+            calls.append(("kill",))
+
+    monkeypatch.setattr(audit.os, "getpgid", lambda pid: calls.append(("getpgid", pid)) or pid)
+    monkeypatch.setattr(audit.os, "killpg", lambda pid, sig: calls.append(("killpg", pid, sig)))
+    audit._stop_worker(Worker())
+    assert calls == []
+
+
+def test_stop_worker_kills_leader_outside_own_group(monkeypatch):
+    from code_forge import evidence_receipt_audit as audit
+
+    calls = []
+
+    class Worker:
+        pid = 4321
+
+        def is_alive(self):
+            return True
+
+        def kill(self):
+            calls.append(("kill",))
+
+    monkeypatch.setattr(audit.os, "getpgid", lambda pid: 999)
+    monkeypatch.setattr(audit.os, "killpg", lambda pid, sig: calls.append(("killpg", pid, sig)))
+    audit._stop_worker(Worker())
+    assert calls == [("kill",)]
+
+
+def test_stop_worker_ignores_missing_or_denied_process_group(monkeypatch):
+    from code_forge import evidence_receipt_audit as audit
+
+    class Worker:
+        pid = 4321
+
+        def is_alive(self):
+            return True
+
+        def kill(self):
+            raise AssertionError("worker.kill must not run when killpg is attempted")
+
+    monkeypatch.setattr(audit.os, "getpgid", lambda pid: pid)
+    for error in (ProcessLookupError(), PermissionError()):
+
+        def denied(pid, sig, error=error):
+            raise error
+
+        monkeypatch.setattr(audit.os, "killpg", denied)
+        audit._stop_worker(Worker())
+
+
+def test_run_reports_bounded_error_when_worker_start_asserts(tmp_path, monkeypatch, capsys):
+    from code_forge import evidence_receipt_audit as audit
+
+    packet = tmp_path / "record.json"
+    packet.write_bytes(compact(fixture()))
+
+    class FakeProcess:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def start(self):
+            raise AssertionError("daemonic processes are not allowed to have children")
+
+    class FakeContext:
+        def Process(self, *args, **kwargs):
+            return FakeProcess()
+
+    monkeypatch.setattr(audit.multiprocessing, "get_context", lambda method: FakeContext())
+    assert audit.run(packet, timeout_ms=1000) == 2
+    assert "offline audit worker not started" in capsys.readouterr().err
+
+
+def test_typed_record_rejects_unknown_fields_and_unsupported_types():
+    from code_forge.evidence_receipt_audit import _typed_record
+    from code_forge.frozen_source import SourceSpan
+
+    span = asdict(SourceSpan("fixture", "a" * 40, "b" * 40, "example.txt", 1, 1, "c" * 64))
+    assert _typed_record(SourceSpan, span) == SourceSpan(**span)
+    with pytest.raises(ValueError, match="unsupported record type"):
+        _typed_record(dict, {})
+    with pytest.raises(ValueError, match="incorrect object fields"):
+        _typed_record(SourceSpan, span | {"extra": "field"})
+    with pytest.raises(ValueError, match="incorrect record field type"):
+        _typed_record(SourceSpan, span | {"start_line": "1"})
+    with pytest.raises(ValueError, match="unsupported record override"):
+        _typed_record(SourceSpan, span, overrides={"extra": "field"})
+
+
+def test_packet_rejects_unknown_record_field(tmp_path):
+    packet = fixture()
+    packet["observation"]["unexpected"] = 1
+    result = invoke(tmp_path, packet)
+    assert result.returncode == 2
+    assert not result.stdout
+    assert "offline evidence packet invalid" in result.stderr

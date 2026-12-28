@@ -16,8 +16,12 @@ from code_forge.review_send_admission import ReviewProtection, ReviewSendLimits,
 from code_forge.state import L1EvidenceGap, Mode, StateFinding, Verdict, load_state
 from tests.test_review_send_admission import server, wait_for  # noqa: F401
 from tests.test_invocation_send_audit import host_factory  # noqa: F401
-from tests.test_review_uncertainty_boundary import DIFF, _complete_excerpts, _machine
-from tests import test_review_uncertainty_boundary as evidence_tests
+from tests._review_evidence_harness import (
+    DIFF,
+    _complete_excerpts,
+    _machine,
+    run_native_local_required_context_case,
+)
 
 
 def _limits():
@@ -180,5 +184,86 @@ def test_explicit_context_falsifier_keeps_barrier_and_original_payload(tmp_path,
     monkeypatch.setattr(StateMachine, "run", run)
     # Existing #704 real frozen tree and explicit block-body oracle; the
     # entire acceptance is rerun under the #702 trusted host opt-in.
-    evidence_tests.test_native_local_required_context_positive_and_refusal(tmp_path, case)
+    run_native_local_required_context_case(tmp_path, case)
     assert reached == [True]
+
+
+def test_evidence_aware_producer_fails_closed_under_speculative_pipeline(tmp_path, monkeypatch):
+    from code_forge import review_pipeline
+    from code_forge.machine import L1EvidenceBatch
+
+    machine = _machine(
+        tmp_path,
+        mode=Mode.CI,
+        provider=lambda: L1EvidenceBatch([], _complete_excerpts(), Usage(), 0.0, ()),
+    )
+    calls = []
+
+    class FakePipeline:
+        def fatal_observed(self):
+            calls.append("fatal_observed")
+
+    pipeline = FakePipeline()
+    monkeypatch.setattr(review_pipeline, "current_pipeline", lambda: pipeline)
+    with pytest.raises(
+        RuntimeError, match="evidence-aware producer cannot use speculative prefix admission"
+    ):
+        machine._run_l1_phase_body()
+    assert calls == ["fatal_observed"]
+
+
+def test_real_falsifier_configuration_snapshot_and_clone():
+    from code_forge.backend import BackendConfig
+
+    backend = BackendConfig(
+        name="fixture",
+        type="api",
+        model="fixture",
+        format="openai",
+        base_url="http://127.0.0.1:1",
+        stream=False,
+        max_tokens=64,
+        params={"gateway": "one"},
+        headers={"X-Fixture": "one"},
+    )
+    observer = lambda observation: observation  # noqa: E731
+    falsifier = RealFalsifier(
+        backend=backend,
+        diff_text=DIFF,
+        context_rows=[{"source": "fixture"}],
+        observer=observer,
+        falsify_timeout_s=3,
+        falsify_idle_timeout_s=2,
+        strict_single_reply=True,
+        patch_boundaries={"control.ts": "review scope"},
+    )
+    configuration = falsifier.configuration()
+    assert configuration == {
+        "backend": backend,
+        "diff_text": DIFF,
+        "context_rows": ({"source": "fixture"},),
+        "falsify_timeout_s": 3,
+        "falsify_idle_timeout_s": 2,
+        "observer": observer,
+        "local_fixture_context": None,
+        "strict_single_reply": True,
+        "patch_boundaries": {"control.ts": "review scope"},
+    }
+    clone = falsifier.clone()
+    assert clone is not falsifier
+    assert clone.configuration() == configuration
+    assert clone._strict_single_reply is True
+    assert clone._patch_boundaries == {"control.ts": "review scope"}
+    assert clone._backend is not falsifier._backend
+    assert clone._backend.params is not falsifier._backend.params
+    assert clone._backend.headers is not falsifier._backend.headers
+    assert clone._context_rows is not falsifier._context_rows
+    assert clone._patch_boundaries is not falsifier._patch_boundaries
+    clone._backend.params["gateway"] = "clone-only"
+    clone._backend.headers["X-Clone"] = "only"
+    clone._context_rows.append({"source": "clone"})
+    clone._patch_boundaries["control.ts"] = "changed"
+    assert falsifier._backend.params == {"gateway": "one"}
+    assert falsifier._backend.headers == {"X-Fixture": "one"}
+    assert falsifier._context_rows == [{"source": "fixture"}]
+    assert falsifier._patch_boundaries == {"control.ts": "review scope"}

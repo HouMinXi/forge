@@ -915,12 +915,15 @@ def _run_single(
 
     def prepare_git(args: list[str], input_data: bytes | None = None) -> str:
         try:
+            from ..git import git_subprocess_env
+
             result = subprocess.run(
                 ["git", *args],
                 cwd=temp_dir,
                 capture_output=True,
                 check=False,
                 input=input_data,
+                env=git_subprocess_env(),
             )
         except OSError as exc:
             return "infra: git preparation error: %s" % exc
@@ -986,11 +989,14 @@ def _run_single(
             if setup_error:
                 return False, setup_error
 
+    from ..git import git_subprocess_env
+
     apply_result = subprocess.run(
         ["git", "apply", str(diff_path.resolve())],
         cwd=temp_dir,
         capture_output=True,
         check=False,
+        env=git_subprocess_env(),
     )
     if apply_result.returncode != 0:
         stderr_text = apply_result.stderr
@@ -1002,7 +1008,9 @@ def _run_single(
 
     xdg_dir = repo_path / ".xdg-config"
     xdg_dir.mkdir(parents=True, exist_ok=True)
-    eval_env = os.environ.copy()
+    from ..git import git_subprocess_env
+
+    eval_env = git_subprocess_env()
     eval_env["XDG_CONFIG_HOME"] = str(xdg_dir)
     eval_env["FORGE_SKIP_WORKTREE_CHECK"] = "1"
 

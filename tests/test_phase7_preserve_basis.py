@@ -131,3 +131,33 @@ def test_malformed_l1_basis_observation_is_a_corruption_not_type_error(tmp_path,
     row["l1_fingerprints"] = l1
     with pytest.raises(CorruptedStateError):
         validate_round_history(sm._state.round_history)
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("l0_fingerprints", 123),
+        ("l2_fingerprints", [[]]),
+        ("e2e_fingerprints", "bad"),
+        ("rulepack_fingerprints", [1]),
+        ("acquisition_failures", [1]),
+    ],
+)
+def test_malformed_prior_host_history_is_corruption(tmp_path, monkeypatch, field, value):
+    sm, _ = _preserved(tmp_path, monkeypatch)
+    sm._state.round_history[0][field] = value
+    with pytest.raises(CorruptedStateError):
+        validate_round_history(sm._state.round_history)
+
+
+def test_preserved_history_projection_wraps_value_error(tmp_path, monkeypatch):
+    from code_forge import state_preserved
+
+    sm, _ = _preserved(tmp_path, monkeypatch)
+
+    def boom(_row):
+        raise ValueError("bad row")
+
+    monkeypatch.setattr(state_preserved, "_project_product_row", boom)
+    with pytest.raises(CorruptedStateError, match="invalid preserved host round history"):
+        validate_round_history(sm._state.round_history)

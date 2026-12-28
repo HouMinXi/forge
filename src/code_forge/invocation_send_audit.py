@@ -18,7 +18,12 @@ from typing import Any, Protocol
 
 from .invocation_redirect import _NoRedirect, open_with_redirects
 from .invocation_stream import CaptureUnavailable
-from .review_send_admission import capture_admission, open_reserved, reserve_physical_send
+from .review_send_admission import (
+    capture_admission,
+    enter_reserved,
+    open_entered,
+    reserve_physical_send,
+)
 
 observe_original_send: ContextVar = ContextVar("observe_l1_supplement_origin", default=None)
 
@@ -307,6 +312,13 @@ class OpenAiSendTransport:
                 self.finish(primary=primary)
 
 
+def select_post_opener(transport, budget):
+    """Return the physical opener for the optional bounded POST budget."""
+    if budget is None:
+        return transport.open
+    return partial(budget.open, transport)
+
+
 class _SendOpener:
     def __init__(self, parent):
         self.parent = parent
@@ -341,10 +353,35 @@ class _SendOpener:
         )
         if remaining() <= 0:
             raise SendDeadlineBeforeNetwork()
-        if parent._active is not None:
-            parent._active.enter()
-        # Both admission and entered controls can consume the shared budget.
-        # ENTERED is a local boundary, never proof that this call reached wire.
+        observer = observe_original_send.get() if parent._opens == 0 else None
+        if grant is not None:
+            # The controller's final identity/admission check and audit ENTERED
+            # both precede the physical opener. The observer runs first so a
+            # mutated request fails closed before either boundary is recorded.
+            if budget is not None and (parent._active is None or parent.scope.disabled):
+                raise CaptureUnavailable("audit_send_unavailable")
+            if observer is not None:
+                observer(parent.backend_name, request, parent.cause)
+            enter_reserved(grant, request)
+            if remaining() <= 0:
+                raise SendDeadlineBeforeNetwork()
+            # First check protects the audit ENTERED boundary; open_entered
+            # rechecks under the controller lock immediately before opening.
+            grant.check_open()
+            if parent._active is not None:
+                parent._active.enter()
+            if budget is not None and (parent._active is None or parent.scope.disabled):
+                raise CaptureUnavailable("audit_send_unavailable")
+            parent._opens += 1
+            opener = select_post_opener(parent._transport, budget)
+            try:
+                return open_entered(grant, opener, request)
+            except urllib.error.HTTPError as error:
+                self._observe_redirect(observer, parent, request, error)
+                raise
+        # Pre-check before the observer so an expired send never records an
+        # origin; re-check after enter() because it can consume budget or
+        # disable a best-effort audit host.
         left = remaining()
         if left <= 0:
             raise SendDeadlineBeforeNetwork()
@@ -352,24 +389,24 @@ class _SendOpener:
             # An opted-in send may not fall back to unrecorded I/O, even with
             # best-effort audit. No availability of the provider is inferred.
             raise CaptureUnavailable("audit_send_unavailable")
-        observer = observe_original_send.get() if parent._opens == 0 else None
+        if observer is not None:
+            observer(parent.backend_name, request, parent.cause)
+        if parent._active is not None:
+            parent._active.enter()
+        left = remaining()
+        if left <= 0:
+            raise SendDeadlineBeforeNetwork()
+        if budget is not None and (parent._active is None or parent.scope.disabled):
+            raise CaptureUnavailable("audit_send_unavailable")
         parent._opens += 1
-        if budget is None:
-            if grant is not None:
-                return open_reserved(grant, parent._transport.open, request)
-            return parent._transport.open(request, timeout=left)
-        # Only the bounded route disables redirect following. A 3xx is a
-        # different route instruction, not an eligible original lane.
-        if observer is None:
-            if grant is not None:
-                return open_reserved(grant, partial(budget.open, parent._transport), request)
-            return budget.open(parent._transport, request, timeout=left)
-        observer(parent.backend_name, request, parent.cause)
+        opener = select_post_opener(parent._transport, budget)
         try:
-            if grant is not None:
-                return open_reserved(grant, partial(budget.open, parent._transport), request)
-            return budget.open(parent._transport, request, timeout=left)
+            return opener(request, timeout=left)
         except urllib.error.HTTPError as error:
-            if 300 <= error.code < 400:
-                observer(parent.backend_name, request, "redirect-response")
+            self._observe_redirect(observer, parent, request, error)
             raise
+
+    @staticmethod
+    def _observe_redirect(observer, parent, request, error):
+        if observer is not None and 300 <= error.code < 400:
+            observer(parent.backend_name, request, "redirect-response")

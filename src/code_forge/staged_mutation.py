@@ -42,12 +42,15 @@ class StagedMeasurement:
 
 
 def _git(root: Path, *args: str) -> bytes:
+    from .git import git_subprocess_env
+
     result = subprocess.run(
         ["git", *args],
         cwd=root,
         capture_output=True,
         check=False,
         timeout=60,
+        env=git_subprocess_env(),
     )
     if result.returncode != 0:
         detail = result.stderr.decode("utf-8", "replace").strip()
@@ -75,6 +78,8 @@ def _snapshot(root: Path, tree: str, dest: Path) -> None:
         entries.append((mode, oid, path))
     links = []
     with tempfile.TemporaryFile(dir=dest.parent) as blobs:
+        from .git import git_subprocess_env
+
         result = subprocess.run(
             ["git", "cat-file", "--batch"],
             cwd=root,
@@ -83,6 +88,7 @@ def _snapshot(root: Path, tree: str, dest: Path) -> None:
             stderr=subprocess.PIPE,
             check=False,
             timeout=60,
+            env=git_subprocess_env(),
         )
         if result.returncode != 0:
             raise StagedMutationError("could not read staged blobs")

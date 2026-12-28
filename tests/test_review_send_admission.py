@@ -12,6 +12,7 @@ from pathlib import Path
 import re
 import threading
 import time
+from types import SimpleNamespace
 import urllib.request
 
 import pytest
@@ -26,6 +27,10 @@ from code_forge.review_send_admission import (
     SpeculativeTask,
     admission_lane,
     capture_admission,
+    is_review_pre_network,
+    is_review_speculation_deferred,
+    mark_review_pre_network,
+    mark_review_speculation_deferred,
     review_send_admission,
     run_with_admission,
 )
@@ -128,6 +133,10 @@ def limits(**kwargs):
     return ReviewSendLimits(**values)
 
 
+def _post_request(data=b'{"max_tokens":128}', *, method="POST"):
+    return urllib.request.Request("http://127.0.0.1:9/v1/chat/completions", data=data, method=method)
+
+
 def wait_for(condition):
     end = time.monotonic() + 5
     while not condition():
@@ -196,6 +205,8 @@ def test_real_queue_prioritizes_l1_without_preempting_current_send(server):
             )
         ) as ctl,
     ):
+        ctl.begin_review()
+        ctl.finish_review()
         binding = capture_admission()
 
         def task(prompt, lane):
@@ -219,7 +230,7 @@ def test_real_queue_prioritizes_l1_without_preempting_current_send(server):
             assert all(x.result(timeout=5).content == GOOD for x in (a, r, f))
         assert [x[0] for x in wire] == ["hold", "review", "falsify"]
         assert ctl.snapshot()["peak_active"] == 1
-        assert ctl.snapshot()["speculative_reserved"] == 1
+        assert ctl.snapshot()["speculative_reserved"] == 0
 
 
 def test_default_speculation_refused_until_full_review_barrier(server):
@@ -265,6 +276,7 @@ def test_queued_request_cancel_or_deadline_never_enters_network(server, cancel):
             finally:
                 release.set()
             a.result(timeout=5)
+        ctl.cancel()
         snap = ctl.snapshot()
         assert snap["reserved"] == snap["entered"] == snap["settled"] == 1
         assert snap["active"] == snap["post_cancel_entries"] == 0
@@ -423,9 +435,198 @@ def test_reservation_before_host_control_failure_is_not_refunded(server, host_fa
         ):
             invoke_once(be, host_audit=host)
         assert not wire
+        ctl.cancel()
         snap = ctl.snapshot()
         assert snap["reserved"] == snap["settled"] == 1
-        assert snap["entered"] == snap["post_cancel_entries"] == snap["active"] == 0
+        assert snap["entered"] == (1 if failure == "cancel-in-audit-enter" else 0)
+        assert snap["post_cancel_entries"] == snap["active"] == 0
+        if failure == "cancel-in-audit-enter":
+            assert host.attempts[0].entered is True
+        else:
+            assert not host.attempts
+
+
+def test_non_grant_observer_not_called_after_deadline(server, host_factory, monkeypatch):  # noqa: F811
+    from types import SimpleNamespace
+
+    from code_forge import invocation_send_audit
+    from code_forge.invocation_send_audit import observe_original_send
+
+    calls = []
+
+    def observer(*args):
+        calls.append(args)
+
+    monkeypatch.setattr(invocation_send_audit, "time", SimpleNamespace(monotonic=lambda: 1e12))
+    with server(lambda *_: (200, GOOD)) as (be, wire):
+        backend = dataclasses.replace(be, openai_post_attempt_limit=1)
+        host = host_factory(strict=False)
+        token = observe_original_send.set(observer)
+        try:
+            with pytest.raises(invoke.SendDeadlineError):
+                invoke_once(backend, host_audit=host)
+        finally:
+            observe_original_send.reset(token)
+        assert not wire
+        assert calls == []
+
+
+def test_non_grant_observer_exception_does_not_enter_audit(server, host_factory):  # noqa: F811
+    from code_forge.invocation_send_audit import observe_original_send
+
+    def observer(*args):
+        raise RuntimeError("observer failed")
+
+    with server(lambda *_: (200, GOOD)) as (be, wire):
+        backend = dataclasses.replace(be, openai_post_attempt_limit=1)
+        host = host_factory(strict=True)
+        token = observe_original_send.set(observer)
+        try:
+            with pytest.raises(RuntimeError, match="observer failed"):
+                invoke_once(backend, host_audit=host)
+        finally:
+            observe_original_send.reset(token)
+        assert not wire
+        assert host.attempts and host.attempts[0].entered is False
+
+
+def test_grant_observer_called_without_post_budget(server, host_factory):  # noqa: F811
+    from code_forge.invocation_send_audit import observe_original_send
+
+    calls = []
+
+    def observer(*args):
+        calls.append(args)
+
+    with server(lambda *_: (200, GOOD)) as (be, wire), review_send_admission(limits(max_sends=1)) as ctl:
+        backend = dataclasses.replace(be, openai_post_attempt_limit=0)
+        host = host_factory(strict=True)
+        token = observe_original_send.set(observer)
+        try:
+            invoke_once(backend, host_audit=host)
+        finally:
+            observe_original_send.reset(token)
+        assert calls
+        assert len(wire) == 1
+        ctl.cancel()
+
+
+def test_grant_observer_exception_does_not_enter_audit(server, host_factory):  # noqa: F811
+    from code_forge.invocation_send_audit import observe_original_send
+
+    def observer(*args):
+        raise RuntimeError("observer failed")
+
+    with server(lambda *_: (200, GOOD)) as (be, wire), review_send_admission(limits(max_sends=1)) as ctl:
+        backend = dataclasses.replace(be, openai_post_attempt_limit=1)
+        host = host_factory(strict=True)
+        token = observe_original_send.set(observer)
+        try:
+            with pytest.raises(RuntimeError, match="observer failed"):
+                invoke_once(backend, host_audit=host)
+        finally:
+            observe_original_send.reset(token)
+        assert not wire
+        assert host.attempts and host.attempts[0].entered is False
+        ctl.cancel()
+
+
+def test_non_grant_observer_called_when_audit_disabled_without_budget(server, host_factory):  # noqa: F811
+    from code_forge.invocation_send_audit import observe_original_send
+
+    calls = []
+
+    def observer(*args):
+        calls.append(args)
+
+    with server(lambda *_: (200, GOOD)) as (be, wire):
+        backend = dataclasses.replace(be, openai_post_attempt_limit=0)
+        host = host_factory(strict=False)
+        host.fail_start = 1
+        token = observe_original_send.set(observer)
+        try:
+            result = invoke_once(backend, host_audit=host)
+        finally:
+            observe_original_send.reset(token)
+        assert result.content == GOOD
+        assert calls
+        assert len(wire) == 1
+
+
+def test_grant_best_effort_entered_failure_sends_nothing(server, host_factory):  # noqa: F811
+    with server(lambda *_: (200, GOOD)) as (be, wire), review_send_admission(limits(max_sends=1)) as ctl:
+        backend = dataclasses.replace(be, openai_post_attempt_limit=1)
+        host = host_factory(strict=False)
+        host.fail_enter = 1
+        with pytest.raises(invoke.AuditPersistenceError):
+            invoke_once(backend, host_audit=host)
+        assert not wire
+        snap = ctl.snapshot()
+        assert snap["reserved"] == snap["entered"] == snap["settled"] == 1
+        assert snap["post_cancel_entries"] == 0
+        assert host.warnings == ["audit_send_unavailable"]
+        ctl.cancel()
+        assert ctl.snapshot()["active"] == 0
+
+
+def test_grant_check_open_failure_does_not_enter_audit(server, host_factory, monkeypatch):  # noqa: F811
+    from code_forge import review_send_admission as admission
+
+    def fail(_self):
+        raise invoke.InvocationCancelledError()
+
+    monkeypatch.setattr(admission._Grant, "check_open", fail)
+    with server(lambda *_: (200, GOOD)) as (be, wire), review_send_admission(limits(max_sends=1)) as ctl:
+        backend = dataclasses.replace(be, openai_post_attempt_limit=1)
+        host = host_factory(strict=True)
+        with pytest.raises(invoke.InvocationCancelledError):
+            invoke_once(backend, host_audit=host)
+        assert not wire
+        assert host.attempts and host.attempts[0].entered is False
+        ctl.cancel()
+
+
+def test_non_grant_budget_observer_not_called_when_audit_disabled(server, host_factory):  # noqa: F811
+    from code_forge.invocation_send_audit import observe_original_send
+
+    calls = []
+
+    def observer(*args):
+        calls.append(args)
+
+    with server(lambda *_: (200, GOOD)) as (be, wire):
+        backend = dataclasses.replace(be, openai_post_attempt_limit=1)
+        host = host_factory(strict=False)
+        host.fail_start = 1
+        token = observe_original_send.set(observer)
+        try:
+            with pytest.raises(invoke.AuditPersistenceError):
+                invoke_once(backend, host_audit=host)
+        finally:
+            observe_original_send.reset(token)
+        assert not wire
+        assert calls == []
+
+
+def test_non_grant_observer_receives_redirect_response_without_budget(server, host_factory):  # noqa: F811
+    from code_forge.invocation_send_audit import observe_original_send
+
+    causes = []
+
+    def observer(_backend, _request, cause):
+        causes.append(cause)
+
+    with server(lambda *_: (302, None)) as (be, wire):
+        backend = dataclasses.replace(be, openai_post_attempt_limit=0)
+        host = host_factory(strict=False)
+        token = observe_original_send.set(observer)
+        try:
+            with pytest.raises(invoke.LLMInvokeError):
+                invoke_once(backend, host_audit=host)
+        finally:
+            observe_original_send.reset(token)
+        assert len(wire) >= 1
+        assert "redirect-response" in causes
 
 
 def test_wider_retry_must_fit_final_encoded_cap(server, monkeypatch):
@@ -542,10 +743,11 @@ def test_final_encoded_request_binding_rechecked_after_audit_observer(server, ho
         review_send_admission(limits(max_output_tokens=128)) as ctl,
     ):
         be = dataclasses.replace(original, openai_post_attempt_limit=1)
+        host = host_factory(strict=True)
         token = observe_original_send.set(change_body)
         try:
             with pytest.raises(invoke.LLMInvokeError, match="encoded request changed after reservation"):
-                invoke_once(be, host_audit=host_factory(strict=True))
+                invoke_once(be, host_audit=host)
         finally:
             observe_original_send.reset(token)
         assert not wire
@@ -553,6 +755,7 @@ def test_final_encoded_request_binding_rechecked_after_audit_observer(server, ho
         assert snap["output_tokens_reserved"] == 128
         assert snap["reserved"] == snap["settled"] == 1
         assert snap["entered"] == snap["active"] == 0
+        assert len(host.requests) == 1 and host.attempts[0].entered is False
 
 
 def test_initial_deferral_prevents_later_smaller_speculative_reservation(server):
@@ -719,3 +922,384 @@ def test_context_blocked_candidate_skips_send_and_audit_scope(server, host_facto
         assert "synthetic sibling" in wire[0][0] and "synthetic blocked" not in wire[0][0]
         assert ctl.snapshot()["entered_by_lane"]["falsify"] == 1
         assert not failures and not protocol and not errors
+
+
+def test_pre_network_helpers_keep_dynamic_attributes():
+    error = invoke.LLMInvokeError("fixture", retryable=False)
+    assert not is_review_pre_network(error)
+    assert mark_review_pre_network(error) is error
+    assert error.review_pre_network is True and is_review_pre_network(error)
+    assert not is_review_speculation_deferred(error)
+    assert mark_review_speculation_deferred(error) is error
+    assert error.review_speculation_deferred is True and is_review_speculation_deferred(error)
+
+
+@pytest.mark.parametrize("bound", ["sends", "bytes", "tokens"])
+def test_protected_l1_partition_rejects_n_plus_one(bound):
+    body = b'{"max_tokens":128}'
+    if bound == "sends":
+        protection = ReviewProtection(1, 256, len(body))
+    elif bound == "bytes":
+        protection = ReviewProtection(2, 256, len(body))
+    else:
+        protection = ReviewProtection(2, 128, len(body) * 2)
+    with review_send_admission(
+        limits(
+            max_inflight=3,
+            max_sends=4,
+            max_output_tokens=512,
+            max_request_bytes=1024,
+            review_protection=protection,
+        )
+    ) as ctl:
+        ctl.begin_review()
+        grant = ctl.reserve("review", _post_request(body), time.monotonic() + 5, None)
+        with pytest.raises(invoke.LLMInvokeError, match="protected L1 partition exhausted") as exc:
+            ctl.reserve("review", _post_request(body), time.monotonic() + 5, None)
+        assert exc.value.kind == "send_budget" and not exc.value.retryable
+        assert is_review_pre_network(exc.value)
+        grant.close()
+        snap = ctl.snapshot()
+        assert snap["reserved"] == snap["settled"] == 1
+        assert snap["active"] == 0
+
+
+def test_speculative_send_remainder_is_decisive():
+    with review_send_admission(
+        limits(
+            max_inflight=3,
+            max_sends=10,
+            max_output_tokens=1280,
+            max_request_bytes=100_000,
+            max_speculative_sends=1,
+            review_protection=ReviewProtection(2, 256, 80_000),
+        )
+    ) as ctl:
+        ctl.begin_review()
+        ctl.set_review_remaining(0)
+        first = ctl.reserve("falsify", _post_request(), time.monotonic() + 5, None, SpeculativeTask())
+        task = SpeculativeTask()
+        with pytest.raises(invoke.LLMInvokeError) as exc:
+            ctl.reserve("falsify", _post_request(), time.monotonic() + 5, None, task)
+        assert is_review_speculation_deferred(exc.value)
+        assert task.reserved == 0
+        first.close()
+        snap = ctl.snapshot()
+        assert snap["speculative_reserved"] == 1
+        assert snap["deferred_before_reservation"] == 1
+
+
+def test_speculative_unprotected_send_remainder_is_decisive():
+    with review_send_admission(
+        limits(
+            max_inflight=3,
+            max_sends=3,
+            max_output_tokens=1280,
+            max_request_bytes=100_000,
+            max_speculative_sends=3,
+            review_protection=ReviewProtection(2, 256, 80_000),
+        )
+    ) as ctl:
+        ctl.begin_review()
+        ctl.set_review_remaining(0)
+        first = ctl.reserve("falsify", _post_request(), time.monotonic() + 5, None, SpeculativeTask())
+        task = SpeculativeTask()
+        with pytest.raises(invoke.LLMInvokeError) as exc:
+            ctl.reserve("falsify", _post_request(), time.monotonic() + 5, None, task)
+        assert is_review_speculation_deferred(exc.value)
+        assert task.reserved == 0
+        first.close()
+        assert ctl.snapshot()["speculative_reserved"] == 1
+
+
+def test_speculative_output_token_remainder_is_decisive():
+    body = b'{"max_tokens":64}'
+    with review_send_admission(
+        limits(
+            max_inflight=3,
+            max_sends=10,
+            max_output_tokens=192,
+            max_request_bytes=100_000,
+            max_speculative_sends=3,
+            review_protection=ReviewProtection(2, 128, 80_000),
+        )
+    ) as ctl:
+        ctl.begin_review()
+        ctl.set_review_remaining(0)
+        first = ctl.reserve(
+            "falsify", _post_request(body), time.monotonic() + 5, None, SpeculativeTask()
+        )
+        task = SpeculativeTask()
+        with pytest.raises(invoke.LLMInvokeError) as exc:
+            ctl.reserve("falsify", _post_request(body), time.monotonic() + 5, None, task)
+        assert is_review_speculation_deferred(exc.value)
+        assert task.reserved == 0
+        first.close()
+        snap = ctl.snapshot()
+        assert snap["output_tokens_by_lane"]["falsify"] == 64
+        assert snap["speculative_reserved"] == 1
+
+
+def test_taskless_speculative_falsify_is_refused():
+    with review_send_admission(
+        limits(
+            max_speculative_sends=1,
+            review_protection=ReviewProtection(2, 256, 800_000),
+        )
+    ) as ctl:
+        ctl.begin_review()
+        ctl.set_review_remaining(0)
+        with pytest.raises(invoke.LLMInvokeError, match="requires a speculative task") as exc:
+            ctl.reserve("falsify", _post_request(), time.monotonic() + 5, None, None)
+        assert exc.value.kind == "send_budget" and not exc.value.retryable
+        assert is_review_pre_network(exc.value)
+        assert ctl.snapshot()["reserved"] == 0
+
+
+def test_grant_deadline_recheck_precedes_gate_admission(monkeypatch):
+    from code_forge import review_send_admission as admission
+
+    clock = [100.0]
+    monkeypatch.setattr(admission, "time", SimpleNamespace(monotonic=lambda: clock[0]))
+    with review_send_admission(limits(deadline_s=10)) as ctl:
+        gate = invoke._InvocationSendGate()
+        grant = ctl.reserve("review", _post_request(), 105.0, gate)
+        clock[0] = 106.0
+        with pytest.raises(invoke.SendDeadlineError):
+            grant.enter()
+        assert gate.snapshot()["admitted_count"] == 0
+        assert ctl.snapshot()["entered"] == 0
+        grant.close()
+
+
+def test_controller_rejects_nested_unknown_and_single_generation():
+    with review_send_admission(limits()) as ctl:
+        with pytest.raises(ValueError, match="nested review send admission"):
+            with review_send_admission(limits()):
+                pass
+        with pytest.raises(invoke.LLMInvokeError, match="unknown task lane"):
+            ctl.reserve("other", _post_request(), time.monotonic() + 5, None)
+    with review_send_admission(
+        limits(
+            max_speculative_sends=1,
+            review_protection=ReviewProtection(2, 256, 800_000),
+        )
+    ) as ctl:
+        ctl.begin_review()
+        ctl.finish_review()
+        with pytest.raises(invoke.LLMInvokeError, match="single-generation"):
+            ctl.begin_review()
+
+
+def test_controller_begin_review_rejects_active_work():
+    with review_send_admission(limits(max_inflight=1)) as ctl:
+        ctl.begin_review()
+        grant = ctl.reserve("review", _post_request(), time.monotonic() + 5, None)
+        with pytest.raises(invoke.LLMInvokeError, match="previous review work is still active"):
+            ctl.begin_review()
+        grant.close()
+
+
+def test_controller_sleep_or_cancel_budget_exhausted():
+    with review_send_admission(limits(max_sends=1)) as ctl:
+        grant = ctl.reserve("review", _post_request(), time.monotonic() + 5, None)
+        with pytest.raises(invoke.LLMInvokeError, match="reservation budget exhausted"):
+            ctl.sleep_or_cancel(0, None)
+        grant.close()
+
+
+def test_controller_cancelled_begin_finish_and_remaining_validation():
+    with review_send_admission(limits()) as ctl:
+        for value in (-1, True, 1.5):
+            with pytest.raises(ValueError, match="invalid remaining L1 task count"):
+                ctl.set_review_remaining(value)
+        ctl.cancel()
+        with pytest.raises(invoke.InvocationCancelledError):
+            ctl.begin_review()
+        with pytest.raises(invoke.InvocationCancelledError):
+            ctl.finish_review()
+
+
+def test_controller_review_remaining_floor_and_not_available_deferral():
+    with review_send_admission(
+        limits(
+            max_inflight=2,
+            max_speculative_sends=2,
+            review_protection=ReviewProtection(2, 256, 800_000),
+        )
+    ) as ctl:
+        ctl.begin_review()
+        ctl.set_review_remaining(2)
+        task = SpeculativeTask()
+        with pytest.raises(invoke.LLMInvokeError) as exc:
+            ctl.reserve("falsify", _post_request(), time.monotonic() + 5, None, task)
+        assert is_review_speculation_deferred(exc.value)
+        assert task.reserved == 0
+    with review_send_admission(
+        limits(
+            max_inflight=2,
+            max_speculative_sends=2,
+            review_protection=ReviewProtection(2, 256, 800_000),
+        )
+    ) as ctl:
+        ctl.begin_review()
+        ctl.set_review_remaining(1)
+        grant = ctl.reserve("falsify", _post_request(), time.monotonic() + 5, None, SpeculativeTask())
+        grant.close()
+        assert ctl.snapshot()["speculative_reserved"] == 1
+    with review_send_admission(
+        limits(
+            max_inflight=1,
+            max_speculative_sends=1,
+            review_protection=ReviewProtection(2, 256, 800_000),
+        )
+    ) as ctl:
+        ctl.begin_review()
+        ctl.set_review_remaining(0)
+        review_grant = ctl.reserve("review", _post_request(), time.monotonic() + 5, None)
+        task = SpeculativeTask()
+        with pytest.raises(invoke.LLMInvokeError) as exc:
+            ctl.reserve("falsify", _post_request(), time.monotonic() + 5, None, task)
+        assert is_review_speculation_deferred(exc.value)
+        assert task.reserved == 0
+        assert ctl.snapshot()["deferred_before_reservation"] == 1
+        review_grant.close()
+    with review_send_admission(
+        limits(
+            max_speculative_sends=1,
+            review_protection=ReviewProtection(2, 256, 800_000),
+        )
+    ) as ctl:
+        ctl.begin_review()
+        task = SpeculativeTask()
+        with pytest.raises(invoke.LLMInvokeError) as exc:
+            ctl.reserve("falsify", _post_request(), time.monotonic() + 5, None, task)
+        assert is_review_speculation_deferred(exc.value)
+
+
+def test_review_send_limits_reject_invalid_boundaries():
+    for values in ((0, 1, 1), (1, 0, 1), (1, 1, 0), (True, 1, 1), (1.0, 1, 1)):
+        with pytest.raises(ValueError, match="positive integer budgets"):
+            ReviewProtection(*values)
+    for field in ("max_inflight", "max_sends", "max_output_tokens", "max_request_bytes"):
+        for value in (0, -1, True, 1.0):
+            with pytest.raises(ValueError, match="positive integers"):
+                limits(**{field: value})
+    for value in (-1, 13, True, 1.5):
+        with pytest.raises(ValueError, match="invalid speculative send limit"):
+            limits(max_speculative_sends=value)
+    for value in (0, -1, float("inf"), float("nan"), True):
+        with pytest.raises(ValueError, match="finite and positive"):
+            limits(deadline_s=value)
+    for protection in (
+        ReviewProtection(13, 256, 800_000),
+        ReviewProtection(2, 128 * 12 + 1, 800_000),
+        ReviewProtection(2, 256, 1_000_001),
+        object(),
+    ):
+        with pytest.raises(ValueError, match="must fit the total budgets"):
+            limits(review_protection=protection)
+    with pytest.raises(ValueError, match="require explicit review protection"):
+        limits(max_speculative_sends=1)
+    with pytest.raises(ValueError, match="requires a positive speculative send budget"):
+        limits(speculative_pipeline=True)
+    with pytest.raises(ValueError, match="speculative_pipeline must be bool"):
+        limits(speculative_pipeline=1)
+
+
+def test_encoded_request_validation_rejects_malformed_bodies():
+    with review_send_admission(limits(max_request_bytes=64)) as ctl:
+        cases = [
+            (_post_request(b'{"max_tokens":128,"max_tokens":128}'), "invalid encoded request"),
+            (_post_request(b"[]"), "invalid encoded request"),
+            (_post_request(b"{"), "invalid encoded request"),
+            (_post_request(b'{"model":"m"}'), "one explicit positive output cap required"),
+            (_post_request(b'{"max_tokens":0}'), "one explicit positive output cap required"),
+            (_post_request(b'{"max_tokens":-1}'), "one explicit positive output cap required"),
+            (_post_request(b'{"max_tokens":true}'), "one explicit positive output cap required"),
+            (_post_request(b'{"max_tokens":1.5}'), "one explicit positive output cap required"),
+            (
+                _post_request(b'{"max_tokens":128,"max_completion_tokens":128}'),
+                "one explicit positive output cap required",
+            ),
+            (_post_request(b'{"max_tokens":128}', method="GET"), "bounded encoded POST required"),
+            (_post_request(None), "bounded encoded POST required"),
+            (_post_request(b""), "bounded encoded POST required"),
+            (
+                _post_request(b'{"max_tokens":128,"pad":"' + b"x" * 64 + b'"}'),
+                "bounded encoded POST required",
+            ),
+        ]
+        for request, message in cases:
+            with pytest.raises(invoke.LLMInvokeError, match=message):
+                ctl.reserve("review", request, time.monotonic() + 5, None)
+        assert ctl.snapshot()["reserved"] == 0
+
+
+def test_admission_reuses_backend_outcap_keys():
+    from code_forge import backend as backend_module
+    from code_forge import review_send_admission as admission
+
+    assert admission.VALID_OUTCAP_KEYS is backend_module.VALID_OUTCAP_KEYS
+
+
+def test_select_post_opener_uses_transport_or_budget():
+    from code_forge.invocation_send_audit import select_post_opener
+
+    class Transport:
+        def open(self, request, *, timeout):
+            return ("plain", request, timeout)
+
+    class Budget:
+        def open(self, transport, request, *, timeout):
+            return ("budget", transport, request, timeout)
+
+    transport = Transport()
+    request = object()
+    assert select_post_opener(transport, None)(request, timeout=3) == ("plain", request, 3)
+    budget = Budget()
+    assert select_post_opener(transport, budget)(request, timeout=4) == (
+        "budget",
+        transport,
+        request,
+        4,
+    )
+
+
+def test_audit_entered_not_increased_when_admission_rejects_before_entry(server, host_factory):  # noqa: F811
+    from code_forge.invocation_send_audit import observe_original_send
+
+    with (
+        server(lambda *_: (200, GOOD)) as (original, wire),
+        review_send_admission(limits(max_output_tokens=128)) as ctl,
+    ):
+        be = dataclasses.replace(original, openai_post_attempt_limit=1)
+        host = host_factory(strict=True)
+
+        def cancel_observer(_backend, _request, _cause):
+            ctl.cancel()
+
+        token = observe_original_send.set(cancel_observer)
+        try:
+            with pytest.raises(invoke.InvocationCancelledError):
+                invoke_once(be, host_audit=host)
+        finally:
+            observe_original_send.reset(token)
+        assert not wire
+        snap = ctl.snapshot()
+        assert snap["reserved"] == snap["settled"] == 1
+        assert snap["entered"] == snap["post_cancel_entries"] == snap["active"] == 0
+        assert len(host.requests) == 1 and host.attempts[0].entered is False
+
+
+def test_l1_supplement_refuses_under_active_admission():
+    from code_forge.l1_supplement import Supplement
+
+    grant = object.__new__(Supplement)
+    grant.row = {"role": "qodo"}
+    grant.claimed = False
+    with review_send_admission(limits()) as ctl:
+        result = grant.invoke({"qodo": "prompt"}, object())
+    assert result.status == "refused" and result.pass_name == "qodo"
+    assert result.document()["reviewCredit"] is False
+    assert ctl.snapshot()["reserved"] == 0

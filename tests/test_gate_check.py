@@ -2565,3 +2565,79 @@ retry:
     def test_l1_pass_stagger_bool_rejected(self):
         with pytest.raises(ValueError, match="l1_pass_stagger_s"):
             validate_retry_config({"l1_pass_stagger_s": True})
+
+
+@pytest.mark.parametrize(
+    ("key", "value", "extra", "match"),
+    [
+        ("review_policy", "bogus", "review_policy: bogus\n", "review_policy must be one of"),
+        ("non_ascii", "unicode", "non_ascii: unicode\n", "non_ascii must be"),
+        ("presubmit", {}, "presubmit: {}\n", "presubmit.*must be a list"),
+    ],
+)
+def test_load_gate_config_validates_each_hook_key(tmp_path, key, value, extra, match):
+    gate = tmp_path / "gate.yaml"
+    gate.write_text("test:\n  command: [pytest]\n" + extra, encoding="utf-8")
+    with pytest.raises(ValueError, match=match):
+        load_gate_config(gate)
+    config = load_gate_config(gate, validate_hook_keys=False)
+    assert config[key] == value
+
+
+@pytest.mark.parametrize(
+    ("key", "value", "extra", "match"),
+    [
+        (
+            "mutation_command",
+            ["echo", "ok"],
+            "  mutation_command: [echo, ok]\n",
+            "Unknown test runner",
+        ),
+        (
+            "mutation_baseline_timeout_seconds",
+            0,
+            "  mutation_baseline_timeout_seconds: 0\n",
+            "mutation_baseline_timeout_seconds.*must be positive",
+        ),
+        (
+            "mutation_timeout_seconds",
+            0,
+            "  mutation_timeout_seconds: 0\n",
+            "mutation_timeout_seconds.*must be a positive integer",
+        ),
+        (
+            "mutation_max_children",
+            0,
+            "  mutation_max_children: 0\n",
+            "mutation_max_children.*must be a positive integer",
+        ),
+    ],
+)
+def test_load_gate_config_validates_each_mutation_key(tmp_path, key, value, extra, match):
+    gate = tmp_path / "mutation.yaml"
+    gate.write_text("test:\n  command: [pytest]\n" + extra, encoding="utf-8")
+    with pytest.raises(ValueError, match=match):
+        load_gate_config(gate)
+    config = load_gate_config(gate, validate_mutation_keys=False)
+    assert config["test"][key] == value
+
+
+def test_run_gate_check_ignores_hook_and_mutation_only_keys(tmp_path):
+    gate_dir = tmp_path / ".code-forge"
+    gate_dir.mkdir()
+    (gate_dir / "gate.yaml").write_text(
+        "test:\n  command: [make]\n"
+        "  mutation_command: [echo, ok]\n"
+        "  mutation_timeout_seconds: 0\n"
+        "review_policy: bogus\n"
+        "non_ascii: unicode\n",
+        encoding="utf-8",
+    )
+    result = run_gate_check(
+        args=None,
+        env={"FORGE_SKIP_TESTS": "1"},
+        cwd=tmp_path,
+        stdout=StringIO(),
+        stderr=StringIO(),
+    )
+    assert result == EXIT_PASS

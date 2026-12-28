@@ -143,6 +143,80 @@ class TestCorruptedJson:
             load_state(path)
 
 
+class TestMalformedShapes:
+    """Malformed JSON shapes are reported as CorruptedStateError."""
+
+    @staticmethod
+    def _state(**overrides):
+        data = {
+            "schema_version": SCHEMA_VERSION,
+            "disposition_protocol_version": 1,
+            "round": 0,
+            "mode": "LOCAL",
+            "findings": [],
+            "dispositions": {},
+            "fix_attempts": {},
+            "verdict": "PENDING",
+            "converged": False,
+        }
+        data.update(overrides)
+        return json.dumps(data).encode()
+
+    @pytest.mark.parametrize(
+        "payload",
+        [
+            b"[]",
+            b"null",
+            b"\xff\xfe",
+            b'{"schema_version": 1, "findings": "bad"}',
+            b'{"schema_version": 1, "findings": [1]}',
+            b'{"schema_version": 1, "dispositions": []}',
+            b'{"schema_version": 1, "fix_attempts": []}',
+        ],
+    )
+    def test_malformed_shape_raises_corrupted_state(self, tmp_path, payload):
+        path = tmp_path / "state.json"
+        path.write_bytes(payload)
+        with pytest.raises(CorruptedStateError):
+            load_state(path)
+
+    def test_deeply_nested_json_raises_corrupted_state(self, tmp_path):
+        path = tmp_path / "state.json"
+        path.write_bytes(b"[" * 10000)
+        with pytest.raises(CorruptedStateError, match="cannot parse"):
+            load_state(path)
+
+    @pytest.mark.parametrize(
+        ("field", "value", "message"),
+        [
+            ("infra_errors", "bad", "invalid infra_errors list"),
+            ("promoted_fingerprints", "bad", "invalid promoted_fingerprints list"),
+            ("promoted_fingerprints", [[]], "invalid promoted_fingerprints list"),
+            ("cost", [], "invalid cost map"),
+        ],
+    )
+    def test_malformed_field_raises_corrupted_state(self, tmp_path, field, value, message):
+        path = tmp_path / "state.json"
+        path.write_bytes(self._state(**{field: value}))
+        with pytest.raises(CorruptedStateError, match=message):
+            load_state(path)
+
+    def test_unhashable_finding_id_raises_corrupted_state(self, tmp_path):
+        path = tmp_path / "state.json"
+        finding = {
+            "id": [],
+            "fingerprint": "fp",
+            "source": "L0",
+            "disposition": "CONFIRMED",
+            "file": "x.py",
+            "line_range": [1, 2],
+            "description": "test",
+        }
+        path.write_bytes(self._state(findings=[finding], dispositions={}))
+        with pytest.raises(CorruptedStateError, match="invalid finding or disposition"):
+            load_state(path)
+
+
 class TestSchemaMismatch:
     """(d) schema_version mismatch -> SchemaVersionMismatchError."""
 
@@ -340,3 +414,14 @@ class TestCachedTokenCostRoundTrip:
         path.write_text(json.dumps(raw))
         loaded = load_state(path)
         assert loaded.cost_total_cached == 0
+
+
+def test_product_round_history_wraps_malformed_row(tmp_path, monkeypatch):
+    from code_forge import state
+    from tests.test_phase6_schema_coverage_credit import _earned_row
+
+    monkeypatch.setattr(state, "validate_round_history", lambda *args, **kwargs: None)
+    row = _earned_row(0, 1)
+    row["l0_fingerprints"] = 123
+    with pytest.raises(CorruptedStateError, match="invalid round history row"):
+        state.product_round_history([row])

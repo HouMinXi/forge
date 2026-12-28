@@ -13,7 +13,7 @@ from concurrent.futures import Future
 from contextlib import contextmanager
 from contextvars import ContextVar
 from copy import deepcopy
-from dataclasses import dataclass
+from dataclasses import dataclass, fields, is_dataclass
 import queue
 import threading
 
@@ -21,11 +21,17 @@ from .review_send_admission import (
     SpeculativeTask,
     admission_lane,
     capture_admission,
+    is_review_speculation_deferred,
+    reservation_blocked_check,
     run_with_admission,
 )
+from .state import _PASS_NAMES
 
 
 _ACTIVE_PIPELINE = ContextVar("review_speculative_pipeline", default=None)
+L1_PASSES_PER_GROUP = len(_PASS_NAMES)
+MAX_SPECULATIVE_WORKERS = 1024
+_MISSING = object()
 
 
 @contextmanager
@@ -57,6 +63,82 @@ def _signature(finding):
     )
 
 
+def _freeze(value):
+    """Comparable, mutation-isolated snapshot of nested configuration values."""
+    if value is None or isinstance(value, (bool, int, float, str, bytes)):
+        return value
+    if isinstance(value, dict):
+        return tuple(
+            sorted(
+                ((_freeze(key), _freeze(item)) for key, item in value.items()),
+                key=lambda pair: repr(pair[0]),
+            )
+        )
+    if isinstance(value, (list, tuple)):
+        return tuple(_freeze(item) for item in value)
+    if isinstance(value, (set, frozenset)):
+        return tuple(sorted((_freeze(item) for item in value), key=repr))
+    if is_dataclass(value) and not isinstance(value, type):
+        return (
+            type(value).__qualname__,
+            tuple((field.name, _freeze(getattr(value, field.name))) for field in fields(value)),
+        )
+    return value
+
+
+def _snapshot_field(snapshot, name, default=_MISSING):
+    if snapshot is None:
+        return default
+    if isinstance(snapshot, dict):
+        return snapshot.get(name, default)
+    return getattr(snapshot, name, default)
+
+
+def _public_configuration(falsifier):
+    getter = getattr(falsifier, "configuration", None)
+    if callable(getter):
+        return getter()
+    return None
+
+
+_FALSIFIER_FIELD_DEFAULTS = {
+    "backend": None,
+    "diff_text": "",
+    "context_rows": (),
+    "falsify_timeout_s": 0,
+    "falsify_idle_timeout_s": 0,
+    "observer": None,
+    "local_fixture_context": None,
+    "strict_single_reply": False,
+    "patch_boundaries": None,
+}
+
+
+def _falsifier_fields(falsifier):
+    snapshot = _public_configuration(falsifier)
+    result = {}
+    for name, default in _FALSIFIER_FIELD_DEFAULTS.items():
+        value = _snapshot_field(snapshot, name, _MISSING)
+        if value is _MISSING:
+            value = getattr(falsifier, "_" + name, default)
+        if name == "patch_boundaries" and value is None:
+            value = {}
+        if name == "context_rows" and value is None:
+            value = ()
+        result[name] = value
+    return result
+
+
+def _is_fatal_worker_exception(exc):
+    if isinstance(exc, MemoryError):
+        return True
+    if not isinstance(exc, Exception):
+        return True
+    from .llm_invoke import LLMInvokeError
+
+    return not isinstance(exc, (LLMInvokeError, RuntimeError))
+
+
 @dataclass
 class _Job:
     original: object
@@ -67,20 +149,14 @@ class _Job:
 
 
 class SpeculativePipeline:
-    def __init__(self, controller, falsifier, workers):
+    def __init__(self, controller, falsifier, workers, provider=None):
+        if type(workers) is not int or not 1 <= workers <= MAX_SPECULATIVE_WORKERS:
+            raise ValueError("speculative pipeline workers must be a positive bounded integer")
         self.controller = controller
         self.falsifier = falsifier
-        from .falsify_real import RealFalsifier
-
-        self._falsifier_input = deepcopy(self._configuration(falsifier))
-        backend, diff, rows, total_timeout, idle_timeout, *_ = self._falsifier_input
-        self._raw_falsifier = RealFalsifier(
-            backend=backend,
-            diff_text=diff,
-            context_rows=rows,
-            falsify_timeout_s=total_timeout,
-            falsify_idle_timeout_s=idle_timeout,
-        )
+        self._provider = provider
+        self._falsifier_input = self._configuration(falsifier)
+        self._raw_falsifier = self._clone_falsifier(falsifier)
         self._workers = min(workers, controller.limits.max_inflight, controller.limits.max_sends)
         self._binding = capture_admission()
         self._queue = queue.SimpleQueue()
@@ -97,48 +173,100 @@ class SpeculativePipeline:
         self._finished = False
         self._closed = False
         self._refill_failure = None
+        self._context_blocked_ids = frozenset()
 
     @staticmethod
     def _configuration(falsifier):
-        return (
-            falsifier._backend,
-            falsifier._diff_text,
-            falsifier._context_rows,
-            falsifier._falsify_timeout_s,
-            falsifier._falsify_idle_timeout_s,
-            falsifier._observer,
-            getattr(falsifier, "_local_fixture_context", None),
-            falsifier._strict_single_reply,
-            falsifier._patch_boundaries,
+        snapshot = _public_configuration(falsifier)
+        if snapshot is not None:
+            return _freeze(snapshot)
+        return _freeze(_falsifier_fields(falsifier))
+
+    @staticmethod
+    def _clone_falsifier(falsifier):
+        clone = getattr(falsifier, "clone", None)
+        if callable(clone):
+            return clone()
+        from .falsify_real import RealFalsifier
+
+        fields = _falsifier_fields(falsifier)
+        return RealFalsifier(
+            backend=deepcopy(fields["backend"]),
+            diff_text=fields["diff_text"],
+            context_rows=deepcopy(fields["context_rows"]),
+            observer=fields["observer"],
+            falsify_timeout_s=fields["falsify_timeout_s"],
+            falsify_idle_timeout_s=fields["falsify_idle_timeout_s"],
+            local_fixture_context=fields["local_fixture_context"],
+            strict_single_reply=fields["strict_single_reply"],
+            patch_boundaries=deepcopy(fields["patch_boundaries"]),
         )
 
     def _check_configuration(self):
         if self._configuration(self.falsifier) != self._falsifier_input:
             raise RuntimeError("speculative falsifier configuration changed before barrier")
+        if self._provider is not None:
+            plain = getattr(
+                self._provider,
+                "ordered_group_plain_prefix_body",
+                getattr(self._provider, "_ordered_group_plain_prefix_body", None),
+            )
+            if plain is not self._provider._body:
+                raise RuntimeError("speculative provider body changed before barrier")
+
+    def _check_context_blocked(self, finding_id):
+        # The blocked set is an immutable frozenset replaced under the pipeline
+        # lock. Reading it here must not take self._lock: reservation callbacks
+        # run under the controller condition lock while fold_group holds
+        # self._lock and calls into the controller (ABBA).
+        if finding_id in self._context_blocked_ids:
+            raise RuntimeError("context-blocked candidate cannot be sent")
+
+    def _check_blocked_reserved(self, blocked):
+        if not blocked:
+            return
+        for job in self._jobs.values():
+            if (
+                job.original.id in blocked
+                and job.task is not None
+                and self.controller.task_reserved(job.task)
+            ):
+                raise RuntimeError("context-blocked candidate already reserved a speculative send")
 
     def start_groups(self, count):
+        if type(count) is not int or count < 1:
+            raise ValueError("group count must be positive")
         if self._groups:
             raise RuntimeError("group pipeline already started")
-        if self.controller.limits.review_protection.sends < 3 * count:
+        required = L1_PASSES_PER_GROUP * count
+        if self.controller.limits.review_protection.sends < required:
             raise ValueError("protected review sends cannot cover initial grouped passes")
         self._groups = count
-        self.controller.set_review_remaining(3 * count)
+        self.controller.set_review_remaining(required)
 
-    def fold_group(self, prefix, findings):
+    def fold_group(self, prefix, findings, *, context_blocked_ids=frozenset()):
+        blocked = frozenset(context_blocked_ids)
         with self._lock:
             if prefix != self._folded + 1 or prefix > self._groups:
                 raise RuntimeError("non-prefix speculative group completion")
             self._folded = prefix
-            self.controller.set_review_remaining(3 * (self._groups - prefix))
-            self._pending.extend(f for f in findings if f.source == "L1")
+            self.controller.set_review_remaining(L1_PASSES_PER_GROUP * (self._groups - prefix))
+            if blocked:
+                self._context_blocked_ids |= blocked
+                self._check_blocked_reserved(blocked)
+            self._pending.extend(
+                f for f in findings if f.source == "L1" and f.id not in self._context_blocked_ids
+            )
             self._check_configuration()
             self._replenish()
 
     def _replenish(self):
         """Under the pipeline lock, refill spare logical seats on completion."""
-        remaining = 3 * (self._groups - self._folded)
+        remaining = L1_PASSES_PER_GROUP * (self._groups - self._folded)
         if self._aborted or self._finished or self._closed or self._initial_deferred or remaining == 0:
             return
+        if self._pending:
+            self._pending = [f for f in self._pending if f.id not in self._context_blocked_ids]
         count = min(
             self._workers - self._active_early,
             self.controller.limits.max_inflight - remaining - self._active_early,
@@ -157,6 +285,7 @@ class SpeculativePipeline:
             self._aborted = True
 
     def finish_acquisition(self):
+        """Idempotently close early acquisition and surface any refill failure."""
         with self._lock:
             self._finished = True
             if self._refill_failure is not None:
@@ -187,17 +316,24 @@ class SpeculativePipeline:
 
             def invoke(job=job):
                 with admission_lane("falsify", job.task):
-                    verdict = self._raw_falsifier.falsify(job.frozen)
+                    with reservation_blocked_check(lambda: self._check_context_blocked(job.original.id)):
+                        verdict = self._raw_falsifier.falsify(job.frozen)
                     # RealFalsifier's only candidate write is the reasoning.
                     # Do not publish it until the ordinary barrier consumer.
                     return verdict, job.frozen.falsify_reasoning
 
             deferred = False
             try:
+                with self._lock:
+                    blocked = job.original.id in self._context_blocked_ids
+                if blocked:
+                    raise RuntimeError("context-blocked candidate cannot be sent")
                 result = run_with_admission(self._binding, invoke)
             except BaseException as exc:  # noqa: BLE001 - preserve ordered escape at barrier
                 self.controller.classify_unreserved_deadline(job.task, exc)
-                deferred = getattr(exc, "review_speculation_deferred", False) is True
+                deferred = is_review_speculation_deferred(exc)
+                if not deferred and _is_fatal_worker_exception(exc):
+                    self.fatal_observed()
                 job.future.set_exception(exc)
             else:
                 job.future.set_result(result)
@@ -213,12 +349,16 @@ class SpeculativePipeline:
                             self._aborted = True
                             self.controller.abort_speculation()
 
-    def prepare(self, candidates):
+    def prepare(self, candidates, *, context_blocked_ids=frozenset()):
         """Admit exactly the final native sequence; no folded duplicate replay."""
         self.finish_acquisition()
+        blocked = frozenset(context_blocked_ids)
+        with self._lock:
+            self._context_blocked_ids |= blocked
+            self._check_blocked_reserved(blocked)
+        self._check_configuration()
         if not self._jobs:
             return False
-        self._check_configuration()
         admitted = {id(f): f for f in candidates}
         for key, job in self._jobs.items():
             f = admitted.get(key)
@@ -231,6 +371,8 @@ class SpeculativePipeline:
         for f in candidates:
             if f.source in ("INFRA", "UNTRUSTED"):
                 continue
+            if f.id in self._context_blocked_ids:
+                continue
             job = self._jobs.get(id(f))
             if job is None:
                 self._submit(f, early=False)
@@ -239,9 +381,9 @@ class SpeculativePipeline:
                 # Wait only for the untouched attempt's local classification;
                 # keep non-deferral exceptions for the ordinary adjudicator.
                 exc = job.future.exception()
-                if getattr(
-                    exc, "review_speculation_deferred", False
-                ) is True and self.controller.can_resubmit_untouched(job.task):
+                if is_review_speculation_deferred(exc) and self.controller.can_resubmit_untouched(
+                    job.task
+                ):
                     self._submit(f, early=False)
         return True
 
@@ -277,23 +419,26 @@ def make_pipeline(provider, falsifier, workers, invocation_audit):
     from .factories import _L1Call
     from .falsify_real import RealFalsifier
 
-    backend = getattr(falsifier, "_backend", None)
-    review_backend = getattr(provider, "_ordered_group_backend", None)
+    if type(falsifier) is not RealFalsifier:
+        return None
+    fields = _falsifier_fields(falsifier)
+    backend = fields["backend"]
+    review_backend = getattr(provider, "ordered_group_backend", None)
+    plain_prefix_body = getattr(provider, "ordered_group_plain_prefix_body", None)
     if (
         type(provider) is not _L1Call
-        or type(falsifier) is not RealFalsifier
         or invocation_audit is not None
-        or falsifier._observer is not None
-        or getattr(falsifier, "_local_fixture_context", None) is not None
-        or falsifier._strict_single_reply
-        or falsifier._patch_boundaries
-        or getattr(provider, "_ordered_group_plain_prefix_body", None) is not provider._body
+        or fields["observer"] is not None
+        or fields["local_fixture_context"] is not None
+        or fields["strict_single_reply"]
+        or fields["patch_boundaries"]
+        or plain_prefix_body is not provider._body
         or backend is None
-        or backend.type != "api"
-        or backend.format != "openai"
+        or getattr(backend, "type", None) != "api"
+        or getattr(backend, "format", None) != "openai"
         or review_backend is None
-        or review_backend.type != "api"
-        or review_backend.format != "openai"
+        or getattr(review_backend, "type", None) != "api"
+        or getattr(review_backend, "format", None) != "openai"
     ):
         return None
-    return SpeculativePipeline(binding.controller, falsifier, workers)
+    return SpeculativePipeline(binding.controller, falsifier, workers, provider)

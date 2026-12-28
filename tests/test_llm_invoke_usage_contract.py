@@ -358,3 +358,13 @@ def test_error_usage_carrier_preserves_existing_positional_constructor():
     ) == ("failed", 7, "owned stderr", 2.5, True, False, 3.0, "empty", None)
     known_zero = invoke.LLMInvokeError("failed", usage=Usage())
     assert known_zero.usage == Usage() and known_zero.usage is not None
+
+
+def test_llm_invoke_error_declares_pre_network_defaults():
+    error = invoke.LLMInvokeError("failed")
+    assert error.review_pre_network is False
+    assert error.review_speculation_deferred is False
+    error.review_pre_network = True
+    error.review_speculation_deferred = True
+    assert error.review_pre_network is True
+    assert error.review_speculation_deferred is True
