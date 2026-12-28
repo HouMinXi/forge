@@ -87,12 +87,19 @@ proof of a call. Each pass must return the one-based indices of all links
 in request order. The caller rebuilds the list from both Git images during
 replay. References do not count as excerpts.
 
-Daily review calls run in sequence. A transport failure, truncation or an
-invalid raw JSON object stops the remaining calls. Falsification requires
-all three replies. A Markdown fence or repaired JSON cannot count as the
-original evidence. Exact repeated
+Daily review calls run in sequence. Before sending the next request, the
+host checks the original JSON, links, file and hunk coverage, patch records
+and each finding's own excerpt. A failure stops the group. The host does
+not request repairs or continuations. A Markdown fence or repaired JSON
+cannot count as original evidence.
+
+Falsification starts only after all three replies pass. Exact repeated
 claims within a role fold into one finding. Distinct claims at one location
 and independent claims by different roles retain separate identities.
+An invalid verifier reply stops further calls. A valid dismissal does not.
+The final checks still replay the replies and verify the receipts. The 60%
+coverage check combines the three passes for files with open findings.
+It cannot reject a single pass just because that pass quoted fewer lines.
 
 Exit 2 means invalid input or destination. Exit 7 means evidence collection
 failed. On exit 7, stderr appends one fixed reason category:
@@ -103,6 +110,15 @@ details, and no report or other output file is written. For example, the
 final stderr line is:
 
     code-forge: incomplete daily evidence [reason=excerpt-operation-incomplete]
+
+When the specific cause is known, a separate line immediately before the
+category gives a fixed diagnostic, such as `code-forge: daily evidence
+[detail=patch-header]`. The category on the last line remains the interface
+for existing schedulers. For patch documents, `patch-operations` means the
+index list is missing or wrong, `patch-quote` means the literal text does not
+match, `patch-header` means a header line is missing and `patch-witness`
+means an internal hunk or fragment lacks a required quote. No diagnostic
+includes the rejected text.
 
 Exit 0 means **only** that one evidence round completed. Read the new private `report.json` only
 after that exit. Record its digest, the raw request, the process result, and

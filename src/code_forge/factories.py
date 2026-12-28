@@ -725,9 +725,14 @@ def assemble_l1_role_prompts(
     context_sources_text: str = "",
     review_lenses: bool = False,
     change_analysis_text: str = "",
+    literal_patch_documents: bool = False,
 ) -> tuple[list[tuple[str, str]], list[str]]:
     """Pure native three-role prompt assembly shared with the local wire probe."""
-    from .reviewer_json import L1_JSON_ENCODING_GUIDANCE, REVIEW_JSON_CONTRACT
+    from .reviewer_json import (
+        L1_JSON_ENCODING_GUIDANCE,
+        PATCH_DOCUMENT_JSON_CONTRACT,
+        REVIEW_JSON_CONTRACT,
+    )
 
     pass_configs = [
         ("qodo", "structural code reviewer: correctness and logic errors"),
@@ -745,7 +750,7 @@ def assemble_l1_role_prompts(
 
     annotated_diff = annotated_diff_prompt_block(diff_text)
 
-    shared = REVIEW_JSON_CONTRACT
+    shared = PATCH_DOCUMENT_JSON_CONTRACT if literal_patch_documents else REVIEW_JSON_CONTRACT
     if review_lenses:
         from .lenses import LENS_BLOCK
 
@@ -814,6 +819,8 @@ def build_l1_provider(
     change_analysis_text: str = "",
     *,
     strict_raw_json: bool = False,
+    literal_patch_documents: bool = False,
+    check_raw_reply: Callable[[dict], dict] | None = None,
     normalize_reply: Callable[[dict], None] | None = None,
 ) -> "_L1Call":
     """Build l1_provider. Returns (findings, excerpts, Usage, duration_s) 4-tuple.
@@ -896,6 +903,7 @@ def build_l1_provider(
             context_sources_text=context_sources_text,
             review_lenses=review_lenses,
             change_analysis_text=change_analysis_text,
+            literal_patch_documents=literal_patch_documents,
         )
 
         supplement = getattr(call, "supplement", None)
@@ -949,9 +957,9 @@ def build_l1_provider(
                 initial_delay_s=initial_delay_s,
                 continuation_breaker=continuation_breaker,
                 retry_timeout=retry_timeout,
-                l1_evidence_required=_requires_l1_excerpts(
-                    diff_text, reviewed_repositories=reviewed_repositories
-                ),
+                l1_evidence_required=not strict_raw_json
+                and _requires_l1_excerpts(diff_text, reviewed_repositories=reviewed_repositories),
+                **({"strict_response": True, "_no_continuation": True} if strict_raw_json else {}),
                 reply_keys=REVIEW_REPLY_KEYS,
                 review_diff=review_diff,
                 _excerpt_allowance=allowance,
@@ -971,12 +979,13 @@ def build_l1_provider(
                 if strict_raw_json:
                     result = _run_pass(i)
                     raw = result.raw_response
-                    if (
-                        result.is_truncated
-                        or not isinstance(raw, str)
-                        or not isinstance(_decode_reply(raw, None, True), dict)
-                    ):
+                    if result.is_truncated or not isinstance(raw, str):
                         raise ValueError("missing or invalid raw reviewer object")
+                    reply = _decode_reply(raw, None, True)
+                    if not isinstance(reply, dict):
+                        raise ValueError("missing or invalid raw reviewer object")
+                    if check_raw_reply is not None:
+                        check_raw_reply(reply)
                     pass_results.append(result)
                     continue
                 try:

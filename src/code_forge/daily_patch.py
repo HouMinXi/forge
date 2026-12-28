@@ -207,6 +207,14 @@ def _check_continuation(part, text):
         raise ValueError("invalid continuation source coordinates")
 
 
+class PatchEvidenceError(ValueError):
+    """A failed witness with a diagnostic code independent of model text."""
+
+    def __init__(self, detail, message):
+        super().__init__(message)
+        self.detail = detail
+
+
 @dataclass
 class ReviewInput:
     diff: str
@@ -236,7 +244,7 @@ class ReviewInput:
             return
         expected = [part["index"] for part, _ in self.patches.values()]
         if reply.get("operations") != expected or any(type(i) is not int for i in reply["operations"]):
-            raise ValueError("missing or reordered operation witnesses")
+            raise PatchEvidenceError("patch-operations", "missing or reordered operation witnesses")
         for path, (part, lines) in self.patches.items():
             quoted = set()
             for exc in reply["code_excerpts"]:
@@ -248,14 +256,14 @@ class ReviewInput:
                     )
                     is None
                 ):
-                    raise ValueError("wrong literal patch quote")
+                    raise PatchEvidenceError("patch-quote", "wrong literal patch quote")
                 start = exc["start_line"] - part["patch_line"]
                 end = exc["end_line"] - part["patch_line"] + 1
                 quoted.update(range(start, end))
             for kind, begin, end in _segments(part, lines):
                 if kind == "header":
                     if not quoted.issuperset(range(begin, end)):
-                        raise ValueError("missing operation header")
+                        raise PatchEvidenceError("patch-header", "missing operation header")
                     continue
                 body, added, removed = _hunk_parts(lines, begin, end)
                 if (
@@ -263,7 +271,7 @@ class ReviewInput:
                     or (removed and not quoted.intersection(removed))
                     or (not added and not removed and not quoted.intersection(body))
                 ):
-                    raise ValueError("missing patch fragment witness")
+                    raise PatchEvidenceError("patch-witness", "missing patch fragment witness")
 
 
 def _excerpt_candidates(values):
@@ -536,14 +544,16 @@ def review_input(request):
     documents_text = json.dumps({p: item for p, (item, _) in patches.items()}, ensure_ascii=False)
     base = (
         "Daily patch documents are literal Git changes, NOT new source files. Review the underlying change. "
-        "For these documents use PATCH line numbers, keep inner +/- and context markers. Quote ALL header "
+        "Only the OUTER diff markers are formatting. For patch documents use absolute PATCH line "
+        "numbers and keep the inner signs (+/-), context spaces and literal @@ records. Quote ALL header "
         "lines before the first @@ on initial pieces. Quote at least one + and one - line wherever present "
         "in each internal hunk or fragment, or context if neither is present. For a deletion check the "
         "removed code; for renames check both paths. Cite findings on the patch document. "
         'Root JSON MUST include the exact field "operations": '
         + json.dumps([part["index"] for part, _ in patches.values()], separators=(",", ":"))
         + " listing each document's integer index once in order. "
-        "Use minimal excerpts: one or two lines per required hunk witness, plus all required header lines. "
+        "These are minimum witnesses, not a coverage target. For the cycle's 60% coverage check, "
+        "count the supplied patch document lines, not just the inner additions. "
     )
     with_literal = (
         "The synthetic diff adds one outer '+' to every patch-document line. In code_excerpts set file to "
