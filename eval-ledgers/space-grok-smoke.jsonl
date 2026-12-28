@@ -1,0 +1,2 @@
+{"backend":"space-grok","caught":0,"depth":1,"engine":"real","entry_id":"astropy__astropy-13033-bug","finding_fps":0.0,"finding_hits":0.0,"finding_misses":2.0,"runs":1,"verdict":"PASS","wall_s":605.657}
+{"backend":"space-grok","caught":1,"depth":1,"engine":"real","entry_id":"astropy__astropy-13033-clean","finding_fps":1.0,"finding_hits":0.0,"finding_misses":0.0,"runs":1,"verdict":"HOLD","wall_s":1331.529}
