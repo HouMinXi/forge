@@ -258,7 +258,14 @@ def adjudicate_candidates(
         )
         for i, finding in enumerate(candidates, 1)
     ]
-    if workers <= 1 or total <= 1:
+    # A strict daily group cannot publish any findings after a failed verdict.
+    # Don't start speculative siblings, even if the CLI inherited a larger pool.
+    if getattr(falsifier, "_strict_single_reply", False) is True:
+        for item in items:
+            l1_findings.append(_one(item))
+            if falsify_infra_failures or evidence_incomplete:
+                break
+    elif workers <= 1 or total <= 1:
         l1_findings.extend(_one(item) for item in items)
     else:
         from concurrent.futures import ThreadPoolExecutor

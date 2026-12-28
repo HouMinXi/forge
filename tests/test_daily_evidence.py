@@ -185,7 +185,8 @@ def test_each_review_acknowledges_linked_context(tmp_path, backend, skip):
         answer(prompt) | {"links": [] if skip and "senior engineer:" in prompt else [1]}
     )
     result = invoke(tmp_path, REQUEST | {"links": [link]})
-    assert len(backend.prompts) == 3 and all("int sample = 2;" in p for p in backend.prompts)
+    assert len(backend.prompts) == (2 if skip else 3)
+    assert all("int sample = 2;" in p for p in backend.prompts)
     assert (result.returncode == 0) == (not skip)
     assert (tmp_path / "out/report.json").exists() == (not skip)
     if skip:
@@ -276,6 +277,12 @@ def test_fragment_boundaries_reach_review_and_falsification(tmp_path, backend, p
     assert result.returncode == 0 and len(backend.prompts) == 4, result.stderr
     marker = f"daily-patch/2.patch: partial [{left},{right}) of {patch_bytes} bytes"
     assert all(marker in p and "not a truncated change" in p for p in backend.prompts)
+    for prompt in backend.prompts[:3]:
+        assert "inner signs" in prompt and "60%" in prompt
+        assert "one or two lines per required hunk witness" not in prompt
+        assert "minimum witnesses, not a coverage target" in prompt
+        assert "no +/- prefixes, no @@ headers" not in prompt
+        assert "ordinary files" in prompt and "literal @@" in prompt
 
 
 @pytest.mark.parametrize(
@@ -318,6 +325,7 @@ def test_fragment_boundary_finding_variants_reach_falsification_and_replay(
         _fragment_answer(text, first, line, excerpt),
     )
     if not ok:
+        assert len(backend.prompts) == 2
         _assert_daily_failure(result, root, "finding-binding-consistency")
         return
     assert result.returncode == 0 and len(backend.prompts) == 4, result.stderr
@@ -386,6 +394,7 @@ def test_fragment_finding_relative_line_at_or_above_patch_line(tmp_path, backend
     backend.answer = _fragment_answer(body, first, line, excerpt)
     result = invoke(tmp_path, request)
     if expected is None:
+        assert len(backend.prompts) == 2
         _assert_daily_failure(result, tmp_path, "finding-binding-consistency")
         return
     assert result.returncode == 0, result.stderr
@@ -425,6 +434,7 @@ def test_cli_collects_three_raw_replies_but_no_commit_receipt(tmp_path, backend)
     assert result.returncode == 0, result.stderr
     assert not result.stdout and not (tmp_path / ".code-forge").exists()
     assert len(backend.prompts) == 3 and all("board.dts" in p for p in backend.prompts)
+    assert all("no +/- prefixes, no @@ headers" in p for p in backend.prompts)
     path = tmp_path / "out/report.json"
     assert list(path.parent.iterdir()) == [path]
     assert path.stat().st_mode & 0o777 == 0o600
@@ -1083,7 +1093,7 @@ def test_untrusted_off_by_one_excerpt_is_not_credit(tmp_path, backend):
 
     backend.answer = answer
     assert invoke(tmp_path, request).returncode == 7
-    assert len(backend.prompts) == 3
+    assert len(backend.prompts) == 2
 
 
 def test_one_incomplete_quote_is_not_hidden_by_other_roles(tmp_path, backend):
@@ -1099,7 +1109,8 @@ def test_one_incomplete_quote_is_not_hidden_by_other_roles(tmp_path, backend):
     backend.answer = answer
     result = invoke(tmp_path, request)
     assert result.returncode == 7, result.stderr
-    assert len(backend.prompts) == 3 and not (tmp_path / "out/report.json").exists()
+    assert len(backend.prompts) == 2 and not (tmp_path / "out/report.json").exists()
+    _assert_daily_failure(result, tmp_path, "excerpt-operation-incomplete")
 
 
 def test_cannot_omit_a_deletion_hunk_on_one_pass(tmp_path, backend):
@@ -1117,7 +1128,8 @@ def test_cannot_omit_a_deletion_hunk_on_one_pass(tmp_path, backend):
     backend.answer = answer
     result = invoke(tmp_path, request)
     assert result.returncode == 7, result.stderr
-    assert len(backend.prompts) == 3 and not (tmp_path / "out/report.json").exists()
+    assert len(backend.prompts) == 2 and not (tmp_path / "out/report.json").exists()
+    assert b"[detail=missing-hunk]" in result.stderr
     assert all('"board.dts":[[1,1],[8,8]]' in prompt for prompt in backend.prompts)
     _assert_daily_failure(result, tmp_path, "excerpt-operation-incomplete")
 
@@ -1161,8 +1173,10 @@ def test_mixed_fragment_requires_both_sides(tmp_path, backend, side):
         tmp_path,
         REQUEST | dict(kind="daily-request-v2", parts=[item], files=["file"], diff=text, number=2),
     )
-    assert len(backend.prompts) == 3 and result.returncode == (0 if side == "both" else 7), result.stderr
+    assert len(backend.prompts) == (3 if side == "both" else 2)
+    assert result.returncode == (0 if side == "both" else 7), result.stderr
     if side != "both":
+        assert b"[detail=patch-witness]" in result.stderr
         _assert_daily_failure(result, tmp_path, "excerpt-operation-incomplete")
 
 
@@ -1221,12 +1235,13 @@ def test_rename_requires_three_literal_operation_witnesses(tmp_path, backend, fa
     backend.answer = answer
     result = invoke(tmp_path, request)
     assert result.returncode == (0 if fault == "none" else 7), result.stderr
-    assert len(backend.prompts) == 3 and all(
-        "rename from old" in p and "operations" in p for p in backend.prompts
-    )
+    assert len(backend.prompts) == (3 if fault == "none" else 2)
+    assert all("rename from old" in p and "operations" in p for p in backend.prompts)
     assert (tmp_path / "out/report.json").exists() == (fault == "none")
     if fault != "none":
         _assert_daily_failure(result, tmp_path, "excerpt-operation-incomplete")
+        expected = "patch-header" if fault == "partial" else "patch-operations"
+        assert f"[detail={expected}]".encode() in result.stderr
 
 
 @pytest.mark.parametrize(
@@ -1325,7 +1340,7 @@ def test_deletion_witness_must_quote_old_content(tmp_path, backend, fault):
     if fault == "bad-object":
         assert result.returncode == 2 and not backend.prompts
     else:
-        assert len(backend.prompts) == 3
+        assert len(backend.prompts) == (3 if fault == "none" else 2)
         assert result.returncode == (0 if fault == "none" else 7), result.stderr
 
 
@@ -1353,11 +1368,10 @@ def test_refuses_incomplete_pass_without_repair(tmp_path, backend, fault):
     backend.answer = answer
     result = invoke(tmp_path)
     assert result.returncode == 7, result.stderr
-    if fault in ("missing", "truncated"):
-        assert len(backend.prompts) == 2 and "senior engineer:" in backend.prompts[1]
-    else:
-        assert len(backend.prompts) == 3
+    assert len(backend.prompts) == 2 and "senior engineer:" in backend.prompts[1]
     assert len(set(backend.prompts)) == len(backend.prompts)
+    if fault == "truncated":
+        assert b"[detail=provider-truncated]" in result.stderr
     assert not list((tmp_path / "out").iterdir())
     _assert_daily_failure(
         result,
@@ -1388,6 +1402,8 @@ def test_schema_invalid_reply_is_acquisition_without_echoing_fields(tmp_path, ba
 
     backend.answer = answer
     result = invoke(tmp_path, REQUEST)
+    assert len(backend.prompts) == 2
+    assert b"[detail=review-schema]" in result.stderr
     _assert_daily_failure(result, tmp_path, "acquisition")
     assert marker.encode() not in result.stderr
     assert marker.encode() not in result.stdout
@@ -1576,6 +1592,7 @@ def test_daily_run_classifies_llm_invoke_error_as_acquisition(tmp_path, monkeypa
         tmp_path, monkeypatch, capsys, LLMInvokeError(f"provider said {secret}")
     )
     assert code == 7
+    assert "[detail=provider-failure]" in captured.err
     assert captured.err.splitlines()[-1] == "code-forge: incomplete daily evidence [reason=acquisition]"
     assert secret not in captured.err and secret not in captured.out
     out = tmp_path / "out"
@@ -1615,6 +1632,72 @@ def test_daily_and_local_fixture_contexts_are_mutually_exclusive():
         RealFalsifier(strict_single_reply=True, local_fixture_context=object())
     with pytest.raises(ValueError, match="local fixture"):
         RealFalsifier(patch_boundaries={"a": "part"}, local_fixture_context=object())
+
+
+def test_daily_first_failed_verdict_cancels_remaining_verdicts(tmp_path, backend):
+    good = backend.answer
+
+    def answer(prompt):
+        if prompt.startswith("You are a code review verifier"):
+            return {"verdict": "UNKNOWN", "reasoning": "private-verifier-text"}
+        reply = good(prompt)
+        reply["findings"] = [
+            dict(
+                file="board.dts",
+                line=1,
+                severity="P1",
+                description="Limit",
+                excerpt="/ { value = <2>; };",
+            )
+        ]
+        return reply
+
+    backend.answer = answer
+    result = invoke(tmp_path)
+    _assert_daily_failure(result, tmp_path, "falsification")
+    assert len(backend.prompts) == 4
+    assert backend.prompts[-1].startswith("You are a code review verifier")
+    assert b"[detail=verdict-protocol]" in result.stderr
+    assert b"private-verifier-text" not in result.stderr
+
+
+def test_daily_first_empty_evidence_makes_no_repair_request(tmp_path, backend):
+    backend.answer = lambda prompt: {"findings": [], "code_excerpts": []}
+    result = invoke(tmp_path)
+    _assert_daily_failure(result, tmp_path, "acquisition")
+    assert len(backend.prompts) == 1
+    assert b"[detail=missing-excerpts]" in result.stderr
+    assert b"excerpt-repair" not in result.stderr
+
+
+@pytest.mark.parametrize("verdict", ["CONFIRMED", "DISMISSED"])
+def test_daily_coverage_waits_for_verdict(tmp_path, backend, verdict):
+    request = REQUEST | {"diff": DIFF.split("@@")[0] + "@@ -1 +1,3 @@\n-before\n+one\n+two\n+three\n"}
+
+    def answer(prompt):
+        if prompt.startswith("You are a code review verifier"):
+            return {"verdict": verdict, "reasoning": "A complete verdict."}
+        return {
+            "findings": [
+                dict(file="board.dts", line=1, severity="P2", description="Range", excerpt="one")
+            ],
+            "code_excerpts": [dict(file="board.dts", start_line=1, end_line=1, content="one")],
+        }
+
+    backend.answer = answer
+    result = invoke(tmp_path, request)
+    assert len(backend.prompts) == 6
+    if verdict == "CONFIRMED":
+        _assert_daily_failure(result, tmp_path, "system-error")
+        assert b"[detail=receipt-coverage]" in result.stderr
+    else:
+        from code_forge.daily_evidence import verify_report
+
+        assert result.returncode == 0, result.stderr
+        raw = (tmp_path / "out/report.json").read_bytes()
+        assert len(json.loads(raw)["falsifications"]) == 3
+        verify_report((tmp_path / "request.json").read_bytes(), raw)
+        assert len(backend.prompts) == 6
 
 
 @pytest.mark.parametrize("verdict", ["CONFIRMED", "UNKNOWN", "STYLE", "blank", "truncated"])
@@ -1689,13 +1772,14 @@ def test_daily_confirmed_finding_with_unbound_excerpt_is_finding_consistency(tmp
     _assert_daily_failure(result, tmp_path, "finding-binding-consistency")
 
 
-def test_daily_mixed_falsification_and_excerpt_rejection_prefers_falsification(tmp_path, backend):
+@pytest.mark.parametrize("failed_pass", [1, 2, 3])
+def test_daily_stops_before_more_reviews_or_falsification(tmp_path, backend, failed_pass):
     good = backend.answer
 
     def answer(prompt):
         if prompt.startswith("You are a code review verifier"):
             return {"verdict": "UNKNOWN", "reasoning": "No proof."}
-        if "senior engineer:" in prompt:
+        if len(backend.prompts) == failed_pass:
             return {
                 "findings": [],
                 "code_excerpts": [
@@ -1722,7 +1806,10 @@ def test_daily_mixed_falsification_and_excerpt_rejection_prefers_falsification(t
 
     backend.answer = answer
     result = invoke(tmp_path)
-    _assert_daily_failure(result, tmp_path, "falsification")
+    assert len(backend.prompts) == failed_pass
+    assert not any(p.startswith("You are a code review verifier") for p in backend.prompts)
+    _assert_daily_failure(result, tmp_path, "excerpt-operation-incomplete")
+    assert b"[detail=untrusted-excerpt]" in result.stderr
 
 
 def test_daily_failure_reason_priority_is_stable():

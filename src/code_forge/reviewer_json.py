@@ -66,7 +66,7 @@ _EXCERPT_ALIASES = (
 # pass in cli.py deliberately keeps its own shorter variant -- it reads only
 # findings from the response and never collects excerpts, so the excerpt
 # instructions here would ask it for output nobody reads.
-REVIEW_JSON_CONTRACT = (
+_REVIEW_SCHEMA = (
     'Return JSON: {"findings": [{"file": "...", "line": N, '
     '"severity": "P0"|"P1"|"P2"|"P3", '
     '"description": "...", "excerpt": "..."}], '
@@ -77,8 +77,8 @@ REVIEW_JSON_CONTRACT = (
     "Each diff hunk MUST have at least one code_excerpt.\n"
     "Even if findings is empty, provide code_excerpts "
     "covering each changed hunk.\n"
-    "code_excerpts content must be actual source code lines, "
-    "not diff format -- no +/- prefixes, no @@ headers.\n"
+)
+_REVIEW_QUOTES = (
     "Content must carry exactly end_line - start_line + 1 source lines.\n"
     "Do not span diff gaps between hunks; split into separate excerpts per hunk.\n"
     "Across each review cycle, code_excerpts must cover at least 60% of changed diff lines.\n"
@@ -94,6 +94,17 @@ REVIEW_JSON_CONTRACT = (
     '"line". Root code_excerpts do not count as a finding\'s evidence.\n'
     "start_line and end_line are post-image line numbers of the new file; "
     "the @@ header's old-side start is not a source line.\n"
+)
+REVIEW_JSON_CONTRACT = (
+    _REVIEW_SCHEMA + "code_excerpts content must be actual source code lines, "
+    "not diff format -- no +/- prefixes, no @@ headers.\n" + _REVIEW_QUOTES
+)
+PATCH_DOCUMENT_JSON_CONTRACT = (
+    _REVIEW_SCHEMA
+    + "For ordinary files quote post-image source without diff markers. For daily-patch documents "
+    "the patch records ARE the post-image: retain inner +, -, spaces and literal @@ headers. "
+    "Strip only the outer diff column. Use document coordinates for both excerpts and findings.\n"
+    + _REVIEW_QUOTES
 )
 
 

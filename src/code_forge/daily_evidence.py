@@ -15,7 +15,7 @@ from unidiff.errors import UnidiffParseError
 from .autofix import NoChangeAutoFixer
 from .backend import load_backend_configs
 from .baseline import ResolvedReview
-from .daily_patch import normalize_patch_excerpts, review_input, safe_path
+from .daily_patch import PatchEvidenceError, normalize_patch_excerpts, review_input, safe_path
 from .diff import parse_diff_hunks, patched_file_path
 from .errors import CliError
 from .exit_codes import EXIT_CLI_ERROR, EXIT_UNRELIABLE
@@ -26,6 +26,7 @@ from .machine import StateMachine
 from .receipt import write_receipts
 from .reviewer_json import (
     ExcerptEvidenceError,
+    MissingExcerptEvidenceError,
     _collect_excerpts,
     _dedup_by_fingerprint,
     _diff_literal_complete,
@@ -39,6 +40,7 @@ from .state import Mode, _PASS_NAMES
 from .verify import (
     ExcerptStatus,
     _diff_validation_context,
+    _FindingDiffContext,
     assess_excerpt_evidence,
     finding_excerpt_binding,
     parse_diff_files,
@@ -66,11 +68,12 @@ _REASONS = frozenset(
 
 
 class _DailyFailure(ValueError):
-    def __init__(self, reason, message):
+    def __init__(self, reason, message, *, detail=None):
         if reason not in _REASONS:
             raise ValueError("unknown daily failure reason")
         super().__init__(message)
         self.reason = reason
+        self.detail = detail
 
 
 def _failure_reason(*, falsification, excerpt, finding):
@@ -283,55 +286,57 @@ def _finding(f):
     }
 
 
-def _verify_replies(request, review, raw, responses, findings, falsifications, work):
-    if not isinstance(responses, dict) or set(responses) != set(_PASS_NAMES):
-        raise _DailyFailure(_REASON_ACQUISITION, "missing daily response")
+def _reply_checker(request, review):
+    """Apply the same per-role proof before the next send and during replay."""
     diff = review.diff
     post, hunks, exempt = _diff_validation_context(diff)
-    excerpts, expected, seen = [], [], set()
-    for role in _PASS_NAMES:
-        if not isinstance(responses[role], str):
-            raise _DailyFailure(_REASON_ACQUISITION, "invalid daily response")
-        try:
-            reply = _object(responses[role])
-        except (ValueError, TypeError, RecursionError) as exc:
-            raise _DailyFailure(_REASON_ACQUISITION, str(exc)) from exc
+    binding = _FindingDiffContext(diff)
+
+    def check(reply):
         if "links" in request:
             ids = reply.get("links")
             if ids != list(range(1, len(request["links"]) + 1)) or any(type(n) is not int for n in ids):
-                raise _DailyFailure(_REASON_CROSS_GROUP, "missing cross-group review")
+                raise _DailyFailure(_REASON_CROSS_GROUP, "missing cross-group review", detail="links")
         if not {"findings", "code_excerpts"} <= reply.keys():
-            raise _DailyFailure(_REASON_ACQUISITION, "missing response fields")
+            raise _DailyFailure(_REASON_ACQUISITION, "missing response fields", detail="review-schema")
         try:
             data = validate_reviewer_json(reply, frozen_diff=diff)
-        except ExcerptEvidenceError as exc:
-            raise _DailyFailure(_REASON_EXCERPT, str(exc)) from exc
-        except ValueError as exc:
-            raise _DailyFailure(_REASON_ACQUISITION, str(exc)) from exc
-        normalize_patch_excerpts(data, review.patches)
-        try:
+            normalize_patch_excerpts(data, review.patches)
             require_l1_excerpt_evidence(data, diff)
-        except ValueError as exc:
-            raise _DailyFailure(_REASON_EXCERPT, str(exc)) from exc
+        except MissingExcerptEvidenceError as exc:
+            raise _DailyFailure(
+                _REASON_ACQUISITION, "missing root evidence", detail="missing-excerpts"
+            ) from exc
+        except ExcerptEvidenceError as exc:
+            raise _DailyFailure(
+                _REASON_EXCERPT, "invalid excerpt shape", detail="excerpt-shape"
+            ) from exc
+        except (ValueError, TypeError) as exc:
+            raise _DailyFailure(
+                _REASON_ACQUISITION, "invalid reviewer response", detail="review-schema"
+            ) from exc
         if {item["file"] for item in data["code_excerpts"]} != set(review.files):
-            raise _DailyFailure(_REASON_EXCERPT, "missing file evidence")
+            raise _DailyFailure(_REASON_EXCERPT, "missing file evidence", detail="file-coverage")
         try:
             review.check_operations(data)
-        except ValueError as exc:
-            raise _DailyFailure(_REASON_EXCERPT, str(exc)) from exc
+        except PatchEvidenceError as exc:
+            raise _DailyFailure(_REASON_EXCERPT, str(exc), detail=exc.detail) from exc
         # Ordinary verification pools the three passes and exempts deletion-only
         # hunks. A daily pass must independently witness every supplied hunk.
         covered = {name: set() for name in review.files}
         for item in data["code_excerpts"]:
             proof = assess_excerpt_evidence(item, hunks, post, exempt)
             if proof.status is not ExcerptStatus.VALID or proof.repaired_tail:
-                raise _DailyFailure(_REASON_EXCERPT, "untrusted daily excerpt")
+                raise _DailyFailure(
+                    _REASON_EXCERPT, "untrusted daily excerpt", detail="untrusted-excerpt"
+                )
             covered[item["file"]].update(proof.proven_lines)
         for name, numbers in covered.items():
             for hunk in hunks[name]:
                 if not any(hunk["start"] <= n <= hunk["end"] for n in numbers):
-                    raise _DailyFailure(_REASON_EXCERPT, "missing daily hunk evidence")
-        excerpts.extend(_collect_excerpts(data, pass_name=role))
+                    raise _DailyFailure(
+                        _REASON_EXCERPT, "missing daily hunk evidence", detail="missing-hunk"
+                    )
         for item in data["findings"]:
             if (
                 item["file"] not in review.files
@@ -339,10 +344,32 @@ def _verify_replies(request, review, raw, responses, findings, falsifications, w
                 or item["line"] <= 0
                 or not isinstance(item["description"], str)
                 or not item["description"].strip()
-                or finding_excerpt_binding(diff, item["file"], item["line"], item.get("excerpt"))
+                or finding_excerpt_binding(
+                    diff, item["file"], item["line"], item.get("excerpt"), _diff_context=binding
+                )
                 is not True
             ):
-                raise _DailyFailure(_REASON_FINDING, "unbound daily finding")
+                raise _DailyFailure(_REASON_FINDING, "unbound daily finding", detail="finding-binding")
+        return data
+
+    return check
+
+
+def _verify_replies(request, review, raw, responses, findings, falsifications, work):
+    if not isinstance(responses, dict) or set(responses) != set(_PASS_NAMES):
+        raise _DailyFailure(_REASON_ACQUISITION, "missing daily response")
+    diff = review.diff
+    check = _reply_checker(request, review)
+    excerpts, expected, seen = [], [], set()
+    for role in _PASS_NAMES:
+        if not isinstance(responses[role], str):
+            raise _DailyFailure(_REASON_ACQUISITION, "invalid daily response")
+        try:
+            reply = _object(responses[role])
+        except (ValueError, TypeError, RecursionError) as exc:
+            raise _DailyFailure(_REASON_ACQUISITION, "invalid raw response", detail="raw-json") from exc
+        data = check(reply)
+        excerpts.extend(_collect_excerpts(data, pass_name=role))
         expected.extend(
             _dedup_by_fingerprint(_json_to_state_findings(data, role), seen, response_local=True)
         )
@@ -403,7 +430,10 @@ def _verify_replies(request, review, raw, responses, findings, falsifications, w
         or verified.incomplete_passes
         or verified.completion_statuses != tuple((1, n, "completed") for n in (1, 2, 3))
     ):
-        raise _DailyFailure(_REASON_SYSTEM, "daily verification failed")
+        detail = (
+            "receipt-coverage" if verified.receipt_subtype == "RECEIPT_COVERAGE" else "receipt-check"
+        )
+        raise _DailyFailure(_REASON_SYSTEM, "daily verification failed", detail=detail)
     return verified.checks_passed
 
 
@@ -450,8 +480,12 @@ def _acquire(prepared, raw, backend, work):
         *boundaries.values(),
         "Every reviewer must independently quote ALL files below, including ordinary files alongside "
         "patch documents. Include at least one exact code_excerpts entry in EACH listed interval, "
-        "including deletion hunks with surviving context. Use compact verbatim excerpts, not reasoning "
-        "or a copy of the entire diff. Required files and inclusive ranges: "
+        "including deletion hunks with surviving context. For ordinary files quote exact post-image "
+        "lines without diff markers; for a deletion-only hunk quote its surviving context. For patch "
+        "documents follow the literal header and fragment rules above. Across the three passes, "
+        "quotes must cover at least 60% of the supplied target lines in files with open findings. "
+        "Use contiguous verbatim blocks. Count lines after JSON decoding; preserve indentation "
+        "and never use ellipses. Required files and inclusive ranges: "
         + json.dumps(ranges, ensure_ascii=False, separators=(",", ":")),
     ]
     if os.environ.get("FORGE_DAILY_LANGUAGE") == "zh-CN":
@@ -487,6 +521,8 @@ def _acquire(prepared, raw, backend, work):
         backend=backend,
         max_attempts=1,
         strict_raw_json=True,
+        literal_patch_documents=bool(review.patches),
+        check_raw_reply=_reply_checker(request, review),
         split_context="\n".join(context),
         continuation_breaker=breaker,
         excerpt_allowance=_ExcerptCorrectionAllowance(0),
@@ -511,7 +547,7 @@ def _acquire(prepared, raw, backend, work):
     except _DailyFailure:
         raise
     except ValueError as exc:
-        raise _DailyFailure(_REASON_ACQUISITION, str(exc)) from exc
+        raise _DailyFailure(_REASON_ACQUISITION, "invalid raw response", detail="raw-json") from exc
     if (
         provider.reviewer_responses != dict.fromkeys(_PASS_NAMES, 1)
         or breaker.count
@@ -534,7 +570,12 @@ def _acquire(prepared, raw, backend, work):
             excerpt=excerpt_rejected,
             finding=any(f.evidence_downgrade for f in findings),
         )
-        raise _DailyFailure(reason, "incomplete daily acquisition")
+        detail = None
+        if machine._falsify_protocol_findings:
+            detail = "verdict-protocol"
+        elif machine._falsify_failed_findings:
+            detail = "verdict-failure"
+        raise _DailyFailure(reason, "incomplete daily acquisition", detail=detail)
     responses = {row["pass_name"]: row["raw_response"] for row in provider.pending_raw_responses}
     rows = [_finding(f) for f in findings]
     replies = machine.falsifier.daily_replies
@@ -589,12 +630,24 @@ def run(path: Path, digest: str, output: Path) -> int:
             if not published:
                 dest.unlink(missing_ok=True)
     except _DailyFailure as exc:
-        reason = exc.reason
-    except LLMInvokeError:
+        reason, detail = exc.reason, exc.detail
+    except LLMInvokeError as exc:
         reason = _REASON_ACQUISITION
+        detail = {
+            "truncated": "provider-truncated",
+            "empty": "provider-empty",
+            "no_json": "provider-json",
+            "conn": "provider-connection",
+            "refusal": "provider-refusal",
+        }.get(exc.kind if type(exc.kind) is str else "", "provider-failure")
+        if exc.is_timeout:
+            detail = "provider-timeout"
     except Exception:  # noqa: BLE001 - never echo private provider or validation errors
-        reason = _REASON_SYSTEM
+        reason, detail = _REASON_SYSTEM, None
     else:
         return 0
+    # Readers bind the last stderr line. Keep the finer host-owned code separate.
+    if detail:
+        print(f"code-forge: daily evidence [detail={detail}]", file=sys.stderr)
     print(f"code-forge: incomplete daily evidence [reason={reason}]", file=sys.stderr)
     return EXIT_UNRELIABLE
